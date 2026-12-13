@@ -1,0 +1,49 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "wave-solver"
+version = "0.1.0"
+description = "General-purpose, dimension- and geometry-agnostic FEniCSx solver for the variable-speed wave equation"
+readme = "WAVE.md"
+requires-python = ">=3.11,<3.14"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/wave_solver"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.pixi.workspace]
+channels = ["conda-forge"]
+platforms = ["linux-64"]
+
+[tool.pixi.dependencies]
+python = ">=3.11,<3.14"
+fenics-dolfinx = ">=0.9"
+mpich = "*"
+petsc4py = "*"
+python-gmsh = "*"
+numpy = "*"
+scipy = "*"
+matplotlib = "*"
+pillow = "*"
+pytest = "*"
+
+[tool.pixi.pypi-dependencies]
+wave-solver = { path = ".", editable = true }
+
+[tool.pixi.feature.viz3d.dependencies]
+pyvista = "*"
+
+[tool.pixi.environments]
+default = { solve-group = "default" }
+viz3d = { features = ["viz3d"], solve-group = "default" }
+
+[tool.pixi.tasks]
+test = "pytest -v"
+demo = "python examples/demo_boundary_source_2d.py"
+demo-mass-lumping = "python examples/demo_mass_lumping_comparison.py"
+demo-high-order-disk = "python examples/demo_high_order_disk_2d.py"

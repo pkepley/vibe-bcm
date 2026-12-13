@@ -1,0 +1,16 @@
+# Wave Solver
+- we solve the time dependent wave equation
+  - in divergence form with variable wave speed $c(x)$ (ie $\frac{\partial^2}{\partial_t^2} u(t,x) = \nabla \cdot (c(x)^2 \nabla u(t,x)) + F(t,x)  for (t,x) \in (0,T) \cross \Omega$
+  - with inhomogeneous time-dependent and spatially extended Neumann boundary condition (a "boundary source"), i.e. $c(x)^2 \d_{\nu} u(t,x) = f(t,x) for (t,x) \in (0,T) \cross \partial\Omega$
+  - with spatially dependent initial conditions $u(0,x) = u_0(x)$ and $\partial_t u(0, x) = v_0(x)$
+- we use a galerkin method with standard CG FEM for the spatial discretization and an appropriate time stepping
+- we are initially interested in two approaches
+  - implicit solver using BLAH time stepping with $\beta = 1/2$ (blah is a placeholder, cannot recall method name) with exact mass matrix
+  - same as above, but with mass lumping to expedite Solver
+- initial tests will be in 2 spatial dimensions, but we should be dimendion and geometry agnostic
+- we should support meshing with mesh density adapted to spatial variations in $c$ to ensure cfl condition is met
+- we will use Fenicsx for fem
+  - we will focus on cg degree 1 tetrahedral finite elements
+  - time stepping order should be matched to (or exceed) spatial accuracy order
+- we will build tests using known solutions (eg plug in a known function and compute bc/ic/interior terms exactly for f/F/u0/v0, solve for u, and then evaluate solution)
+- being able to visualize solutions without needing paraview etc is helpful

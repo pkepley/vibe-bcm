@@ -1,0 +1,13 @@
+.pixi/
+.direnv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+outputs/
+*.msh
+*.xdmf
+*.h5
+*.vtu
+*.bp/
+*__pycache__/

@@ -1,0 +1,562 @@
+"""Dimension-agnostic mesh generation, variable-c adaptive meshing, and CFL diagnostics."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import Any, Callable
+
+import basix.ufl
+from dolfinx import fem, mesh as dmesh
+from mpi4py import MPI
+import numpy as np
+from petsc4py import PETSc
+import ufl
+
+from wave_solver.sources import SpatialSourceLike, eval_speed_at_points
+
+try:
+    from dolfinx.io import gmsh as _dolfinx_gmsh
+except ImportError:  # pragma: no cover - DOLFINx 0.9 fallback
+    from dolfinx.io import gmshio as _dolfinx_gmsh
+
+
+def _unpack_gmsh_mesh(result: Any) -> tuple[dmesh.Mesh, dmesh.MeshTags | None, dmesh.MeshTags | None]:
+    """Unpack ``model_to_mesh`` output across DOLFINx 0.9 (tuple) and 0.10+ (MeshData)."""
+    if hasattr(result, "mesh"):
+        return result.mesh, result.cell_tags, result.facet_tags
+    return result[0], result[1], result[2]
+
+
+@dataclass
+class MeshBundle:
+    """Mesh along with optional cell and boundary facet tags."""
+
+    mesh: dmesh.Mesh
+    cell_tags: dmesh.MeshTags | None = None
+    facet_tags: dmesh.MeshTags | None = None
+
+
+@dataclass
+class CFLDiagnostics:
+    """Local cell-wise mesh size, wave speed, and CFL statistics."""
+
+    cell_sizes: np.ndarray
+    cell_speeds: np.ndarray
+    local_cfl: np.ndarray
+    dt: float
+    degree: int = 1
+
+    @property
+    def cfl_min(self) -> float:
+        return float(np.min(self.local_cfl))
+
+    @property
+    def cfl_max(self) -> float:
+        return float(np.max(self.local_cfl))
+
+    @property
+    def cfl_mean(self) -> float:
+        return float(np.mean(self.local_cfl))
+
+    @property
+    def uniformity_ratio(self) -> float:
+        return float(self.cfl_max / max(self.cfl_min, 1e-15))
+
+    @property
+    def min_transit_time(self) -> float:
+        return float(np.min(self.cell_sizes / self.cell_speeds))
+
+    @property
+    def p_scaled_local_cfl(self) -> np.ndarray:
+        return self.local_cfl * (self.degree**2)
+
+    @property
+    def p_scaled_cfl_max(self) -> float:
+        return float(self.cfl_max * self.degree**2)
+
+
+def create_uniform_mesh(
+    dim: int,
+    n: int | tuple[int, ...],
+    bounds: tuple[tuple[float, ...], tuple[float, ...]] | None = None,
+    comm: MPI.Comm = MPI.COMM_WORLD,
+) -> dmesh.Mesh:
+    """Create a uniform simplicial mesh (interval/triangle/tetrahedron) in 1D, 2D, or 3D."""
+    if dim == 1:
+        nx = n if isinstance(n, int) else n[0]
+        if bounds is None:
+            return dmesh.create_unit_interval(comm, nx)
+        a, b = float(bounds[0][0]), float(bounds[1][0])
+        return dmesh.create_interval(comm, nx, [a, b])
+    if dim == 2:
+        nx, ny = (n, n) if isinstance(n, int) else (n[0], n[1])
+        if bounds is None:
+            return dmesh.create_unit_square(comm, nx, ny, cell_type=dmesh.CellType.triangle)
+        return dmesh.create_rectangle(
+            comm,
+            [np.array(bounds[0], dtype=np.float64), np.array(bounds[1], dtype=np.float64)],
+            [nx, ny],
+            cell_type=dmesh.CellType.triangle,
+        )
+    if dim == 3:
+        nx, ny, nz = (n, n, n) if isinstance(n, int) else (n[0], n[1], n[2])
+        if bounds is None:
+            return dmesh.create_unit_cube(comm, nx, ny, nz, cell_type=dmesh.CellType.tetrahedron)
+        return dmesh.create_box(
+            comm,
+            [np.array(bounds[0], dtype=np.float64), np.array(bounds[1], dtype=np.float64)],
+            [nx, ny, nz],
+            cell_type=dmesh.CellType.tetrahedron,
+        )
+    raise ValueError(f"dim must be 1, 2, or 3, got {dim}")
+
+
+def create_adapted_mesh_1d(
+    a: float,
+    b: float,
+    c_func: Callable[[np.ndarray], np.ndarray] | float,
+    h_scale: float,
+    h_min: float = 1e-4,
+    h_max: float = 1.0,
+    comm: MPI.Comm = MPI.COMM_WORLD,
+) -> dmesh.Mesh:
+    """Create a 1D interval mesh adapted so local element size ``h(x) ~ clip(h_scale * c(x))``."""
+    n_quad = 4096
+    xs = np.linspace(a, b, n_quad)
+    pts = np.zeros((3, n_quad), dtype=np.float64)
+    pts[0, :] = xs
+    c_vals = eval_speed_at_points(c_func, pts)
+    if np.any(c_vals <= 0.0):
+        raise ValueError("Wave speed c(x) must be strictly positive everywhere.")
+    target_h = np.clip(h_scale * c_vals, h_min, h_max)
+    density = 1.0 / target_h
+    cum = np.zeros(n_quad, dtype=np.float64)
+    cum[1:] = np.cumsum(0.5 * (density[:-1] + density[1:]) * np.diff(xs))
+    total = float(cum[-1])
+    n_cells = max(4, int(round(total)))
+    targets = np.linspace(0.0, total, n_cells + 1)
+    node_x = np.interp(targets, cum, xs)
+    node_x[0] = a
+    node_x[-1] = b
+
+    coords = node_x.reshape(-1, 1)
+    cells = np.column_stack([np.arange(n_cells, dtype=np.int64), np.arange(1, n_cells + 1, dtype=np.int64)])
+    coord_el = basix.ufl.element("Lagrange", "interval", 1, shape=(1,))
+    domain = ufl.Mesh(coord_el)
+    try:
+        return dmesh.create_mesh(comm, cells, domain, coords)
+    except TypeError:  # pragma: no cover - DOLFINx <=0.9 fallback
+        return dmesh.create_mesh(comm, cells, coords, domain)
+
+
+def create_adapted_gmsh_mesh(
+    geometry_fn: Callable[[Any], None],
+    c_func: Callable[[np.ndarray], np.ndarray] | float,
+    gdim: int,
+    h_scale: float,
+    h_min: float = 1e-3,
+    h_max: float = 1.0,
+    comm: MPI.Comm = MPI.COMM_WORLD,
+    model_name: str = "adapted_wave_domain",
+    mesh_order: int = 1,
+    high_order_optimize: int = 2,
+) -> MeshBundle:
+    """Generate a 2D/3D simplicial mesh in Gmsh with local size ``h(x) = clip(h_scale * c(x))``.
+
+    ``geometry_fn(gmsh)`` should construct the OCC geometry, synchronize it, and assign
+    physical groups of dimension ``gdim`` (domain) and ``gdim - 1`` (boundary).
+    Set ``mesh_order > 1`` to generate isoparametric curved higher-order meshes.
+    """
+    import gmsh
+
+    if gdim not in (2, 3):
+        raise ValueError(f"Gmsh adaptive meshing supports gdim=2 or 3, got {gdim}")
+    if mesh_order < 1:
+        raise ValueError(f"mesh_order must be >= 1, got {mesh_order}")
+
+    gmsh.initialize()
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.add(model_name)
+
+        if comm.rank == 0:
+            geometry_fn(gmsh)
+
+            # Strictly respect size callback rather than point/boundary defaults
+            gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
+            gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
+            gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0)
+            gmsh.option.setNumber("Mesh.MeshSizeMin", float(h_min))
+            gmsh.option.setNumber("Mesh.MeshSizeMax", float(h_max))
+
+            pt_buf = np.zeros((3, 1), dtype=np.float64)
+
+            def _size_callback(
+                dim: int, tag: int, x: float, y: float, z: float, lc: float
+            ) -> float:
+                pt_buf[0, 0] = x
+                pt_buf[1, 0] = y
+                pt_buf[2, 0] = z
+                c_val = float(eval_speed_at_points(c_func, pt_buf)[0])
+                if c_val <= 0.0:
+                    raise ValueError(f"Non-positive wave speed {c_val} at ({x}, {y}, {z})")
+                return float(np.clip(h_scale * c_val, h_min, h_max))
+
+            gmsh.model.mesh.setSizeCallback(_size_callback)
+            gmsh.model.mesh.generate(gdim)
+            if mesh_order > 1:
+                gmsh.model.mesh.setOrder(int(mesh_order))
+                if high_order_optimize > 0:
+                    gmsh.option.setNumber("Mesh.HighOrderOptimize", int(high_order_optimize))
+                    gmsh.model.mesh.optimize("HighOrder")
+
+        res = _dolfinx_gmsh.model_to_mesh(gmsh.model, comm, rank=0, gdim=gdim)
+        domain, cell_tags, facet_tags = _unpack_gmsh_mesh(res)
+        if gdim == 2 and mesh_order == 3 and high_order_optimize > 0:
+            # Place each 2D cubic triangle's interior bubble node via Gordon-Hall
+            # transfinite blending (x_9 = 1/4 * sum(edge nodes) - 1/6 * sum(vertices))
+            # so |D^3 F_K| = O(h^3) on curved boundary elements (Lenoir/Bernardi condition),
+            # restoring full O(h^4) L2 / O(h^3) H1 convergence for P3 elements.
+            geom_dofs = _geometry_dofmap(domain)
+            if geom_dofs.shape[1] == 10:
+                x_geom = domain.geometry.x
+                v_sum = x_geom[geom_dofs[:, :3]].sum(axis=1)
+                e_sum = x_geom[geom_dofs[:, 3:9]].sum(axis=1)
+                x_geom[geom_dofs[:, 9]] = 0.25 * e_sum - (1.0 / 6.0) * v_sum
+        return MeshBundle(mesh=domain, cell_tags=cell_tags, facet_tags=facet_tags)
+    finally:
+        gmsh.finalize()
+
+
+def create_adapted_rectangle_2d(
+    x0: float = 0.0,
+    y0: float = 0.0,
+    lx: float = 1.0,
+    ly: float = 1.0,
+    c_func: Callable[[np.ndarray], np.ndarray] | float = 1.0,
+    h_scale: float = 0.05,
+    h_min: float = 1e-3,
+    h_max: float = 1.0,
+    comm: MPI.Comm = MPI.COMM_WORLD,
+    mesh_order: int = 1,
+) -> MeshBundle:
+    """Create a 2D adapted rectangular triangular mesh.
+
+    Boundary facet tags:
+        1: bottom (y = y0)
+        2: right  (x = x0 + lx)
+        3: top    (y = y0 + ly)
+        4: left   (x = x0)
+    """
+
+    def _geom(gmsh: Any) -> None:
+        rect = gmsh.model.occ.addRectangle(x0, y0, 0.0, lx, ly)
+        gmsh.model.occ.synchronize()
+        gmsh.model.addPhysicalGroup(2, [rect], tag=1, name="domain")
+
+        tol = 1e-9 * max(lx, ly, 1.0)
+        boundaries = gmsh.model.getBoundary([(2, rect)], oriented=False)
+        for dim, tag in boundaries:
+            cx, cy, _ = gmsh.model.occ.getCenterOfMass(dim, tag)
+            if abs(cy - y0) < tol:
+                gmsh.model.addPhysicalGroup(1, [tag], tag=1, name="bottom")
+            elif abs(cx - (x0 + lx)) < tol:
+                gmsh.model.addPhysicalGroup(1, [tag], tag=2, name="right")
+            elif abs(cy - (y0 + ly)) < tol:
+                gmsh.model.addPhysicalGroup(1, [tag], tag=3, name="top")
+            elif abs(cx - x0) < tol:
+                gmsh.model.addPhysicalGroup(1, [tag], tag=4, name="left")
+
+    return create_adapted_gmsh_mesh(
+        geometry_fn=_geom,
+        c_func=c_func,
+        gdim=2,
+        h_scale=h_scale,
+        h_min=h_min,
+        h_max=h_max,
+        comm=comm,
+        model_name="adapted_rectangle_2d",
+        mesh_order=mesh_order,
+    )
+
+
+def create_adapted_disk_2d(
+    center: tuple[float, float] = (0.0, 0.0),
+    radius: float = 1.0,
+    c_func: Callable[[np.ndarray], np.ndarray] | float = 1.0,
+    h_scale: float = 0.06,
+    h_min: float = 1e-3,
+    h_max: float = 1.0,
+    comm: MPI.Comm = MPI.COMM_WORLD,
+    mesh_order: int = 1,
+) -> MeshBundle:
+    """Create a 2D adapted disk triangular mesh (boundary facet tag = 1)."""
+
+    def _geom(gmsh: Any) -> None:
+        disk = gmsh.model.occ.addDisk(center[0], center[1], 0.0, radius, radius)
+        gmsh.model.occ.synchronize()
+        gmsh.model.addPhysicalGroup(2, [disk], tag=1, name="domain")
+        boundaries = gmsh.model.getBoundary([(2, disk)], oriented=False)
+        gmsh.model.addPhysicalGroup(1, [b[1] for b in boundaries], tag=1, name="boundary")
+
+    return create_adapted_gmsh_mesh(
+        geometry_fn=_geom,
+        c_func=c_func,
+        gdim=2,
+        h_scale=h_scale,
+        h_min=h_min,
+        h_max=h_max,
+        comm=comm,
+        model_name="adapted_disk_2d",
+        mesh_order=mesh_order,
+    )
+
+
+def create_adapted_box_3d(
+    origin: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    lengths: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    c_func: Callable[[np.ndarray], np.ndarray] | float = 1.0,
+    h_scale: float = 0.15,
+    h_min: float = 5e-3,
+    h_max: float = 1.0,
+    comm: MPI.Comm = MPI.COMM_WORLD,
+    mesh_order: int = 1,
+) -> MeshBundle:
+    """Create a 3D adapted box tetrahedral mesh (boundary tags 1..6 for -x/+x/-y/+y/-z/+z)."""
+
+    def _geom(gmsh: Any) -> None:
+        x0, y0, z0 = origin
+        lx, ly, lz = lengths
+        box = gmsh.model.occ.addBox(x0, y0, z0, lx, ly, lz)
+        gmsh.model.occ.synchronize()
+        gmsh.model.addPhysicalGroup(3, [box], tag=1, name="domain")
+        tol = 1e-9 * max(lx, ly, lz, 1.0)
+        for dim, tag in gmsh.model.getBoundary([(3, box)], oriented=False):
+            cx, cy, cz = gmsh.model.occ.getCenterOfMass(dim, tag)
+            if abs(cx - x0) < tol:
+                gmsh.model.addPhysicalGroup(2, [tag], tag=1, name="x_min")
+            elif abs(cx - (x0 + lx)) < tol:
+                gmsh.model.addPhysicalGroup(2, [tag], tag=2, name="x_max")
+            elif abs(cy - y0) < tol:
+                gmsh.model.addPhysicalGroup(2, [tag], tag=3, name="y_min")
+            elif abs(cy - (y0 + ly)) < tol:
+                gmsh.model.addPhysicalGroup(2, [tag], tag=4, name="y_max")
+            elif abs(cz - z0) < tol:
+                gmsh.model.addPhysicalGroup(2, [tag], tag=5, name="z_min")
+            elif abs(cz - (z0 + lz)) < tol:
+                gmsh.model.addPhysicalGroup(2, [tag], tag=6, name="z_max")
+
+    return create_adapted_gmsh_mesh(
+        geometry_fn=_geom,
+        c_func=c_func,
+        gdim=3,
+        h_scale=h_scale,
+        h_min=h_min,
+        h_max=h_max,
+        comm=comm,
+        model_name="adapted_box_3d",
+        mesh_order=mesh_order,
+    )
+
+
+def create_adapted_ball_3d(
+    center: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    radius: float = 1.0,
+    c_func: Callable[[np.ndarray], np.ndarray] | float = 1.0,
+    h_scale: float = 0.2,
+    h_min: float = 5e-3,
+    h_max: float = 1.0,
+    comm: MPI.Comm = MPI.COMM_WORLD,
+    mesh_order: int = 1,
+) -> MeshBundle:
+    """Create a 3D adapted sphere tetrahedral mesh (boundary facet tag = 1)."""
+
+    def _geom(gmsh: Any) -> None:
+        ball = gmsh.model.occ.addSphere(center[0], center[1], center[2], radius)
+        gmsh.model.occ.synchronize()
+        gmsh.model.addPhysicalGroup(3, [ball], tag=1, name="domain")
+        boundaries = gmsh.model.getBoundary([(3, ball)], oriented=False)
+        gmsh.model.addPhysicalGroup(2, [b[1] for b in boundaries], tag=1, name="boundary")
+
+    return create_adapted_gmsh_mesh(
+        geometry_fn=_geom,
+        c_func=c_func,
+        gdim=3,
+        h_scale=h_scale,
+        h_min=h_min,
+        h_max=h_max,
+        comm=comm,
+        model_name="adapted_ball_3d",
+        mesh_order=mesh_order,
+    )
+
+
+def _geometry_dofmap(domain: dmesh.Mesh) -> np.ndarray:
+    """Return cell geometry dofmap across DOLFINx 0.9 and 0.10/0.11+."""
+    if hasattr(domain.geometry, "dofmaps"):
+        return domain.geometry.dofmaps[0]
+    return domain.geometry.dofmap
+
+
+def _geometry_cmap(domain: dmesh.Mesh) -> Any:
+    """Return cell coordinate element map across DOLFINx 0.9 and 0.10/0.11+."""
+    if hasattr(domain.geometry, "cmaps"):
+        return domain.geometry.cmaps[0]
+    return domain.geometry.cmap
+
+
+def compute_cell_sizes(domain: dmesh.Mesh) -> np.ndarray:
+    """Compute dimension-agnostic local cell size ``h_K`` (inscribed diameter for simplices).
+
+    For higher-order curved meshes (``mesh_order > 1``), uses the corner-vertex
+    simplex chord formed by the first ``tdim + 1`` geometry nodes of each cell.
+
+    - 1D interval: exact edge length ``|v1 - v0|``
+    - 2D triangle: inscribed diameter ``2 * r_in = 4 * Area / Perimeter``
+    - 3D tetrahedron: inscribed diameter ``2 * r_in = 6 * Volume / SurfaceArea``
+    """
+    tdim = domain.topology.dim
+    n_cells = domain.topology.index_map(tdim).size_local
+    corner_dofs = _geometry_dofmap(domain)[:n_cells, : tdim + 1]
+    coords = domain.geometry.x[corner_dofs]  # (n_cells, tdim + 1, 3)
+
+    if tdim == 1:
+        return np.linalg.norm(coords[:, 1, :] - coords[:, 0, :], axis=1)
+
+    if tdim == 2:
+        v0, v1, v2 = coords[:, 0, :], coords[:, 1, :], coords[:, 2, :]
+        e01 = v1 - v0
+        e02 = v2 - v0
+        e12 = v2 - v1
+        area = 0.5 * np.linalg.norm(np.cross(e01, e02), axis=1)
+        perim = (
+            np.linalg.norm(e01, axis=1)
+            + np.linalg.norm(e02, axis=1)
+            + np.linalg.norm(e12, axis=1)
+        )
+        return 4.0 * area / np.maximum(perim, 1e-15)
+
+    if tdim == 3:
+        v0, v1, v2, v3 = coords[:, 0, :], coords[:, 1, :], coords[:, 2, :], coords[:, 3, :]
+        a = v1 - v0
+        b = v2 - v0
+        c = v3 - v0
+        vol = np.abs(np.einsum("ij,ij->i", a, np.cross(b, c))) / 6.0
+        area0 = 0.5 * np.linalg.norm(np.cross(a, b), axis=1)
+        area1 = 0.5 * np.linalg.norm(np.cross(a, c), axis=1)
+        area2 = 0.5 * np.linalg.norm(np.cross(b, c), axis=1)
+        area3 = 0.5 * np.linalg.norm(np.cross(v2 - v1, v3 - v1), axis=1)
+        surf = area0 + area1 + area2 + area3
+        return 6.0 * vol / np.maximum(surf, 1e-15)
+
+    raise ValueError(f"Unsupported topological dimension {tdim}")
+
+
+def compute_cell_midpoints(domain: dmesh.Mesh) -> np.ndarray:
+    """Compute cell midpoints as an array of shape ``(3, n_cells)``.
+
+    Uses the corner vertices ``coords[:, :tdim + 1, :]`` so curved higher-order
+    cells yield the corner-simplex centroid.
+    """
+    tdim = domain.topology.dim
+    n_cells = domain.topology.index_map(tdim).size_local
+    corner_dofs = _geometry_dofmap(domain)[:n_cells, : tdim + 1]
+    coords = domain.geometry.x[corner_dofs]  # (n_cells, tdim + 1, 3)
+    midpoints = np.mean(coords, axis=1)  # (n_cells, 3)
+    return np.ascontiguousarray(midpoints.T, dtype=np.float64)
+
+
+def compute_cfl_diagnostics(
+    domain: dmesh.Mesh,
+    c: SpatialSourceLike,
+    dt: float,
+    degree: int = 1,
+) -> CFLDiagnostics:
+    """Compute cell-wise local CFL numbers ``c_K * dt / h_K`` across the mesh."""
+    if degree < 1:
+        raise ValueError(f"degree must be >= 1, got {degree}")
+    cell_sizes = compute_cell_sizes(domain)
+    midpoints = compute_cell_midpoints(domain)
+    cell_speeds = eval_speed_at_points(c, midpoints, domain=domain)
+    local_cfl = cell_speeds * float(dt) / np.maximum(cell_sizes, 1e-15)
+    return CFLDiagnostics(
+        cell_sizes=cell_sizes,
+        cell_speeds=cell_speeds,
+        local_cfl=local_cfl,
+        dt=float(dt),
+        degree=int(degree),
+    )
+
+
+def estimate_critical_dt(
+    K_mat: PETSc.Mat,
+    apply_M_inv: Callable[[PETSc.Vec, PETSc.Vec], None],
+    apply_M: Callable[[PETSc.Vec, PETSc.Vec], None],
+    template_vec: PETSc.Vec,
+    n_iter: int = 80,
+    tol: float = 1e-4,
+) -> float:
+    """Estimate the exact explicit Newmark (beta=0) critical timestep ``2 / sqrt(lambda_max)``.
+
+    Uses matrix-free power iteration on ``M^{-1} K`` with Rayleigh quotient estimation.
+    Stops early after at least 10 iterations if ``|lam - lam_prev| <= tol * |lam|`` for
+    two consecutive iterations.
+    """
+    v = template_vec.duplicate()
+    Kv = template_vec.duplicate()
+    Mv = template_vec.duplicate()
+    w = template_vec.duplicate()
+
+    try:
+        rng = np.random.default_rng(42)
+        with v.localForm() as v_loc:
+            arr = v_loc.array
+            arr[:] = rng.standard_normal(arr.shape)
+        v.ghostUpdate(addv=PETSc.InsertMode.INSERT, mode=PETSc.ScatterMode.FORWARD)
+
+        # Normalize in M-norm
+        apply_M(v, Mv)
+        m_norm = math.sqrt(max(float(v.dot(Mv).real), 1e-30))
+        v.scale(1.0 / m_norm)
+
+        lam = 0.0
+        lam_prev = 0.0
+        converged_steps = 0
+        for it in range(n_iter):
+            K_mat.mult(v, Kv)
+            apply_M_inv(Kv, w)
+            apply_M(w, Mv)
+            w_norm = math.sqrt(max(float(w.dot(Mv).real), 1e-30))
+            if w_norm <= 1e-30:
+                return float("inf")
+            w.scale(1.0 / w_norm)
+            v, w = w, v
+
+            K_mat.mult(v, Kv)
+            apply_M(v, Mv)
+            denom = float(v.dot(Mv).real)
+            if denom > 0.0:
+                lam_prev = lam
+                lam = float(v.dot(Kv).real) / denom
+                if (
+                    tol > 0.0
+                    and it >= 1
+                    and lam > 0.0
+                    and lam_prev > 0.0
+                    and abs(lam - lam_prev) <= tol * abs(lam)
+                ):
+                    converged_steps += 1
+                    if it + 1 >= 10 and converged_steps >= 2:
+                        break
+                else:
+                    converged_steps = 0
+
+        if lam <= 0.0:
+            return float("inf")
+        return 2.0 / math.sqrt(lam)
+    finally:
+        v.destroy()
+        Kv.destroy()
+        Mv.destroy()
+        w.destroy()
