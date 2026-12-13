@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 name = "wave-solver"
 version = "0.1.0"
 description = "General-purpose, dimension- and geometry-agnostic FEniCSx solver for the variable-speed wave equation"
-readme = "WAVE.md"
+readme = "guidance/forward/README.md"
 requires-python = ">=3.11,<3.14"
 
 [tool.hatch.build.targets.wheel]
@@ -44,6 +44,7 @@ viz3d = { features = ["viz3d"], solve-group = "default" }
 
 [tool.pixi.tasks]
 test = "pytest -v"
-demo = "python examples/demo_boundary_source_2d.py"
-demo-mass-lumping = "python examples/demo_mass_lumping_comparison.py"
-demo-high-order-disk = "python examples/demo_high_order_disk_2d.py"
+demo = "python examples/forward/demo_boundary_source_2d.py"
+demo-mass-lumping = "python examples/forward/demo_mass_lumping_comparison.py"
+demo-high-order-disk = "python examples/forward/demo_high_order_disk_2d.py"
+demo-exact-mass = "python examples/forward/demo_explicit_vs_implicit_exact_mass.py"

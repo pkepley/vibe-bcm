@@ -33,7 +33,7 @@ This project uses [Pixi](https://pixi.sh/) with `conda-forge` so FEniCSx, PETSc,
 # Install environment (uses ~/.pixi/bin/pixi if not yet on PATH)
 pixi install
 
-# Run the full test suite (40 tests across 1D/2D/3D, MMS, CFL, visualization)
+# Run the full test suite (61 tests across 1D/2D/3D, high-order, MMS, CFL, visualization)
 pixi run test
 
 # Run the 2D variable-speed boundary-source demo (writes PNGs & GIF to outputs/)
@@ -41,6 +41,12 @@ pixi run demo
 
 # Run the exact vs. lumped mass comparison demo (writes comparison PNGs & GIF to outputs/)
 pixi run demo-mass-lumping
+
+# Run the higher-order 2D curved disk convergence demo (writes PNGs to outputs/)
+pixi run demo-high-order-disk
+
+# Run the exact-mass explicit vs. implicit benchmark (writes PNGs to outputs/)
+pixi run demo-exact-mass
 ```
 
 For optional 3D PyVista rendering (`plot_pyvista_3d`), use the `viz3d` environment:
@@ -212,10 +218,16 @@ with WaveSolver(problem, TimeStepperConfig.newmark_half(dt=0.025, t_end=0.4), So
 
 ```text
 .
-├── WAVE.md                              # Original solver specification
-├── README.md                            # Usage guide (this file)
 ├── pyproject.toml                       # Package & Pixi environment config
-├── plans/
+├── guidance/
+│   ├── forward/
+│   │   ├── WAVE.md                      # Original forward solver specification
+│   │   └── README.md                    # Forward solver usage guide (this file)
+│   └── bcm/                             # Inverse problem (BCM) guidance
+├── docs/
+│   ├── exact_mass_explicit_vs_implicit.md
+│   └── higher_order_elements_explainer.md
+├── plans/forward/
 │   ├── wave_solver_plan.md              # Implementation plan
 │   └── wave_solver_walkthrough.md       # Implementation & validation walkthrough
 ├── src/wave_solver/
@@ -223,7 +235,7 @@ with WaveSolver(problem, TimeStepperConfig.newmark_half(dt=0.025, t_end=0.4), So
 │   ├── config.py                        # TimeStepperConfig, SolverConfig, SolutionHistory
 │   ├── sources.py                       # WaveProblem, UFL & callable source adapters
 │   ├── meshing.py                       # Uniform & variable-c adaptive meshes, CFL, dt_crit
-│   ├── solver.py                        # WaveSolver (Newmark-(beta, gamma), exact & lumped M)
+│   ├── solver.py                        # WaveSolver (Newmark, CN compositions, RK4, exact & lumped M)
 │   ├── mms.py                           # Automated UFL ManufacturedSolution & error metrics
 │   └── visualization.py                 # Headless Matplotlib 1D/2D/3D-slice & optional PyVista
 ├── tests/
@@ -231,8 +243,11 @@ with WaveSolver(problem, TimeStepperConfig.newmark_half(dt=0.025, t_end=0.4), So
 │   ├── test_temporal_and_energy.py      # O(dt^2) temporal order, energy conservation, guards
 │   ├── test_meshing_cfl.py              # Adaptive mesh CFL uniformity & dt_crit accuracy
 │   ├── test_dimensions.py               # 1D interval & 3D tetrahedral verification
+│   ├── test_high_order.py               # Higher-order P2/P3, curved meshes, Yoshida/Suzuki/RK4
 │   └── test_visualization.py            # Headless PNG/GIF smoke tests
-└── examples/
-    ├── demo_boundary_source_2d.py       # 2D slow-lens boundary-source benchmark & visuals
-    └── demo_mass_lumping_comparison.py  # Exact vs. lumped mass dispersion, convergence & 2D comparison
+└── examples/forward/
+    ├── demo_boundary_source_2d.py                 # 2D slow-lens boundary-source benchmark & visuals
+    ├── demo_mass_lumping_comparison.py            # Exact vs. lumped mass dispersion, convergence & 2D comparison
+    ├── demo_high_order_disk_2d.py                 # Higher-order curved disk convergence & visuals
+    └── demo_explicit_vs_implicit_exact_mass.py    # Exact-mass explicit vs. implicit benchmarks
 ```

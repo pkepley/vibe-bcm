@@ -1,6 +1,6 @@
 # Walkthrough: General-Purpose FEniCSx Wave Equation Solver
 
-Implemented a general-purpose, dimension- and geometry-agnostic finite element solver for the divergence-form variable-speed wave equation with inhomogeneous time-dependent Neumann boundary sources in **FEniCSx (`dolfinx 0.11.0`)**, following [WAVE.md](../WAVE.md) and [wave_solver_plan.md](wave_solver_plan.md).
+Implemented a general-purpose, dimension- and geometry-agnostic finite element solver for the divergence-form variable-speed wave equation with inhomogeneous time-dependent Neumann boundary sources in **FEniCSx (`dolfinx 0.11.0`)**, following [WAVE.md](../../guidance/forward/WAVE.md) and [wave_solver_plan.md](wave_solver_plan.md).
 
 ---
 
@@ -8,7 +8,7 @@ Implemented a general-purpose, dimension- and geometry-agnostic finite element s
 
 ### Environment & Project Setup
 - `pyproject.toml`: Pixi conda-forge project environment (`fenics-dolfinx 0.11.0`, `ufl 2026.1.0`, `gmsh 4.15.2`, `mpich`, `petsc4py`, `numpy`, `scipy`, `matplotlib`, `pillow`, `pytest`, plus optional `viz3d` feature for `pyvista`) with tasks `pixi run test` and `pixi run demo`.
-- `plans/wave_solver_plan.md`: Saved copy of the approved implementation plan.
+- `plans/forward/wave_solver_plan.md`: Saved copy of the approved implementation plan.
 - `.gitignore`: Ignores `.pixi/`, `outputs/`, caches, and mesh/VTK artifacts.
 
 ### Core Solver Package (`src/wave_solver/`)
@@ -28,7 +28,7 @@ Implemented a general-purpose, dimension- and geometry-agnostic finite element s
 - `tests/test_meshing_cfl.py`: 1D/2D adaptive mesh CFL uniformity vs. uniform meshes, power-iteration $\Delta t_{\text{crit}}$ vs. exact `scipy.linalg.eigvalsh`, explicit stability threshold, and MMS on adapted meshes.
 - `tests/test_dimensions.py`: 1D interval and 3D tetrahedral variable-$c$ MMS convergence, plus 3D adapted box meshing.
 - `tests/test_visualization.py`: Headless PNG/GIF smoke tests across 1D, 2D, and 3D slices.
-- `examples/demo_boundary_source_2d.py`: 2D variable-speed acoustic lens with localized Neumann boundary pulse comparing 4 time-stepping / mass-lumping combinations.
+- `examples/forward/demo_boundary_source_2d.py`: 2D variable-speed acoustic lens with localized Neumann boundary pulse comparing 4 time-stepping / mass-lumping combinations.
 
 ---
 

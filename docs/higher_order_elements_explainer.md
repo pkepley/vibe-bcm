@@ -2,7 +2,7 @@
 
 This document explains the architectural, mathematical, and numerical extensions added to `wave_solver` to support higher-order Continuous Galerkin simplicial elements ($P_p$, $p \ge 2$) alongside a reproducible convergence benchmark on an inhomogeneous 2D disk.
 
-All tables and figures below are reproducible via [`examples/demo_high_order_disk_2d.py`](../examples/demo_high_order_disk_2d.py):
+All tables and figures below are reproducible via [`examples/forward/demo_high_order_disk_2d.py`](../examples/forward/demo_high_order_disk_2d.py):
 
 ```bash
 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 pixi run demo-high-order-disk

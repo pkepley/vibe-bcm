@@ -8,10 +8,10 @@ A quantitative accuracy and runtime comparison of the three second-order Newmark
 | **Implicit Crank-Nicolson / Avg. Accel.** (`average_acceleration`) | $\beta = 1/4,\; \gamma = 1/2$ | $(M + \tfrac{1}{4}\Delta t^2 K) a_{n+1} = b(t_{n+1}) - K \tilde{u}_{n+1}$ | Unconditionally stable | Exact conservation ($\sim 10^{-16}$ drift) |
 | **Implicit Newmark-half** (`newmark_half`) | $\beta = 1/2,\; \gamma = 1/2$ | $(M + \tfrac{1}{2}\Delta t^2 K) a_{n+1} = b(t_{n+1}) - K \tilde{u}_{n+1}$ | Unconditionally stable | Bounded oscillatory |
 
-All results below are reproducible via [`examples/demo_explicit_vs_implicit_exact_mass.py`](../examples/demo_explicit_vs_implicit_exact_mass.py):
+All results below are reproducible via [`examples/forward/demo_explicit_vs_implicit_exact_mass.py`](../examples/forward/demo_explicit_vs_implicit_exact_mass.py):
 
 ```bash
-OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 pixi run python examples/demo_explicit_vs_implicit_exact_mass.py
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 pixi run python examples/forward/demo_explicit_vs_implicit_exact_mass.py
 ```
 
 *(Single-threaded BLAS/OpenMP avoids thread oversubscription noise in PETSc/MUMPS; assembly is warmed up once per configuration to separate steady-state numerical setup from one-time FFCx JIT compilation.)*
@@ -171,7 +171,7 @@ OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 pixi run python examples/demo_explicit_
 | **General default (2D or 3D, exact mass)** | `average_acceleration` ($\beta = 1/4$) + `linear_solver="cg"` (for $> 3{,}000$ DOFs) or `"direct"` (small 2D), $\Delta t \approx 1.5\text{--}3\times \Delta t_{\text{crit}}$ | Best work-precision ratio, exact energy conservation, avoids $\beta=1/2$'s 2.5× larger error and 3D AMG slowdown. |
 | **Locally refined / geometrically stiff mesh** | `average_acceleration` ($\beta = 1/4$), $\Delta t$ chosen by physical wave frequency | Steps cleanly over local CFL bottlenecks for 3×–10× speedup over explicit. |
 | **CFL-adapted mesh where $\Delta t_{\text{crit}}$ already matches pulse resolution** | `central_difference` ($\beta = 0$) at $0.8\text{--}0.9\times \Delta t_{\text{crit}}$ | Lowest temporal error constant ($1/12$ vs. $2/12$ for CN) and 2× smaller `direct` setup. |
-| **Need maximum explicit speed (willing to trade exact mass dispersion)** | `central_difference` ($\beta = 0$) + `mass_lumping=True` (CG1 only) | Eliminates linear solves altogether (diagonal fast path) and enlarges $\Delta t_{\text{crit}}$ by ~1.7×–2×; see [`demo_mass_lumping_comparison.py`](../examples/demo_mass_lumping_comparison.py). |
+| **Need maximum explicit speed (willing to trade exact mass dispersion)** | `central_difference` ($\beta = 0$) + `mass_lumping=True` (CG1 only) | Eliminates linear solves altogether (diagonal fast path) and enlarges $\Delta t_{\text{crit}}$ by ~1.7×–2×; see [`demo_mass_lumping_comparison.py`](../examples/forward/demo_mass_lumping_comparison.py). |
 
 ---
 

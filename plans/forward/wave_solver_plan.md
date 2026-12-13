@@ -2,7 +2,7 @@
 
 ## Goal Description
 
-Implement a general-purpose, dimension- and geometry-agnostic finite element solver for the scalar time-dependent wave equation in divergence form using **FEniCSx (`dolfinx`)**, as specified in [WAVE.md](file:///home/publius/projects/vibe-bcm/WAVE.md):
+Implement a general-purpose, dimension- and geometry-agnostic finite element solver for the scalar time-dependent wave equation in divergence form using **FEniCSx (`dolfinx`)**, as specified in [WAVE.md](file:///home/publius/projects/vibe-bcm/guidance/forward/WAVE.md):
 
 $$
 \begin{aligned}
@@ -237,9 +237,9 @@ ParaView-free visualization utilities (using Matplotlib `Agg` backend safely in 
 
 ---
 
-### 4. Example / Demo Script (`examples/`)
+### 4. Example / Demo Script (`examples/forward/`)
 
-#### [NEW] [demo_boundary_source_2d.py](file:///home/publius/projects/vibe-bcm/examples/demo_boundary_source_2d.py)
+#### [NEW] [demo_boundary_source_2d.py](file:///home/publius/projects/vibe-bcm/examples/forward/demo_boundary_source_2d.py)
 End-to-end demonstration tailored to `WAVE.md`:
 - Builds a 2D domain with a smoothly varying wave speed $c(x, y)$ (e.g., a slow lens/inclusion with $2.5\times$ speed contrast) using adaptive Gmsh meshing ($h(x) \propto c(x)$).
 - Drives the wave from a localized, time-dependent Neumann boundary pulse $f(t, x)$ on one edge (zero initial state $u_0 = v_0 = 0$, $F = 0$).
@@ -265,7 +265,7 @@ pixi install
 pixi run pytest -v
 
 # Run the 2D boundary-source demo and generate visual outputs
-pixi run python examples/demo_boundary_source_2d.py
+pixi run python examples/forward/demo_boundary_source_2d.py
 ```
 
 ### Manual Verification
