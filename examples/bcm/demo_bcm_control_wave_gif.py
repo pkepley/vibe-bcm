@@ -1,0 +1,519 @@
+"""Generate an animated GIF of the wave u^f(t, x) driven by f solving (K_tilde + alpha G) f = b.
+
+Supports two active-boundary configurations on the curved P2 unit disk (c = 1):
+  - ``--gamma full`` (default): full boundary Gamma = dOmega (reuses ``outputs/bcm_disk_traces.h5``)
+  - ``--gamma quarter-arc``: partial boundary Gamma = first-quadrant quarter-circle arc
+    ``{(cos theta, sin theta) : 0 <= theta <= pi/2}``, where u^f(T, x) steers to the partial
+    domain-of-influence indicator ``1_{M(T)}`` with a sharp curved shadow boundary in Q3.
+
+Renders:
+  - Left: 2D curved P2 wave field u^f(t, x) on the unit disk (with Gamma and dM(tau) highlighted)
+  - Top-right: 1D cross-section vs. exact target indicator ``1_{M(tau)}``
+  - Bottom-right: Mean boundary Neumann flux control ``f_bar(t)`` with moving time cursor
+"""
+
+from __future__ import annotations
+
+import argparse
+from functools import partial
+import math
+from pathlib import Path
+from typing import Any
+
+import matplotlib
+
+matplotlib.use("Agg")
+
+from dolfinx import fem
+import matplotlib.colors as mcolors
+import matplotlib.pyplot as plt
+from mpi4py import MPI
+import numpy as np
+from PIL import Image
+
+from bcm import (
+    BoundaryControlSpace,
+    CubicBSplineBasis,
+    TraceDataset,
+    WaveSolverWorkerFactory,
+    assemble_connecting_matrix,
+    build_spacetime_gram,
+    build_volume_rhs,
+    check_discrete_reciprocity,
+    compute_support_mask,
+    create_adapted_disk_with_arc_2d,
+    record_response_tensor,
+    solve_control_problem,
+)
+from wave_solver import (
+    SolverConfig,
+    TimeStepperConfig,
+    WaveProblem,
+    WaveSolver,
+    create_adapted_disk_2d,
+    evaluate_on_points,
+)
+from wave_solver.visualization import _build_subtriangulation_and_eval_matrix
+
+
+def dist_to_quarter_arc(x: np.ndarray, y: np.ndarray, radius: float = 1.0) -> np.ndarray:
+    """Exact Euclidean distance from ``(x, y)`` inside the disk to the Q1 arc ``r=R, x>=0, y>=0``."""
+    r = np.hypot(x, y)
+    in_q1 = (x >= 0.0) & (y >= 0.0)
+    d_q1 = np.abs(radius - r)
+    d_p0 = np.hypot(x - radius, y)
+    d_p90 = np.hypot(x, y - radius)
+    return np.where(in_q1, d_q1, np.minimum(d_p0, d_p90))
+
+
+def exact_quarter_arc_influence_area(tau: float, radius: float = 1.0, n_grid: int = 1200) -> float:
+    """Compute high-accuracy Euclidean area of ``M(tau) = {x in disk : dist(x, Q1 arc) <= tau}``."""
+    pts = np.linspace(-radius, radius, n_grid)
+    dx = (2.0 * radius) / (n_grid - 1)
+    X, Y = np.meshgrid(pts, pts)
+    inside_disk = (X * X + Y * Y) <= radius * radius
+    inside_m = inside_disk & (dist_to_quarter_arc(X, Y, radius) <= tau)
+    return float(np.sum(inside_m) * (dx * dx))
+
+
+def save_fixed_palette_gif(
+    frames_rgb: list[Image.Image],
+    out_path: Path,
+    fps: int,
+    n_palette_samples: int = 12,
+) -> None:
+    """Save RGB frames to a GIF using ONE shared global 256-color palette (zero frame flicker)."""
+    if not frames_rgb:
+        raise ValueError("frames_rgb must be non-empty.")
+    sample_idx = np.unique(np.linspace(0, len(frames_rgb) - 1, min(n_palette_samples, len(frames_rgb))).round().astype(int))
+    w, h = frames_rgb[0].size
+    composite = Image.new("RGB", (w, h * len(sample_idx)))
+    for row, idx in enumerate(sample_idx):
+        composite.paste(frames_rgb[int(idx)], (0, row * h))
+    global_pal = composite.quantize(colors=256, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
+    q_frames = [fr.quantize(palette=global_pal, dither=Image.Dither.NONE) for fr in frames_rgb]
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    duration_ms = max(10, round(1000.0 / float(fps)))
+    q_frames[0].save(
+        out_path,
+        save_all=True,
+        append_images=q_frames[1:],
+        duration=duration_ms,
+        loop=0,
+        optimize=False,
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Animate the BC control wave solving (K + alpha G) f = b")
+    parser.add_argument(
+        "--gamma",
+        choices=("full", "quarter-arc"),
+        default="full",
+        help="Active boundary Gamma on the curved P2 unit disk",
+    )
+    parser.add_argument("--h5", type=Path, default=None, help="Archived trace HDF5 path")
+    parser.add_argument("--alpha", type=float, default=1e-5, help="Tikhonov regularization parameter")
+    parser.add_argument(
+        "--tau",
+        type=float,
+        default=None,
+        help="Optional support constraint tau in (0, T]. Default None solves full unmasked K f = b.",
+    )
+    parser.add_argument("--T", type=float, default=1.2, help="Control time horizon T")
+    parser.add_argument("--n-ts", type=int, default=33, help="Number of temporal cubic B-splines")
+    parser.add_argument("--substeps", type=int, default=8, help="Recording substeps per temporal spline dt_s")
+    parser.add_argument("--h-scale", type=float, default=None, help="Mesh h_scale (default 0.14 full / 0.12 arc)")
+    parser.add_argument("--control-degree", type=int, default=1, help="Spatial boundary control FEM degree")
+    parser.add_argument("--solver", choices=("cg", "direct"), default="cg", help="Control linear solver")
+    parser.add_argument("--subdivide", type=int, default=None, help="Sub-triangulation level for 2D rendering")
+    parser.add_argument("--workers", type=int, default=4, help="Single-core workers for trace recording")
+    parser.add_argument("--fps", type=int, default=18, help="GIF frames per second")
+    parser.add_argument("--n-levels", type=int, default=33, help="Fixed number of clamped wave color contour levels")
+    parser.add_argument("--n-frames", type=int, default=96, help="Approximate number of animation frames on [0, T]")
+    parser.add_argument("--hold-frames", type=int, default=20, help="Extra paused frames at t = T")
+    parser.add_argument("--output-gif", type=Path, default=None)
+    parser.add_argument("--output-strip", type=Path, default=None)
+    args = parser.parse_args()
+
+    is_arc = args.gamma == "quarter-arc"
+    if args.h5 is None:
+        args.h5 = Path("outputs/bcm_disk_quarter_arc_traces.h5" if is_arc else "outputs/bcm_disk_traces.h5")
+    if args.output_gif is None:
+        args.output_gif = Path(
+            "outputs/bcm_control_wave_disk_quarter_arc.gif" if is_arc else "outputs/bcm_control_wave_disk.gif"
+        )
+    if args.output_strip is None:
+        args.output_strip = Path(
+            "outputs/bcm_control_wave_disk_quarter_arc_snapshots.png"
+            if is_arc
+            else "outputs/bcm_control_wave_snapshots.png"
+        )
+
+    mesh_builder = create_adapted_disk_with_arc_2d if is_arc else create_adapted_disk_2d
+    default_h = float(args.h_scale) if args.h_scale is not None else (0.12 if is_arc else 0.14)
+
+    # 1. Load archived traces (or record if missing)
+    if args.h5.exists():
+        print(f"Loading archived traces from {args.h5} ...")
+        ds = TraceDataset.load(args.h5)
+        h_scale = float(ds.metadata.get("h_scale", default_h))
+        control_degree = int(ds.metadata.get("control_degree", args.control_degree))
+    else:
+        print(
+            f"Recording curved P2 unit disk traces (gamma={args.gamma}, h_scale={default_h}, "
+            f"ctrl_deg={args.control_degree}, n_ts={args.n_ts}, substeps={args.substeps}, workers={args.workers}) ...",
+            flush=True,
+        )
+        h_scale = default_h
+        control_degree = int(args.control_degree)
+        basis_rec = CubicBSplineBasis(T=args.T, n_ts=args.n_ts)
+        grid_rec = basis_rec.recording_grid(substeps_per_spline=args.substeps)
+        factory = WaveSolverWorkerFactory(
+            mesh_factory=partial(mesh_builder, h_scale=h_scale, mesh_order=2),
+            time_config=TimeStepperConfig.suzuki4(dt=grid_rec.dt_r, t_end=2.0 * args.T, n_steps=grid_rec.n_tr - 1),
+            solver_config=SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0),
+            c=1.0,
+            gamma_tags=1,
+            control_degree=control_degree,
+        )
+        ds = record_response_tensor(
+            basis_rec,
+            grid_rec,
+            worker_factory=factory,
+            n_workers=args.workers,
+            archive_path=args.h5,
+            metadata={
+                "geometry": f"unit_disk_p2_{args.gamma}",
+                "method": "suzuki4",
+                "h_scale": h_scale,
+                "control_degree": control_degree,
+            },
+        )
+        print(
+            f"Recorded D of shape {ds.D.shape} ({ds.D.nbytes / 1e6:.2f} MB) "
+            f"in {ds.metadata['record_wall_time']:.2f}s -> {args.h5}",
+            flush=True,
+        )
+
+    recip = check_discrete_reciprocity(ds.D)
+    print(f"Discrete reciprocity max rel err: {recip.max_rel_error:.3e}", flush=True)
+
+    basis = ds.basis
+    grid = ds.grid
+    T = basis.T
+
+    # 2. Rebuild matching curved P2 disk mesh & WaveSolver
+    bundle = mesh_builder(h_scale=h_scale, mesh_order=2, comm=MPI.COMM_SELF)
+    problem = WaveProblem(mesh=bundle.mesh, c=1.0)
+    time_cfg = TimeStepperConfig.suzuki4(dt=grid.dt_r, t_end=T, n_steps=grid.n_tr_T - 1)
+    solver_cfg = SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0)
+
+    with WaveSolver(problem, time_cfg, solver_cfg) as solver:
+        solver.assemble()
+        cs = BoundaryControlSpace.from_domain(
+            bundle.mesh, solver.V, facet_tags=bundle.facet_tags, gamma_tags=1, control_degree=control_degree
+        )
+        assert cs.n_xs == ds.n_xs, f"Mesh DOF mismatch ({cs.n_xs} vs {ds.n_xs}); delete {args.h5} to re-record."
+
+        # 3. Assemble K_tilde and solve (K_tilde + alpha * G) f = b
+        conn = assemble_connecting_matrix(ds.D, basis, grid, quadrature="simpson")
+        print(
+            f"Assembled K_tilde ({conn.size}x{conn.size}) in {conn.assembly_time:.2f}s, "
+            f"asymmetry={conn.asymmetry_rel:.3e}",
+            flush=True,
+        )
+        G = build_spacetime_gram(basis.gram_matrix(), cs.G_x)
+        b = build_volume_rhs(basis, cs.b_x)
+
+        if args.tau is None:
+            active = np.arange(conn.size, dtype=np.int64)
+            tau_eff = T
+        else:
+            active = compute_support_mask(basis, cs, tau=float(args.tau))
+            tau_eff = float(args.tau)
+
+        ctrl_res = solve_control_problem(
+            conn.K_tilde,
+            G,
+            b,
+            active_indices=active,
+            alpha=args.alpha,
+            n_ts=basis.n_ts,
+            n_xs=cs.n_xs,
+            solver=args.solver,
+            preconditioner="gram_lu",
+            rtol=1e-12,
+        )
+        assert ctrl_res.converged, f"Control solve failed to converge (rel_res={ctrl_res.rel_residual:.2e})"
+
+        if is_arc:
+            exact_area = exact_quarter_arc_influence_area(tau_eff)
+            target_label = rf"Target $\mathbf{{1}}_{{M(\tau)}}$ ($\tau={tau_eff:.2f}$, Q1 arc)"
+        else:
+            exact_area = math.pi * tau_eff * (2.0 - tau_eff) if tau_eff < 1.0 else math.pi
+            target_label = (
+                r"Full disk target $u(T, x) \equiv 1$"
+                if tau_eff >= 1.0
+                else rf"Target $\mathbf{{1}}_{{M(\tau)}}$ ($\tau={tau_eff:.2f}$)"
+            )
+
+        print(
+            f"Solved control (gamma={args.gamma}, solver={args.solver}): alpha={args.alpha:.1e}, "
+            f"active={active.size}/{conn.size}, iters={ctrl_res.n_iters}, "
+            f"solve={ctrl_res.solve_time:.2f}s, rel_res={ctrl_res.rel_residual:.2e}",
+            flush=True,
+        )
+        print(
+            f"Recovered volume m_hat = {ctrl_res.volume_estimate:.6f} "
+            f"(exact |M({tau_eff:.2f})| = {exact_area:.6f}, "
+            f"rel err = {100*abs(ctrl_res.volume_estimate - exact_area)/exact_area:.3f}%)"
+        )
+
+        # 4. Run forward solver on [0, T] driven by f_alpha and record snapshots
+        F_mat = ctrl_res.f_full  # (N_ts, N_xs)
+        CT = cs.C.T.tocsr()
+        n_owned = solver.V.dofmap.index_map.size_local
+        n_steps_T = grid.n_tr_T - 1
+        rec_every = max(1, round(n_steps_T / max(1, args.n_frames)))
+
+        times_rec: list[float] = []
+        snaps_rec: list[np.ndarray] = []
+
+        def _rhs_fn(t_val: float, out_vec: object) -> bool:
+            idx, vals = basis.eval_active(t_val)
+            if idx.size == 0:
+                return False
+            spatial_w = vals @ F_mat[idx, :]
+            rhs_arr = CT @ spatial_w
+            with out_vec.localForm() as loc:  # type: ignore[attr-defined]
+                loc.array[:n_owned] = rhs_arr
+            return True
+
+        def _on_record(_rec_idx: int, t_val: float, u_owned: np.ndarray) -> None:
+            times_rec.append(float(t_val))
+            snaps_rec.append(u_owned.astype(np.float64, copy=True))
+
+        u_final = solver.solve_with_rhs_callable(
+            rhs_fn=_rhs_fn,
+            n_steps=n_steps_T,
+            record_every=rec_every,
+            on_record=_on_record,
+            return_final_u=True,
+            zero_initial_conditions=True,
+        )
+        assert u_final is not None
+        if abs(times_rec[-1] - T) > 1e-12:
+            times_rec.append(T)
+            snaps_rec.append(u_final)
+
+        times_arr = np.asarray(times_rec, dtype=np.float64)
+        snaps_arr = np.vstack(snaps_rec)
+
+        print(f"Final state u^f(T): min={u_final.min():.4f}, max={u_final.max():.4f}")
+
+        # 5. Precompute curved P2 sub-triangulation & 1D cross-section values
+        subdiv = int(args.subdivide) if args.subdivide is not None else (2 if h_scale <= 0.06 else 3)
+        tri, phi_fe, dofmap_cells, _ = _build_subtriangulation_and_eval_matrix(
+            bundle.mesh, solver.V, subdivide=subdiv
+        )
+        sub_frames = np.empty((snaps_arr.shape[0], tri.x.shape[0]), dtype=np.float64)
+        for k in range(snaps_arr.shape[0]):
+            sub_frames[k] = (snaps_arr[k][dofmap_cells] @ phi_fe.T).ravel()
+
+        s_line = np.linspace(-0.998, 0.998, 221)
+        line_pts = np.zeros((s_line.size, 3), dtype=np.float64)
+        if is_arc:
+            # Sample along the symmetry diagonal y = x from Q3 shadow (-1/sqrt2, -1/sqrt2) to arc midpoint (+1/sqrt2, +1/sqrt2)
+            inv_s2 = 1.0 / math.sqrt(2.0)
+            line_pts[:, 0] = s_line * inv_s2
+            line_pts[:, 1] = s_line * inv_s2
+            d_line = dist_to_quarter_arc(line_pts[:, 0], line_pts[:, 1])
+            target_line = np.where(d_line <= tau_eff, 1.0, 0.0)
+            line_xlabel = r"Signed radius $s$ along diagonal $y = x$ (arc at $s = +1$)"
+            line_legend_loc = "lower left"
+            line_curve_label = r"$u^{f_\alpha}(t, s/\sqrt{2}, s/\sqrt{2})$"
+        else:
+            line_pts[:, 0] = s_line
+            target_line = np.where(np.abs(s_line) >= max(0.0, 1.0 - tau_eff), 1.0, 0.0)
+            line_xlabel = "$x$ (diameter $y = 0$)"
+            line_legend_loc = "lower center"
+            line_curve_label = r"$u^{f_\alpha}(t, x, 0)$"
+
+        u_fn = fem.Function(solver.V)
+        line_frames = np.empty((snaps_arr.shape[0], s_line.size), dtype=np.float64)
+        for k in range(snaps_arr.shape[0]):
+            u_fn.x.array[:n_owned] = snaps_arr[k]
+            line_frames[k] = evaluate_on_points(bundle.mesh, u_fn, line_pts)
+
+        # Spatially averaged boundary flux control f_bar(t) = (1/|Gamma|) int_Gamma f(t, x) dS_e
+        t_dense = np.linspace(0.0, T, 401)
+        B_dense = basis.eval_matrix(t_dense)
+        f_mean_spatial = (F_mat @ cs.b_x) / cs.measure
+        f_bar_t = f_mean_spatial @ B_dense
+
+        # Fixed symmetric color scale & clamped discrete contour levels (odd count centers white at u=0)
+        vmax_wave = float(np.percentile(np.abs(sub_frames), 99.5))
+        vmax = max(1.35, min(2.2, math.ceil(vmax_wave * 10.0) / 10.0))
+        vmin = -vmax
+        n_levels = int(args.n_levels)
+        levels = np.linspace(vmin, vmax, n_levels + 1)
+        wave_cmap = plt.get_cmap("RdBu_r")
+        wave_norm = mcolors.BoundaryNorm(levels, ncolors=wave_cmap.N, clip=True)
+
+        theta_c = np.linspace(0.0, 2.0 * math.pi, 240)
+        theta_arc = np.linspace(0.0, 0.5 * math.pi, 80)
+
+        # Precompute domain-of-influence boundary contour on fine grid for quarter-arc
+        gx = np.linspace(-1.02, 1.02, 240)
+        GX, GY = np.meshgrid(gx, gx)
+        dist_grid = np.where(GX * GX + GY * GY <= 1.0, dist_to_quarter_arc(GX, GY), np.nan)
+
+        def _decorate_disk(ax_d: plt.Axes, show_legend: bool = False) -> None:
+            ax_d.plot(np.cos(theta_c), np.sin(theta_c), "k-", linewidth=1.1)
+            if is_arc:
+                ax_d.plot(
+                    np.cos(theta_arc),
+                    np.sin(theta_arc),
+                    color="#1a9850",
+                    linewidth=3.2,
+                    label=r"Active $\Gamma$ (quarter arc)",
+                )
+                if tau_eff < math.sqrt(2.0 + math.sqrt(2.0)):
+                    ax_d.contour(
+                        GX,
+                        GY,
+                        dist_grid,
+                        levels=[tau_eff],
+                        colors="k",
+                        linestyles="--",
+                        linewidths=1.2,
+                    )
+                    if show_legend:
+                        ax_d.plot([], [], "k--", linewidth=1.2, label=rf"$\partial M(\tau)$ ($\tau={tau_eff:.2f}$)")
+            elif tau_eff < 1.0:
+                r_in_wave = 1.0 - tau_eff
+                ax_d.plot(
+                    r_in_wave * np.cos(theta_c),
+                    r_in_wave * np.sin(theta_c),
+                    "k--",
+                    linewidth=1.1,
+                    alpha=0.8,
+                )
+            if show_legend and is_arc:
+                ax_d.legend(loc="lower left", fontsize=8, framealpha=0.9)
+
+        # 6. Save static 6-frame snapshot strip
+        strip_indices = np.linspace(0, len(times_arr) - 1, 6).round().astype(int)
+        fig_s, axes_s = plt.subplots(1, 6, figsize=(16.5, 3.25))
+        for ax_s, idx_f in zip(axes_s, strip_indices):
+            tpc = ax_s.tricontourf(
+                tri, sub_frames[idx_f], levels=levels, cmap=wave_cmap, norm=wave_norm, extend="both"
+            )
+            _decorate_disk(ax_s, show_legend=False)
+            ax_s.set_aspect("equal")
+            ax_s.set_xlim(-1.06, 1.06)
+            ax_s.set_ylim(-1.06, 1.06)
+            ax_s.set_xticks([])
+            ax_s.set_yticks([])
+            ax_s.set_title(f"$t = {times_arr[idx_f]:.2f}$", fontsize=10)
+        cbar_s = fig_s.colorbar(tpc, ax=axes_s, fraction=0.018, pad=0.02)
+        cbar_s.set_label(r"$u^{f_\alpha}(t, x)$")
+        gamma_desc = r"$\Gamma$ = quarter-circle arc" if is_arc else r"$\Gamma = \partial\Omega$"
+        fig_s.suptitle(
+            rf"Boundary Control Wave Solving $(\tilde{{K}} + \alpha G)f_\alpha = b$ "
+            rf"({gamma_desc}, $\alpha={args.alpha:.0e}$, $\hat{{m}}={ctrl_res.volume_estimate:.4f}$ vs. exact ${exact_area:.4f}$)",
+            fontsize=11.5,
+        )
+        args.output_strip.parent.mkdir(parents=True, exist_ok=True)
+        fig_s.savefig(args.output_strip, dpi=150, bbox_inches="tight")
+        plt.close(fig_s)
+
+        # 7. Render 2-column animated GIF with clamped contour levels & single shared global palette
+        frame_order = list(range(len(times_arr))) + [len(times_arr) - 1] * max(0, args.hold_frames)
+
+        fig = plt.figure(figsize=(11.8, 5.4), dpi=120)
+        gs = fig.add_gridspec(2, 2, width_ratios=[1.25, 1.0], height_ratios=[1.1, 0.9], wspace=0.42, hspace=0.50)
+        ax_field = fig.add_subplot(gs[:, 0])
+        ax_line = fig.add_subplot(gs[0, 1])
+        ax_ctrl = fig.add_subplot(gs[1, 1])
+
+        cf_holder: list[object] = [
+            ax_field.tricontourf(
+                tri, sub_frames[0], levels=levels, cmap=wave_cmap, norm=wave_norm, extend="both", zorder=1
+            )
+        ]
+        _decorate_disk(ax_field, show_legend=True)
+        ax_field.set_aspect("equal")
+        ax_field.set_xlim(-1.06, 1.06)
+        ax_field.set_ylim(-1.06, 1.06)
+        ax_field.set_xlabel("$x$")
+        ax_field.set_ylabel("$y$")
+        title_field = ax_field.set_title(r"$u^{f_\alpha}(t, x)$   |   $t = 0.00 / %.2f$" % T, fontsize=11)
+        sm = plt.cm.ScalarMappable(cmap=wave_cmap, norm=wave_norm)
+        sm.set_array([])
+        cbar = fig.colorbar(sm, ax=ax_field, fraction=0.046, pad=0.04, extend="both")
+        cbar.set_label(r"$u^{f_\alpha}(t, x)$")
+        cbar.ax.axhline(1.0, color="k", linestyle="--", linewidth=1.1)
+
+        # Cross-section panel
+        ax_line.plot(s_line, target_line, "k--", linewidth=1.4, label=target_label)
+        (wave_line,) = ax_line.plot(s_line, line_frames[0], color="#1f77b4", linewidth=2.0, label=line_curve_label)
+        y_lo = min(-0.18, float(np.min(line_frames)) - 0.12)
+        y_hi = max(1.25, float(np.max(line_frames)) + 0.15)
+        ax_line.set_xlim(-1.0, 1.0)
+        ax_line.set_ylim(y_lo, y_hi)
+        ax_line.set_xlabel(line_xlabel)
+        ax_line.set_ylabel("$u$")
+        ax_line.set_title("Cross-Section Convergence to Target State", fontsize=10)
+        ax_line.grid(True, alpha=0.3)
+        ax_line.legend(loc=line_legend_loc, fontsize=8)
+
+        # Boundary control panel
+        ax_ctrl.plot(t_dense, f_bar_t, color="#2ca02c", linewidth=1.6, label=r"Mean boundary flux $\bar{f}_\alpha(t)$")
+        ax_ctrl.axhline(0.0, color="0.5", linewidth=0.8)
+        cursor_line = ax_ctrl.axvline(0.0, color="tab:red", linewidth=1.6)
+        ax_ctrl.set_xlim(0.0, T)
+        f_lo = min(-0.18, float(np.min(f_bar_t)) - 0.15)
+        f_hi = max(0.5, float(np.max(f_bar_t)) * 1.15)
+        ax_ctrl.set_ylim(f_lo, f_hi)
+        ax_ctrl.set_xlabel("Time $t$")
+        ax_ctrl.set_ylabel(r"$\bar{f}_\alpha(t)$")
+        ax_ctrl.set_title(
+            rf"Boundary Control ($\alpha={args.alpha:.0e}$, $\hat{{m}}={ctrl_res.volume_estimate:.4f}$)",
+            fontsize=10,
+        )
+        ax_ctrl.grid(True, alpha=0.3)
+        ax_ctrl.legend(loc="upper right", fontsize=8)
+
+        rendered_unique: dict[int, Image.Image] = {}
+        for k in range(len(times_arr)):
+            t_cur = times_arr[k]
+            while cf_holder:
+                cf_holder.pop().remove()  # type: ignore[attr-defined]
+            cf_holder.append(
+                ax_field.tricontourf(
+                    tri, sub_frames[k], levels=levels, cmap=wave_cmap, norm=wave_norm, extend="both", zorder=1
+                )
+            )
+            wave_line.set_ydata(line_frames[k])
+            cursor_line.set_xdata([t_cur, t_cur])
+            suffix = "  [target reached]" if k == len(times_arr) - 1 else ""
+            title_field.set_text(rf"$u^{{f_\alpha}}(t, x)$   |   $t = {t_cur:.2f} / {T:.2f}${suffix}")
+            fig.canvas.draw()
+            rgba = np.asarray(fig.canvas.buffer_rgba())
+            rendered_unique[k] = Image.fromarray(rgba[:, :, :3].copy())
+        plt.close(fig)
+
+        all_frames = [rendered_unique[k] for k in frame_order]
+        save_fixed_palette_gif(all_frames, args.output_gif, fps=args.fps)
+
+        print(
+            f"Saved GIF:   {args.output_gif} ({args.output_gif.stat().st_size / 1e6:.2f} MB, "
+            f"{len(all_frames)} frames, {n_levels} fixed levels, global palette)"
+        )
+        print(f"Saved strip: {args.output_strip}")
+
+
+if __name__ == "__main__":
+    main()

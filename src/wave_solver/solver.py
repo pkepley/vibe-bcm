@@ -607,31 +607,50 @@ class WaveSolver:
 
         return kinetic + potential
 
-    def solve(
-        self,
-        callback: Callable[[int, float, fem.Function, fem.Function], None] | None = None,
-    ) -> SolutionHistory:
-        """Run the configured time integration from ``t = 0`` to ``n_steps * dt``."""
+    def mass_inner_product(self, u1: np.ndarray, u2: np.ndarray) -> float:
+        """Compute the discrete mass inner product ``u1^T M u2`` for owned DOF arrays."""
         if not self._assembled:
-            self.assemble()
+            raise RuntimeError("WaveSolver must be assembled before calling mass_inner_product().")
 
+        assert self._work is not None and self._u_tilde is not None and self._v_tilde is not None
+        n_owned = self.V.dofmap.index_map.size_local * self.V.dofmap.index_map_bs
+        arr1 = np.asarray(u1, dtype=np.float64).reshape(-1)
+        arr2 = np.asarray(u2, dtype=np.float64).reshape(-1)
+        if arr1.shape[0] != n_owned or arr2.shape[0] != n_owned:
+            raise ValueError(
+                f"Expected owned DOF vectors of length {n_owned}, got {arr1.shape[0]} and {arr2.shape[0]}."
+            )
+
+        with self._u_tilde.localForm() as loc:
+            loc.array[:n_owned] = arr1
+        self._u_tilde.ghostUpdate(addv=PETSc.InsertMode.INSERT, mode=PETSc.ScatterMode.FORWARD)
+
+        with self._v_tilde.localForm() as loc:
+            loc.array[:n_owned] = arr2
+        self._v_tilde.ghostUpdate(addv=PETSc.InsertMode.INSERT, mode=PETSc.ScatterMode.FORWARD)
+
+        self._apply_M(self._v_tilde, self._work)
+        return float(self._u_tilde.dot(self._work).real)
+
+    def _run_time_loop(
+        self,
+        rhs_setter: Callable[[float], None],
+        n_steps: int,
+        record_every: int,
+        on_record: Callable[[int, float, np.ndarray], None] | None = None,
+        callback: Callable[[int, float, fem.Function, fem.Function], None] | None = None,
+        record_final: bool = True,
+    ) -> None:
+        """Execute time stepping from ``t = 0`` for ``n_steps`` steps using ``rhs_setter``."""
         assert self._K is not None
         assert self._b is not None and self._r is not None and self._Ku is not None
         assert self._u_tilde is not None and self._v_tilde is not None
-
-        t_solve_start = time.perf_counter()
 
         tc = self.time_config
         cfg = self.solver_config
         dt = tc.dt
         beta = tc.beta
         gamma = tc.gamma
-        n_steps = tc.num_steps
-
-        # Initial conditions u_0, v_0
-        interpolate_spatial_into(self.u, self.problem.u0)
-        interpolate_spatial_into(self.v, self.problem.v0)
-        self.t = 0.0
 
         u_vec = self.u.x.petsc_vec
         v_vec = self.v.x.petsc_vec
@@ -640,7 +659,7 @@ class WaveSolver:
         v_tilde = self._v_tilde
 
         # Consistent initial acceleration: M a_0 = b(0) - K u_0
-        self._assemble_rhs(0.0)
+        rhs_setter(0.0)
         self._K.mult(u_vec, self._Ku)
         self._b.copy(result=self._r)
         self._r.axpy(-1.0, self._Ku)
@@ -651,17 +670,11 @@ class WaveSolver:
         self.a.x.scatter_forward()
 
         n_owned = self.V.dofmap.index_map.size_local * self.V.dofmap.index_map_bs
+        rec_idx = 0
+        if on_record is not None:
+            on_record(rec_idx, 0.0, self.u.x.array[:n_owned])
+            rec_idx += 1
 
-        times: list[float] = [0.0]
-        u_snaps: list[np.ndarray] = [self.u.x.array[:n_owned].astype(np.float64, copy=True)]
-        v_snaps: list[np.ndarray] | None = (
-            [self.v.x.array[:n_owned].astype(np.float64, copy=True)]
-            if cfg.record_velocity
-            else None
-        )
-        energies: list[float] | None = [self.compute_energy()] if cfg.compute_energy else None
-
-        record_every = cfg.record_every
         method = tc.method
         is_composition = tc.is_composition
 
@@ -704,8 +717,8 @@ class WaveSolver:
                 if coeff_a_v != 0.0:
                     v_tilde.axpy(coeff_a_v, a_vec)
 
-                # Assemble RHS at t_{n+1} and form residual r = b(t_{n+1}) - K u_tilde
-                self._assemble_rhs(t_next)
+                # Set RHS at t_{n+1} and form residual r = b(t_{n+1}) - K u_tilde
+                rhs_setter(t_next)
                 self._K.mult(u_tilde, self._Ku)
                 self._b.copy(result=self._r)
                 self._r.axpy(-1.0, self._Ku)
@@ -757,7 +770,7 @@ class WaveSolver:
                     v_vec.copy(result=v_tilde)
                     v_tilde.axpy(half_h, a_vec)
 
-                    self._assemble_rhs(t_sub)
+                    rhs_setter(t_sub)
                     self._K.mult(u_tilde, self._Ku)
                     self._b.copy(result=self._r)
                     self._r.axpy(-1.0, self._Ku)
@@ -796,7 +809,7 @@ class WaveSolver:
                 v_tilde.axpy(half_dt, rk_kv)
 
                 # Stage 2 at t_n + 0.5*dt
-                self._assemble_rhs(t_mid)
+                rhs_setter(t_mid)
                 self._K.mult(u_tilde, self._Ku)
                 self._b.copy(result=self._r)
                 self._r.axpy(-1.0, self._Ku)
@@ -825,7 +838,7 @@ class WaveSolver:
                 v_tilde.axpy(dt, rk_kv)
 
                 # Stage 4 at t_{n+1}
-                self._assemble_rhs(t_next)
+                rhs_setter(t_next)
                 self._K.mult(u_tilde, self._Ku)
                 self._b.copy(result=self._r)
                 self._r.axpy(-1.0, self._Ku)
@@ -836,14 +849,12 @@ class WaveSolver:
 
             self.t = t_next
 
-            should_record = (record_every > 0 and step % record_every == 0) or (step == n_steps)
-            if should_record:
-                times.append(t_next)
-                u_snaps.append(self.u.x.array[:n_owned].astype(np.float64, copy=True))
-                if v_snaps is not None:
-                    v_snaps.append(self.v.x.array[:n_owned].astype(np.float64, copy=True))
-                if energies is not None:
-                    energies.append(self.compute_energy())
+            should_record = (record_every > 0 and step % record_every == 0) or (
+                record_final and step == n_steps
+            )
+            if should_record and on_record is not None:
+                on_record(rec_idx, t_next, self.u.x.array[:n_owned])
+                rec_idx += 1
 
             if callback is not None:
                 self.u.x.scatter_forward()
@@ -865,6 +876,118 @@ class WaveSolver:
         self.v.x.scatter_forward()
         self.a.x.scatter_forward()
 
+    def solve_with_rhs_callable(
+        self,
+        rhs_fn: Callable[[float, PETSc.Vec], bool],
+        n_steps: int | None = None,
+        record_every: int = 1,
+        on_record: Callable[[int, float, np.ndarray], None] | None = None,
+        return_final_u: bool = False,
+        zero_initial_conditions: bool = True,
+    ) -> np.ndarray | None:
+        """Run time stepping using a pre-assembled RHS vector callable without UFL reassembly.
+
+        Parameters
+        ----------
+        rhs_fn:
+            Callable ``(t, out_vec) -> is_nonzero`` that writes the Galerkin load vector
+            ``b(t)`` into ``out_vec``. Returning ``False`` indicates an identically zero
+            RHS and triggers a fast zero-fill.
+        n_steps:
+            Number of time steps to execute. Defaults to ``self.time_config.num_steps``.
+        record_every:
+            Invoke ``on_record`` at ``t = 0`` and every ``record_every`` steps (``0`` disables
+            intermediate recording).
+        on_record:
+            Optional callback ``(rec_idx, t, u_owned)`` invoked synchronously at recorded steps.
+        return_final_u:
+            If True, return a ``float64`` copy of owned DOF values ``u`` at final step.
+        zero_initial_conditions:
+            If True (default for Boundary Control), initialize ``u(0) = v(0) = 0`` directly.
+            Otherwise interpolate ``self.problem.u0`` and ``self.problem.v0``.
+        """
+        if not self._assembled:
+            self.assemble()
+
+        assert self._b is not None
+        steps = self.time_config.num_steps if n_steps is None else int(n_steps)
+        if steps < 0:
+            raise ValueError(f"n_steps must be non-negative, got {steps}")
+
+        if zero_initial_conditions:
+            self.u.x.array[:] = 0.0
+            self.v.x.array[:] = 0.0
+            self.u.x.scatter_forward()
+            self.v.x.scatter_forward()
+        else:
+            interpolate_spatial_into(self.u, self.problem.u0)
+            interpolate_spatial_into(self.v, self.problem.v0)
+        self.t = 0.0
+
+        b_vec = self._b
+
+        def _rhs_setter(t_val: float) -> None:
+            nonzero = rhs_fn(t_val, b_vec)
+            if not nonzero:
+                b_vec.set(0.0)
+
+        self._run_time_loop(
+            rhs_setter=_rhs_setter,
+            n_steps=steps,
+            record_every=record_every,
+            on_record=on_record,
+            callback=None,
+            record_final=False,
+        )
+
+        if return_final_u:
+            n_owned = self.V.dofmap.index_map.size_local * self.V.dofmap.index_map_bs
+            return self.u.x.array[:n_owned].astype(np.float64, copy=True)
+        return None
+
+    def solve(
+        self,
+        callback: Callable[[int, float, fem.Function, fem.Function], None] | None = None,
+    ) -> SolutionHistory:
+        """Run the configured time integration from ``t = 0`` to ``n_steps * dt``."""
+        if not self._assembled:
+            self.assemble()
+
+        t_solve_start = time.perf_counter()
+
+        tc = self.time_config
+        cfg = self.solver_config
+        n_steps = tc.num_steps
+
+        # Initial conditions u_0, v_0
+        interpolate_spatial_into(self.u, self.problem.u0)
+        interpolate_spatial_into(self.v, self.problem.v0)
+        self.t = 0.0
+
+        n_owned = self.V.dofmap.index_map.size_local * self.V.dofmap.index_map_bs
+
+        times: list[float] = []
+        u_snaps: list[np.ndarray] = []
+        v_snaps: list[np.ndarray] | None = [] if cfg.record_velocity else None
+        energies: list[float] | None = [] if cfg.compute_energy else None
+
+        def _record(_rec_idx: int, t_val: float, u_owned: np.ndarray) -> None:
+            times.append(t_val)
+            u_snaps.append(u_owned.astype(np.float64, copy=True))
+            if v_snaps is not None:
+                v_snaps.append(self.v.x.array[:n_owned].astype(np.float64, copy=True))
+            if energies is not None:
+                energies.append(self.compute_energy())
+
+        self._run_time_loop(
+            rhs_setter=self._assemble_rhs,
+            n_steps=n_steps,
+            record_every=cfg.record_every,
+            on_record=_record,
+            callback=callback,
+            record_final=True,
+        )
+
         solve_time = time.perf_counter() - t_solve_start
 
         return SolutionHistory(
@@ -875,13 +998,13 @@ class WaveSolver:
             setup_time=self._setup_time,
             solve_time=solve_time,
             n_steps=n_steps,
-            dt=dt,
+            dt=tc.dt,
             dt_crit=self.dt_crit,
             metadata={
                 "method": tc.method,
                 "order": tc.order,
-                "beta": beta,
-                "gamma": gamma,
+                "beta": tc.beta,
+                "gamma": tc.gamma,
                 "degree": cfg.degree,
                 "lagrange_variant": resolve_lagrange_variant(cfg.degree, cfg.lagrange_variant),
                 "quadrature_degree": cfg.quadrature_degree,

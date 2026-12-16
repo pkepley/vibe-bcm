@@ -1,0 +1,198 @@
+"""Weak-form Blagoveshchenskii connecting operator K_tilde (dense BLAS and matrix-free FFT)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import time
+
+import numpy as np
+from scipy.fft import irfft, next_fast_len, rfft
+from scipy.sparse.linalg import LinearOperator
+
+from bcm.temporal import (
+    CubicBSplineBasis,
+    RecordingGrid,
+    build_blagoveshchenskii_kernels,
+)
+
+
+@dataclass
+class ConnectingMatrixResult:
+    """Result of dense weak-form connecting matrix assembly."""
+
+    M_mat: np.ndarray
+    K_tilde: np.ndarray
+    asymmetry_rel: float
+    n_ts: int
+    n_xs: int
+    quadrature: str
+    assembly_time: float
+
+    @property
+    def size(self) -> int:
+        return self.n_ts * self.n_xs
+
+
+def assemble_connecting_matrix(
+    D: np.ndarray,
+    basis: CubicBSplineBasis,
+    grid: RecordingGrid,
+    quadrature: str = "simpson",
+) -> ConnectingMatrixResult:
+    """Assemble the symmetric weak-form connecting matrix ``K_tilde`` in ``float64``.
+
+    Implements the Blagoveshchenskii identity:
+        M[(i', k), (i, j)] = int_0^{2T} Psi_{i'}(s) D_{k, j}(s - t_i) ds
+                           - int_0^{T}  Phi_i(t)   D_{j, k}(t - t_{i'}) dt
+    with ``K_tilde = 0.5 * (M + M^T)`` in row-major ``(i, j)`` ordering.
+    """
+    t0 = time.perf_counter()
+    D_arr = np.asarray(D, dtype=np.float64)
+    if D_arr.ndim != 3 or D_arr.shape[0] != D_arr.shape[1] or D_arr.shape[2] != grid.n_tr:
+        raise ValueError(
+            f"Expected D of shape (N_xs, N_xs, {grid.n_tr}), got {D_arr.shape}."
+        )
+
+    n_xs = D_arr.shape[0]
+    n_ts = basis.n_ts
+    n_tr = grid.n_tr
+    n_tr_T = grid.n_tr_T
+    shifts = grid.shifts
+
+    Psi, Phi = build_blagoveshchenskii_kernels(basis, grid, quadrature=quadrature)
+
+    M = np.zeros((n_ts, n_xs, n_ts, n_xs), dtype=np.float64)
+
+    # Term 1: integral_0^{2T} Psi_{i'}(s) * D_{k, j}(s - t_i) ds
+    for i in range(n_ts):
+        s = int(shifts[i])
+        M[:, :, i, :] += np.tensordot(Psi[:, s:], D_arr[:, :, : n_tr - s], axes=([1], [2]))
+
+    # Term 2: - integral_0^T Phi_i(t) * D_{j, k}(t - t_{i'}) dt
+    for i_p in range(n_ts):
+        s = int(shifts[i_p])
+        if s < n_tr_T:
+            term2 = np.tensordot(Phi[:, s:n_tr_T], D_arr[:, :, : n_tr_T - s], axes=([1], [2]))
+            # term2 has axes (i, j, k); transpose to (k, i, j)
+            M[i_p, :, :, :] -= term2.transpose(2, 0, 1)
+
+    n_total = n_ts * n_xs
+    M_mat = np.ascontiguousarray(M.reshape(n_total, n_total), dtype=np.float64)
+    norm_M = float(np.linalg.norm(M_mat, ord="fro"))
+    asymmetry_rel = (
+        float(np.linalg.norm(M_mat - M_mat.T, ord="fro")) / norm_M if norm_M > 0.0 else 0.0
+    )
+    K_tilde = 0.5 * (M_mat + M_mat.T)
+    elapsed = time.perf_counter() - t0
+
+    return ConnectingMatrixResult(
+        M_mat=M_mat,
+        K_tilde=K_tilde,
+        asymmetry_rel=asymmetry_rel,
+        n_ts=n_ts,
+        n_xs=n_xs,
+        quadrature=quadrature,
+        assembly_time=elapsed,
+    )
+
+
+class ConnectingLinearOperator(LinearOperator):
+    """Matrix-free FFT implementation of ``v -> K_tilde v = 0.5 * (M v + M^T v)``.
+
+    Avoids dense ``O(N^2)`` memory for large control dimensions (``N > 40,000``) while
+    matching dense ``assemble_connecting_matrix`` to machine precision.
+    """
+
+    def __init__(
+        self,
+        D: np.ndarray,
+        basis: CubicBSplineBasis,
+        grid: RecordingGrid,
+        quadrature: str = "simpson",
+    ) -> None:
+        D_arr = np.asarray(D, dtype=np.float64)
+        if D_arr.ndim != 3 or D_arr.shape[0] != D_arr.shape[1] or D_arr.shape[2] != grid.n_tr:
+            raise ValueError(
+                f"Expected D of shape (N_xs, N_xs, {grid.n_tr}), got {D_arr.shape}."
+            )
+
+        self.n_xs = int(D_arr.shape[0])
+        self.n_ts = int(basis.n_ts)
+        self.n_tr = int(grid.n_tr)
+        self.n_tr_T = int(grid.n_tr_T)
+        self.shifts = grid.shifts.astype(np.int64, copy=True)
+        self.quadrature = quadrature
+
+        self._Psi, self._Phi = build_blagoveshchenskii_kernels(basis, grid, quadrature=quadrature)
+
+        # Zero-padded length >= 2 * n_tr - 1 guarantees zero circular wrap-around
+        self._n_fft = int(next_fast_len(2 * self.n_tr - 1))
+        self._D_fft = rfft(D_arr, n=self._n_fft, axis=2)  # (N_xs, N_xs, n_freq)
+
+        n_total = self.n_ts * self.n_xs
+        super().__init__(dtype=np.float64, shape=(n_total, n_total))
+
+    def apply_M(self, v: np.ndarray) -> np.ndarray:
+        """Apply the unsymmetrized connecting operator ``M v``."""
+        V = np.asarray(v, dtype=np.float64).reshape(self.n_ts, self.n_xs)
+        n_fft = self._n_fft
+
+        # Term 1: Psi @ (D * X)^T where X[j, shifts[i]] = V[i, j]
+        X = np.zeros((self.n_xs, self.n_tr), dtype=np.float64)
+        X[:, self.shifts] = V.T
+        X_fft = rfft(X, n=n_fft, axis=1)
+        W_fft = np.einsum("kjf,jf->kf", self._D_fft, X_fft)
+        W = irfft(W_fft, n=n_fft, axis=1)[:, : self.n_tr]
+        term1 = self._Psi @ W.T  # (N_ts, N_xs)
+
+        # Term 2: cross-correlation of Z = V^T @ Phi with D along time, sampled at shifts
+        Z = V.T @ self._Phi  # (N_xs, N_tr_T)
+        Z_fft = rfft(Z, n=n_fft, axis=1)
+        C_fft = np.einsum("jf,jkf->kf", Z_fft, np.conj(self._D_fft))
+        C_time = irfft(C_fft, n=n_fft, axis=1)
+        term2 = C_time[:, self.shifts].T  # (N_ts, N_xs)
+
+        return (term1 - term2).reshape(-1)
+
+    def apply_M_T(self, u: np.ndarray) -> np.ndarray:
+        """Apply the transpose ``M^T u``."""
+        U = np.asarray(u, dtype=np.float64).reshape(self.n_ts, self.n_xs)
+        n_fft = self._n_fft
+
+        # Term 1 transpose: cross-correlation of Q = U^T @ Psi with D along time, sampled at shifts
+        Q = U.T @ self._Psi  # (N_xs, N_tr)
+        Q_fft = rfft(Q, n=n_fft, axis=1)
+        R_fft = np.einsum("kf,kjf->jf", Q_fft, np.conj(self._D_fft))
+        R_time = irfft(R_fft, n=n_fft, axis=1)
+        term1_T = R_time[:, self.shifts].T  # (N_ts, N_xs)
+
+        # Term 2 transpose: -Phi @ (D * S)^T where S[k, shifts[i']] = U[i', k]
+        S = np.zeros((self.n_xs, self.n_tr), dtype=np.float64)
+        S[:, self.shifts] = U.T
+        S_fft = rfft(S, n=n_fft, axis=1)
+        W2_fft = np.einsum("jkf,kf->jf", self._D_fft, S_fft)
+        W2 = irfft(W2_fft, n=n_fft, axis=1)[:, : self.n_tr_T]
+        term2_T = self._Phi @ W2.T  # (N_ts, N_xs)
+
+        return (term1_T - term2_T).reshape(-1)
+
+    def _matvec(self, x: np.ndarray) -> np.ndarray:
+        x_flat = np.asarray(x, dtype=np.float64).reshape(-1)
+        return 0.5 * (self.apply_M(x_flat) + self.apply_M_T(x_flat))
+
+    def _rmatvec(self, x: np.ndarray) -> np.ndarray:
+        return self._matvec(x)
+
+    def restricted(self, active_indices: np.ndarray) -> LinearOperator:
+        """Return a symmetric ``LinearOperator`` representing ``K_tilde[I, I]``."""
+        idx = np.asarray(active_indices, dtype=np.int64).reshape(-1)
+        n_act = int(idx.size)
+        n_full = self.shape[0]
+
+        def _mv(v_act: np.ndarray) -> np.ndarray:
+            v_full = np.zeros(n_full, dtype=np.float64)
+            v_full[idx] = np.asarray(v_act, dtype=np.float64).reshape(-1)
+            out_full = self._matvec(v_full)
+            return out_full[idx]
+
+        return LinearOperator(shape=(n_act, n_act), matvec=_mv, rmatvec=_mv, dtype=np.float64)
