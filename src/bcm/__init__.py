@@ -20,6 +20,15 @@ from bcm.bdf import (
     make_tau_slab,
     make_tau_union_caps,
 )
+from bcm.boundary_basis import (
+    BoundaryCurve,
+    CircularArcCurve,
+    DiscreteReceiverArray,
+    GeometricBoundaryBasis,
+    LineSegmentCurve,
+    SpatialBasisProtocol,
+    boundary_curve_from_dict,
+)
 from bcm.connecting import (
     ConnectingLinearOperator,
     ConnectingMatrixResult,
@@ -61,6 +70,9 @@ from bcm.noise import (
 )
 from bcm.spatial import (
     BoundaryControlSpace,
+    GeometricAcquisitionSpace,
+    assemble_geometric_source_matrix,
+    assemble_receiver_eval_matrix,
     build_coarse_to_fine_prolongation,
     coarsen_boundary_mesh_1d,
 )
@@ -103,8 +115,19 @@ __all__ = [
     "eval_cubic_bspline_antiderivative",
     "quadrature_weights",
     "build_blagoveshchenskii_kernels",
+    # boundary_basis
+    "SpatialBasisProtocol",
+    "BoundaryCurve",
+    "LineSegmentCurve",
+    "CircularArcCurve",
+    "boundary_curve_from_dict",
+    "GeometricBoundaryBasis",
+    "DiscreteReceiverArray",
     # spatial
     "BoundaryControlSpace",
+    "GeometricAcquisitionSpace",
+    "assemble_geometric_source_matrix",
+    "assemble_receiver_eval_matrix",
     "build_coarse_to_fine_prolongation",
     "coarsen_boundary_mesh_1d",
     # geometries

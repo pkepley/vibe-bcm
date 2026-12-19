@@ -72,6 +72,7 @@ def _build_scenario(
         solver_config=SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0),
         c=c,
         gamma_tags=1,
+        acquisition_mode="exact_galerkin",
         control_degree=1,
     )
     ds = record_response_tensor(basis, grid, worker_factory=factory, n_workers=_N_WORKERS)

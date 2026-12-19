@@ -282,6 +282,7 @@ def test_multiprocessing_spawn_matches_serial() -> None:
         solver_config=SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0),
         c=1.0,
         gamma_tags=1,
+        acquisition_mode="exact_galerkin",
         control_degree=1,
     )
 

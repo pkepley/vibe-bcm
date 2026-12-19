@@ -17,21 +17,30 @@ from bcm.forward import _worker_record_chunk
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 4:
-        print("Usage: python -m bcm._worker <task.pkl> <chunk.npy> <meta.pkl>", file=sys.stderr)
+    if len(argv) not in (4, 5):
+        print("Usage: python -m bcm._worker <task.pkl> <chunk.npy> <meta.pkl> [raw_chunk.npy]", file=sys.stderr)
         return 2
 
     task_path = Path(argv[1])
     chunk_path = Path(argv[2])
     meta_path = Path(argv[3])
+    raw_path = Path(argv[4]) if len(argv) == 5 else None
 
     with task_path.open("rb") as fh:
         task_args = pickle.load(fh)
 
-    source_indices, chunk, spatial_meta = _worker_record_chunk(task_args)
+    source_indices, chunk, raw_chunk, spatial_meta = _worker_record_chunk(task_args)
     np.save(chunk_path, chunk)
+    has_raw = raw_chunk is not None and raw_path is not None
+    if has_raw:
+        assert raw_path is not None and raw_chunk is not None
+        np.save(raw_path, raw_chunk)
 
-    payload = {"source_indices": source_indices, "spatial_meta": spatial_meta}
+    payload = {
+        "source_indices": source_indices,
+        "spatial_meta": spatial_meta,
+        "has_raw_chunk": has_raw,
+    }
     with meta_path.open("wb") as fh:
         pickle.dump(payload, fh, protocol=pickle.HIGHEST_PROTOCOL)
     return 0
