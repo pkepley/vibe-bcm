@@ -9,7 +9,8 @@ Uses variable-c adaptive Gmsh meshing (h(x) ~ h_scale * c(x)) and solves the 2D 
 |grad d_c| = 1/c(x) via Fast Sweeping to overlay the exact warped geodesic domain of influence
 M_c(T) = {x in Omega : d_c(x, Gamma) <= T} and live expanding wavefront d_c(x, Gamma) = t.
 
-Saves ``outputs/bcm_control_wave_two_lenses.gif`` and ``outputs/bcm_control_wave_two_lenses_snapshots.png``.
+Saves ``outputs/bcm_control_wave_two_lenses.gif`` and ``outputs/bcm_control_wave_two_lenses_snapshots.png``
+(or ``*_tier3.*`` when invoked with ``--tier tier3``).
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import argparse
 from functools import partial
 import math
 from pathlib import Path
+import time
 
 import matplotlib
 
@@ -31,6 +33,7 @@ import numpy as np
 from PIL import Image
 
 from bcm import (
+    AlphaSelectionResult,
     BoundaryControlSpace,
     CubicBSplineBasis,
     GaussianLensSpeed,
@@ -43,6 +46,7 @@ from bcm import (
     compute_support_mask,
     create_adapted_disk_with_arc_2d,
     record_response_tensor,
+    select_regularization_parameter,
     solve_control_problem,
 )
 from wave_solver import SolverConfig, TimeStepperConfig, WaveProblem, WaveSolver, compute_cfl_diagnostics
@@ -56,6 +60,39 @@ TWO_LENS_SPEED = GaussianLensSpeed(
         (0.30, -0.25, 0.16, -0.50),  # narrow low-velocity lens (c_min ~ 0.50)
     ),
 )
+
+TIER_PRESETS: dict[str, dict[str, object]] = {
+    "baseline": {
+        "n_ts": 102,
+        "substeps": 6,
+        "h_scale": 0.055,
+        "h_min": 0.025,
+        "h_max": 0.095,
+        "control_degree": 2,
+        "alpha": 1e-6,
+        "solver": "direct",
+        "eikonal_grid": 301,
+        "h5": Path("outputs/bcm_disk_two_lenses_traces.h5"),
+        "output_gif": Path("outputs/bcm_control_wave_two_lenses.gif"),
+        "output_strip": Path("outputs/bcm_control_wave_two_lenses_snapshots.png"),
+        "output_mesh": Path("outputs/bcm_two_lenses_mesh.png"),
+    },
+    "tier3": {
+        "n_ts": 137,
+        "substeps": 6,
+        "h_scale": 0.04,
+        "h_min": 0.018,
+        "h_max": 0.075,
+        "control_degree": 2,
+        "alpha": 1e-7,
+        "solver": "direct",
+        "eikonal_grid": 401,
+        "h5": Path("outputs/bcm_disk_two_lenses_tier3_traces.h5"),
+        "output_gif": Path("outputs/bcm_control_wave_two_lenses_tier3.gif"),
+        "output_strip": Path("outputs/bcm_control_wave_two_lenses_tier3_snapshots.png"),
+        "output_mesh": Path("outputs/bcm_two_lenses_tier3_mesh.png"),
+    },
+}
 
 
 def solve_eikonal_disk_quarter_arc(
@@ -147,6 +184,7 @@ def plot_two_lens_mesh(
     dt_r: float,
     out_path: Path,
     n_xs: int | None = None,
+    tier_label: str | None = None,
 ) -> None:
     """Plot the variable-c adapted curved P2 mesh, local element size h_K, and local CFL."""
     mesh = bundle.mesh  # type: ignore[attr-defined]
@@ -230,8 +268,9 @@ def plot_two_lens_mesh(
         bbox=dict(boxstyle="round,pad=0.35", facecolor="white", alpha=0.88, edgecolor="0.4"),
     )
 
+    tier_suffix = f" ({tier_label})" if tier_label else ""
     fig.suptitle(
-        "Variable-Speed Two-Lens Adapted Curved P2 Mesh (Wide Fast Lens vs. Narrow Slow Lens)",
+        f"Variable-Speed Two-Lens Adapted Curved P2 Mesh{tier_suffix} (Wide Fast Lens vs. Narrow Slow Lens)",
         fontsize=12,
     )
     fig.tight_layout()
@@ -241,39 +280,207 @@ def plot_two_lens_mesh(
     print(f"Saved mesh:  {out_path}")
 
 
+def plot_alpha_selection_diagnostics(
+    sel: AlphaSelectionResult,
+    out_path: Path,
+    tier_label: str | None = None,
+) -> None:
+    """Plot 3-panel ground-truth-free diagnostics for principled Tikhonov alpha selection."""
+    valid = np.isfinite(sel.solution_norms) & np.isfinite(sel.residual_norms)
+    alphas = sel.alphas[valid]
+    etas = sel.solution_norms[valid]
+    rhos = sel.residual_norms[valid]
+    kappas = sel.curvatures[valid]
+    q_scores = sel.quasi_opt_scores[valid]
+    vols = sel.volume_estimates[valid]
+    idx_star = int(np.argmin(np.abs(alphas - sel.alpha)))
+
+    fig, axes = plt.subplots(1, 3, figsize=(16.5, 4.6), dpi=150)
+
+    # Panel 1: Log-log L-curve (rho vs. eta)
+    ax = axes[0]
+    ax.loglog(rhos, etas, "o-", color="#1f77b4", linewidth=1.6, markersize=4.5, label="Evaluated $\\alpha$")
+    ax.loglog(
+        [rhos[idx_star]],
+        [etas[idx_star]],
+        "*",
+        color="tab:red",
+        markersize=13,
+        zorder=5,
+        label=rf"Selected $\alpha^*={sel.alpha:.2e}$",
+    )
+    ax.set_xlabel(r"Normal-Eq. Residual $\rho(\alpha) = \|\tilde{K}f_\alpha - b\|_{G^{-1}}$")
+    ax.set_ylabel(r"Control Norm $\eta(\alpha) = \|f_\alpha\|_G$")
+    ax.set_title("L-Curve (Log-Log)")
+    ax.grid(True, which="both", alpha=0.28)
+    ax.legend(loc="upper right", fontsize=8.5)
+
+    # Panel 2: Analytical L-curve curvature & normalized quasi-optimality
+    ax = axes[1]
+    l1 = ax.semilogx(alphas, kappas, "o-", color="#1f77b4", linewidth=1.6, markersize=4.0, label=r"Curvature $\kappa(\alpha)$")
+    ax.axvline(sel.alpha, color="tab:red", linestyle="--", linewidth=1.4)
+    ax.set_xlabel(r"Regularization $\alpha$")
+    ax.set_ylabel(r"L-Curve Curvature $\kappa(\alpha)$", color="#1f77b4")
+    ax.tick_params(axis="y", labelcolor="#1f77b4")
+    ax.grid(True, which="both", alpha=0.25)
+
+    ax_r = ax.twinx()
+    l2 = ax_r.semilogx(
+        alphas,
+        q_scores,
+        "s--",
+        color="#d95f02",
+        linewidth=1.5,
+        markersize=3.8,
+        label=r"Quasi-Opt. $Q_{\mathrm{rel}}(\alpha)$",
+    )
+    ax_r.set_ylabel(r"$Q_{\mathrm{rel}}(\alpha) = \|\alpha\,\partial_\alpha f_\alpha\|_G / \|f_\alpha\|_G$", color="#d95f02")
+    ax_r.tick_params(axis="y", labelcolor="#d95f02")
+    lines = l1 + l2
+    ax.legend(lines, [ln.get_label() for ln in lines], loc="best", fontsize=8.2)
+    ax.set_title(r"Analytical $\kappa(\alpha)$ & Quasi-Optimality")
+
+    # Panel 3: Relative Morozov discrepancy & recovered volume stability
+    ax = axes[2]
+    rel_rho = rhos / max(sel.b_gram_inv_norm, 1e-30)
+    l3 = ax.loglog(
+        alphas,
+        rel_rho,
+        "o-",
+        color="#2ca02c",
+        linewidth=1.6,
+        markersize=4.0,
+        label=r"$\rho(\alpha) / \|b\|_{G^{-1}}$",
+    )
+    if sel.morozov_target is not None and sel.b_gram_inv_norm > 0.0:
+        rel_tgt = sel.morozov_target / sel.b_gram_inv_norm
+        ax.axhline(rel_tgt, color="k", linestyle=":", linewidth=1.3, label=rf"Morozov $\tau\delta_{{\mathrm{{rel}}}}={rel_tgt:.2e}$")
+    ax.axvline(sel.alpha, color="tab:red", linestyle="--", linewidth=1.4)
+    ax.set_xlabel(r"Regularization $\alpha$")
+    ax.set_ylabel(r"Relative Discrepancy $\rho(\alpha) / \|b\|_{G^{-1}}$", color="#2ca02c")
+    ax.tick_params(axis="y", labelcolor="#2ca02c")
+    ax.grid(True, which="both", alpha=0.25)
+
+    ax_v = ax.twinx()
+    l4 = ax_v.semilogx(alphas, vols, "^:", color="#7570b3", linewidth=1.4, markersize=4.0, label=r"$\hat{m}(\alpha) = f_\alpha^T b$")
+    ax_v.set_ylabel(r"Recovered Area $\hat{m}(\alpha)$", color="#7570b3")
+    ax_v.tick_params(axis="y", labelcolor="#7570b3")
+    lines3 = list(ax.get_lines()) + l4
+    labels3 = [ln.get_label() for ln in lines3 if not str(ln.get_label()).startswith("_")]
+    valid_lines3 = [ln for ln in lines3 if not str(ln.get_label()).startswith("_")]
+    ax.legend(valid_lines3, labels3, loc="lower right", fontsize=8.0)
+    ax.set_title(r"Morozov Discrepancy & $\hat{m}(\alpha)$")
+
+    method_pretty = {
+        "l_curve": "L-Curve",
+        "quasi_optimality": "Quasi-Optimality",
+        "morozov": "Morozov Discrepancy",
+    }.get(sel.method, sel.method)
+    tier_suffix = f" [{tier_label}]" if tier_label else ""
+    fig.suptitle(
+        rf"Principled $\alpha$-Selection{tier_suffix}: {method_pretty} "
+        rf"($\alpha^* = {sel.alpha:.3e}$, $\eta^* = {etas[idx_star]:.1f}$, $\hat{{m}}^* = {vols[idx_star]:.4f}$)",
+        fontsize=11.5,
+    )
+    fig.tight_layout()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"Saved alpha diagnostics: {out_path}")
+
+
 def main() -> None:
+    t_wall_start = time.perf_counter()
     parser = argparse.ArgumentParser(description="Two-lens inhomogeneous curved disk BC control wave GIF")
+    parser.add_argument(
+        "--tier",
+        choices=("baseline", "tier3"),
+        default="baseline",
+        help="Resolution preset: 'baseline' (h_scale=0.055, N=6,018) or 'tier3' (h_scale=0.04, N=11,097)",
+    )
     parser.add_argument("--T", type=float, default=1.05, help="Control time horizon T")
-    parser.add_argument("--n-ts", type=int, default=102, help="Number of temporal cubic B-splines")
-    parser.add_argument("--substeps", type=int, default=6, help="Recording substeps per dt_s")
-    parser.add_argument("--h-scale", type=float, default=0.055, help="Variable-c mesh h_scale")
-    parser.add_argument("--control-degree", type=int, default=2, help="Spatial boundary control degree")
-    parser.add_argument("--alpha", type=float, default=1e-6, help="Tikhonov regularization parameter")
+    parser.add_argument("--n-ts", type=int, default=None, help="Number of temporal cubic B-splines")
+    parser.add_argument("--substeps", type=int, default=None, help="Recording substeps per dt_s")
+    parser.add_argument("--h-scale", type=float, default=None, help="Variable-c mesh h_scale")
+    parser.add_argument("--h-min", type=float, default=None, help="Variable-c mesh minimum element size")
+    parser.add_argument("--h-max", type=float, default=None, help="Variable-c mesh maximum element size")
+    parser.add_argument("--control-degree", type=int, default=None, help="Spatial boundary control degree")
+    parser.add_argument(
+        "--alpha",
+        type=float,
+        default=None,
+        help="Fixed Tikhonov regularization parameter (implies --alpha-method fixed unless --alpha-method is also set)",
+    )
+    parser.add_argument(
+        "--alpha-method",
+        choices=("morozov", "l_curve", "quasi_optimality", "fixed"),
+        default=None,
+        help="Regularization selection rule (default: 'morozov', or 'fixed' if --alpha is passed)",
+    )
+    parser.add_argument("--alpha-min", type=float, default=1e-9, help="Lower search bound for principled alpha selection")
+    parser.add_argument("--alpha-max", type=float, default=1e-2, help="Upper search bound for principled alpha selection")
+    parser.add_argument("--alpha-grid", type=int, default=13, help="Log-spaced alpha grid points for l_curve/quasi_optimality")
+    parser.add_argument("--alpha-refine", type=int, default=3, help="Golden-section refinement steps for l_curve/quasi_optimality")
+    parser.add_argument("--noise-level", type=float, default=None, help="Absolute discrepancy level delta for --alpha-method morozov")
+    parser.add_argument(
+        "--noise-level-rel",
+        type=float,
+        default=None,
+        help="Relative discrepancy level delta / ||b||_{G^{-1}} for --alpha-method morozov (default 1e-4 if neither noise flag is set)",
+    )
+    parser.add_argument("--morozov-tau", type=float, default=1.05, help="Safety factor tau > 1 for Morozov discrepancy")
+    parser.add_argument("--output-alpha-plot", type=Path, default=None, help="Output PNG path for alpha-selection diagnostic plot")
+    parser.add_argument("--solver", choices=("direct", "cg"), default=None, help="Control linear solver")
+    parser.add_argument("--eikonal-grid", type=int, default=None, help="Grid resolution for 2D eikonal reference")
     parser.add_argument("--tau", type=float, default=None, help="Optional partial support constraint tau <= T")
     parser.add_argument("--workers", type=int, default=14, help="Single-core subprocess workers")
     parser.add_argument("--fps", type=int, default=18, help="GIF frames per second")
     parser.add_argument("--n-levels", type=int, default=33, help="Fixed number of clamped wave color contour levels")
     parser.add_argument("--n-frames", type=int, default=96, help="Frames across [0, T]")
     parser.add_argument("--hold-frames", type=int, default=20, help="Paused frames at t = T")
-    parser.add_argument("--h5", type=Path, default=Path("outputs/bcm_disk_two_lenses_traces.h5"))
-    parser.add_argument("--output-gif", type=Path, default=Path("outputs/bcm_control_wave_two_lenses.gif"))
-    parser.add_argument("--output-strip", type=Path, default=Path("outputs/bcm_control_wave_two_lenses_snapshots.png"))
-    parser.add_argument("--output-mesh", type=Path, default=Path("outputs/bcm_two_lenses_mesh.png"))
+    parser.add_argument("--h5", type=Path, default=None)
+    parser.add_argument("--output-gif", type=Path, default=None)
+    parser.add_argument("--output-strip", type=Path, default=None)
+    parser.add_argument("--output-mesh", type=Path, default=None)
     parser.add_argument("--mesh-only", action="store_true", help="Only plot the adapted curved mesh and exit")
     args = parser.parse_args()
 
+    preset = TIER_PRESETS[args.tier]
+    n_ts = int(args.n_ts) if args.n_ts is not None else int(preset["n_ts"])  # type: ignore[arg-type]
+    substeps = int(args.substeps) if args.substeps is not None else int(preset["substeps"])  # type: ignore[arg-type]
+    h_scale_cfg = float(args.h_scale) if args.h_scale is not None else float(preset["h_scale"])  # type: ignore[arg-type]
+    h_min_cfg = float(args.h_min) if args.h_min is not None else float(preset["h_min"])  # type: ignore[arg-type]
+    h_max_cfg = float(args.h_max) if args.h_max is not None else float(preset["h_max"])  # type: ignore[arg-type]
+    control_degree_cfg = (
+        int(args.control_degree) if args.control_degree is not None else int(preset["control_degree"])  # type: ignore[arg-type]
+    )
+    alpha = float(args.alpha) if args.alpha is not None else float(preset["alpha"])  # type: ignore[arg-type]
+    if args.alpha_method is not None:
+        alpha_method = str(args.alpha_method)
+    elif args.alpha is not None:
+        alpha_method = "fixed"
+    else:
+        alpha_method = "morozov"
+    solver_name = str(args.solver) if args.solver is not None else str(preset["solver"])
+    eikonal_grid = (
+        int(args.eikonal_grid) if args.eikonal_grid is not None else int(preset["eikonal_grid"])  # type: ignore[arg-type]
+    )
+    h5_path: Path = args.h5 if args.h5 is not None else preset["h5"]  # type: ignore[assignment]
+    output_gif: Path = args.output_gif if args.output_gif is not None else preset["output_gif"]  # type: ignore[assignment]
+    output_strip: Path = args.output_strip if args.output_strip is not None else preset["output_strip"]  # type: ignore[assignment]
+    output_mesh: Path = args.output_mesh if args.output_mesh is not None else preset["output_mesh"]  # type: ignore[assignment]
+    tier_label = "Tier 3" if args.tier == "tier3" else None
+
     c_func = TWO_LENS_SPEED
-    h_min = 0.025
-    h_max = 0.095
 
     if args.mesh_only:
-        basis_tmp = CubicBSplineBasis(T=args.T, n_ts=args.n_ts)
-        grid_tmp = basis_tmp.recording_grid(substeps_per_spline=args.substeps)
+        basis_tmp = CubicBSplineBasis(T=args.T, n_ts=n_ts)
+        grid_tmp = basis_tmp.recording_grid(substeps_per_spline=substeps)
         bundle_m = create_adapted_disk_with_arc_2d(
             c_func=c_func,
-            h_scale=args.h_scale,
-            h_min=h_min,
-            h_max=h_max,
+            h_scale=h_scale_cfg,
+            h_min=h_min_cfg,
+            h_max=h_max_cfg,
             mesh_order=2,
             comm=MPI.COMM_SELF,
         )
@@ -281,27 +488,40 @@ def main() -> None:
 
         V_m = create_lagrange_space(bundle_m.mesh, 2)
         cs_m = BoundaryControlSpace.from_domain(
-            bundle_m.mesh, V_m, facet_tags=bundle_m.facet_tags, gamma_tags=1, control_degree=args.control_degree
+            bundle_m.mesh, V_m, facet_tags=bundle_m.facet_tags, gamma_tags=1, control_degree=control_degree_cfg
         )
-        plot_two_lens_mesh(bundle_m, V_m, c_func, grid_tmp.dt_r, args.output_mesh, n_xs=cs_m.n_xs)
+        plot_two_lens_mesh(
+            bundle_m,
+            V_m,
+            c_func,
+            grid_tmp.dt_r,
+            output_mesh,
+            n_xs=cs_m.n_xs,
+            tier_label=tier_label,
+        )
         return
 
-    # 1. Load archived traces or record via 14 single-core workers
-    if args.h5.exists():
-        print(f"Loading archived traces from {args.h5} ...", flush=True)
-        ds = TraceDataset.load(args.h5)
-        h_scale = float(ds.metadata.get("h_scale", args.h_scale))
-        control_degree = int(ds.metadata.get("control_degree", args.control_degree))
+    # 1. Load archived traces or record via single-core subprocess workers
+    if h5_path.exists():
+        print(f"Loading archived traces from {h5_path} ...", flush=True)
+        ds = TraceDataset.load(h5_path)
+        h_scale = float(ds.metadata.get("h_scale", h_scale_cfg))
+        h_min = float(ds.metadata.get("h_min", h_min_cfg))
+        h_max = float(ds.metadata.get("h_max", h_max_cfg))
+        control_degree = int(ds.metadata.get("control_degree", control_degree_cfg))
     else:
         print(
-            f"Recording variable-c two-lens disk traces (h_scale={args.h_scale}, ctrl_deg={args.control_degree}, "
-            f"T={args.T}, n_ts={args.n_ts}, substeps={args.substeps}, workers={args.workers}) ...",
+            f"Recording variable-c two-lens disk traces (tier={args.tier}, h_scale={h_scale_cfg}, "
+            f"h=[{h_min_cfg}, {h_max_cfg}], ctrl_deg={control_degree_cfg}, T={args.T}, n_ts={n_ts}, "
+            f"substeps={substeps}, workers={args.workers}) ...",
             flush=True,
         )
-        h_scale = float(args.h_scale)
-        control_degree = int(args.control_degree)
-        basis_rec = CubicBSplineBasis(T=args.T, n_ts=args.n_ts)
-        grid_rec = basis_rec.recording_grid(substeps_per_spline=args.substeps)
+        h_scale = h_scale_cfg
+        h_min = h_min_cfg
+        h_max = h_max_cfg
+        control_degree = control_degree_cfg
+        basis_rec = CubicBSplineBasis(T=args.T, n_ts=n_ts)
+        grid_rec = basis_rec.recording_grid(substeps_per_spline=substeps)
         factory = WaveSolverWorkerFactory(
             mesh_factory=partial(
                 create_adapted_disk_with_arc_2d,
@@ -322,17 +542,20 @@ def main() -> None:
             grid_rec,
             worker_factory=factory,
             n_workers=args.workers,
-            archive_path=args.h5,
+            archive_path=h5_path,
             metadata={
                 "geometry": "unit_disk_p2_quarter_arc_two_lenses",
+                "tier": args.tier,
                 "method": "suzuki4",
                 "h_scale": h_scale,
+                "h_min": h_min,
+                "h_max": h_max,
                 "control_degree": control_degree,
             },
         )
         print(
             f"Recorded D of shape {ds.D.shape} ({ds.D.nbytes / 1e6:.2f} MB) "
-            f"in {ds.metadata['record_wall_time']:.2f}s -> {args.h5}",
+            f"in {ds.metadata['record_wall_time']:.2f}s -> {h5_path}",
             flush=True,
         )
 
@@ -344,8 +567,11 @@ def main() -> None:
     T = basis.T
 
     # 2. Compute exact eikonal travel-time field d_c(x, Gamma)
-    print("Solving 2D eikonal equation for exact geodesic domain of influence M_c(T) ...", flush=True)
-    GX, GY, C_grid, U_eik, inside_grid = solve_eikonal_disk_quarter_arc(c_func, radius=1.0, n_grid=301)
+    print(
+        f"Solving 2D eikonal equation ({eikonal_grid}x{eikonal_grid}) for exact geodesic domain of influence M_c(T) ...",
+        flush=True,
+    )
+    GX, GY, C_grid, U_eik, inside_grid = solve_eikonal_disk_quarter_arc(c_func, radius=1.0, n_grid=eikonal_grid)
     h_grid = float(GX[0, 1] - GX[0, 0])
 
     # 3. Rebuild matching adapted curved P2 mesh & WaveSolver
@@ -363,11 +589,27 @@ def main() -> None:
 
     with WaveSolver(problem, time_cfg, solver_cfg) as solver:
         solver.assemble()
+        n_cells = bundle.mesh.topology.index_map(2).size_local
+        n_fem = solver.V.dofmap.index_map.size_local
         cs = BoundaryControlSpace.from_domain(
             bundle.mesh, solver.V, facet_tags=bundle.facet_tags, gamma_tags=1, control_degree=control_degree
         )
         assert cs.n_xs == ds.n_xs, f"Mesh DOF mismatch ({cs.n_xs} vs {ds.n_xs})."
-        plot_two_lens_mesh(bundle, solver.V, c_func, grid.dt_r, args.output_mesh, n_xs=cs.n_xs)
+        print(
+            f"Discretization: cells={n_cells:,}, N_fem={n_fem:,}, N_xs={cs.n_xs}, "
+            f"N_ts={basis.n_ts} (dt_s={basis.dt_s:.5f}), N_tr={grid.n_tr} (dt_r={grid.dt_r:.6f}), "
+            f"N={cs.n_xs * basis.n_ts:,}",
+            flush=True,
+        )
+        plot_two_lens_mesh(
+            bundle,
+            solver.V,
+            c_func,
+            grid.dt_r,
+            output_mesh,
+            n_xs=cs.n_xs,
+            tier_label=tier_label,
+        )
 
         conn = assemble_connecting_matrix(ds.D, basis, grid, quadrature="simpson")
         print(
@@ -385,20 +627,72 @@ def main() -> None:
             active = compute_support_mask(basis, cs, tau=float(args.tau))
             tau_eff = float(args.tau)
 
-        ctrl_res = solve_control_problem(
-            conn.K_tilde,
-            G,
-            b,
-            active_indices=active,
-            alpha=args.alpha,
-            n_ts=basis.n_ts,
-            n_xs=cs.n_xs,
-            solver="direct",
-        )
+        if alpha_method == "fixed":
+            ctrl_res = solve_control_problem(
+                conn.K_tilde,
+                G,
+                b,
+                active_indices=active,
+                alpha=alpha,
+                n_ts=basis.n_ts,
+                n_xs=cs.n_xs,
+                solver=solver_name,
+                preconditioner="gram_lu",
+                rtol=1e-12,
+            )
+            alpha_sel: AlphaSelectionResult | None = None
+        else:
+            morozov_abs = args.noise_level
+            morozov_rel = args.noise_level_rel
+            if alpha_method == "morozov" and morozov_abs is None and morozov_rel is None:
+                morozov_rel = 1e-4
+                print(
+                    "Morozov: no --noise-level/--noise-level-rel provided; "
+                    "using default relative discrepancy --noise-level-rel=1e-4.",
+                    flush=True,
+                )
+            print(
+                f"Selecting alpha via principled method={alpha_method!r} "
+                f"over [{args.alpha_min:.1e}, {args.alpha_max:.1e}] ...",
+                flush=True,
+            )
+            alpha_sel = select_regularization_parameter(
+                conn.K_tilde,
+                G,
+                b,
+                active_indices=active,
+                method=alpha_method,
+                alpha_range=(args.alpha_min, args.alpha_max),
+                n_grid=args.alpha_grid,
+                refine_steps=args.alpha_refine,
+                noise_level=morozov_abs,
+                noise_level_rel=morozov_rel,
+                morozov_tau=args.morozov_tau,
+                n_ts=basis.n_ts,
+                n_xs=cs.n_xs,
+                solver=solver_name,
+                preconditioner="gram_lu",
+                rtol=1e-12,
+            )
+            alpha = alpha_sel.alpha
+            ctrl_res = alpha_sel.control_result
+            print(
+                f"Selected alpha={alpha:.3e} via {alpha_method} in {alpha_sel.selection_time:.2f}s "
+                f"({alpha_sel.alphas.size} probes, ||b||_Ginv={alpha_sel.b_gram_inv_norm:.4f})",
+                flush=True,
+            )
+            default_alpha_plot = Path(
+                f"outputs/bcm_two_lenses_{'tier3_' if args.tier == 'tier3' else ''}alpha_{alpha_method}.png"
+            )
+            alpha_plot_path = args.output_alpha_plot if args.output_alpha_plot is not None else default_alpha_plot
+            plot_alpha_selection_diagnostics(alpha_sel, alpha_plot_path, tier_label=tier_label)
+
+        assert ctrl_res.converged, f"Control solve failed to converge (rel_res={ctrl_res.rel_residual:.2e})"
         exact_area = float(np.sum(inside_grid & (U_eik <= tau_eff)) * h_grid * h_grid)
+        solver_desc = "direct Cholesky" if solver_name == "direct" else f"PCG ({ctrl_res.n_iters} iters)"
         print(
-            f"Solved control (direct Cholesky): alpha={args.alpha:.1e}, active={active.size}/{conn.size}, "
-            f"solve={ctrl_res.solve_time:.2f}s, rel_res={ctrl_res.rel_residual:.2e}",
+            f"Solved control ({solver_desc}, method={alpha_method}): alpha={alpha:.3e}, "
+            f"active={active.size}/{conn.size}, solve={ctrl_res.solve_time:.2f}s, rel_res={ctrl_res.rel_residual:.2e}",
             flush=True,
         )
         print(
@@ -545,13 +839,15 @@ def main() -> None:
 
         cbar_s = fig_s.colorbar(tpc, ax=axes_s[1:], fraction=0.016, pad=0.018)
         cbar_s.set_label(r"$u^{f_\alpha}(t, x)$")
+        tier_tag = f" [{tier_label}]" if tier_label else ""
+        method_tag = f"{alpha_method}, " if alpha_method != "fixed" else ""
         fig_s.suptitle(
-            rf"Two-Lens Variable-Speed BC Wave Solving $(\tilde{{K}} + \alpha G)f_\alpha = b$ "
-            rf"($\alpha={args.alpha:.0e}$, $\hat{{m}}={ctrl_res.volume_estimate:.4f}$ vs. exact $|M_c|={exact_area:.4f}$)",
+            rf"Two-Lens Variable-Speed BC Wave{tier_tag} Solving $(\tilde{{K}} + \alpha G)f_\alpha = b$ "
+            rf"({method_tag}$\alpha={alpha:.2e}$, $\hat{{m}}={ctrl_res.volume_estimate:.4f}$ vs. exact $|M_c|={exact_area:.4f}$)",
             fontsize=11.5,
         )
-        args.output_strip.parent.mkdir(parents=True, exist_ok=True)
-        fig_s.savefig(args.output_strip, dpi=150, bbox_inches="tight")
+        output_strip.parent.mkdir(parents=True, exist_ok=True)
+        fig_s.savefig(output_strip, dpi=150, bbox_inches="tight")
         plt.close(fig_s)
 
         # 7. Animated GIF with clamped contour levels & single shared global 256-color palette
@@ -642,13 +938,15 @@ def main() -> None:
         plt.close(fig)
 
         all_frames = [rendered_unique[k] for k in frame_order]
-        save_fixed_palette_gif(all_frames, args.output_gif, fps=args.fps)
+        save_fixed_palette_gif(all_frames, output_gif, fps=args.fps)
 
+        total_wall = time.perf_counter() - t_wall_start
         print(
-            f"Saved GIF:   {args.output_gif} ({args.output_gif.stat().st_size / 1e6:.2f} MB, "
+            f"Saved GIF:   {output_gif} ({output_gif.stat().st_size / 1e6:.2f} MB, "
             f"{len(all_frames)} frames, {n_levels} fixed levels, global palette)"
         )
-        print(f"Saved strip: {args.output_strip}")
+        print(f"Saved strip: {output_strip}")
+        print(f"Total wall time: {total_wall:.2f}s ({total_wall / 60.0:.2f} min)", flush=True)
 
 
 if __name__ == "__main__":

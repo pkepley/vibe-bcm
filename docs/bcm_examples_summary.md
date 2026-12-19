@@ -14,7 +14,8 @@ All experiments were executed in `float64` precision on an **AMD Ryzen 9 3950X (
 | **2** | Full-boundary control wave GIF | Curved P2 unit disk ($c \equiv 1$, `h=0.14`) | Full boundary $\partial\Omega$ | P1: `45×33 = 1,485` ($T=1.2$) | PCG (`gram_lu`), $\alpha = 10^{-5}$ | $u^f(T) \in [0.9993, 1.0008]$ (`0.013%` rel. $L^2$ err vs. $1$), $\hat{m}=3.1416$ (`0.0011%` err) | `pixi run demo-bcm-gif` |
 | **3** | Quarter-arc control wave (Baseline) | Curved P2 unit disk ($c \equiv 1$, `h=0.12`) | Q1 quarter-circle arc $\theta \in [0, \pi/2]$ | P1: `15×33 = 495` ($T=1.2$) | PCG (`gram_lu`), $\alpha = 10^{-5}$ | Sculpted partial $\mathbf{1}_{M(1.2)}$ with Q3 shadow; $\hat{m}=2.2591$ vs. `2.4095` (`6.24%` err) | `pixi run demo-bcm-gif-arc` |
 | **4** | Quarter-arc control wave (Tier 3) | Curved P2 unit disk ($c \equiv 1$, `h=0.04`) | Q1 quarter-circle arc $\theta \in [0, \pi/2]$ | P2: `81×117 = 9,477` ($T=1.2$) | Direct Cholesky, $\alpha = 10^{-6}$ | Razor-sharp $\partial M(1.2)$ cusp; $\hat{m}=2.3369$ vs. `2.4095` (`3.01%` err), `6m 22s` total | See Example 4 below |
-| **5** | Two-lens inhomogeneous control wave | Variable-$c$ adapted P2 disk ($c \in [0.50, 1.75]$, `h=0.055`) | Q1 quarter-circle arc $\theta \in [0, \pi/2]$ | P2: `59×102 = 6,018` ($T=1.05$) | Direct Cholesky, $\alpha = 10^{-6}$ | Warped $\partial M_c(1.05)$ bulges past fast lens & indents through slow lens; $\hat{m}=2.2359$ vs. `2.3174` (`3.52%` err) | `pixi run demo-bcm-gif-lenses` |
+| **5** | Two-lens inhomogeneous control wave (Baseline) | Variable-$c$ adapted P2 disk ($c \in [0.50, 1.75]$, `h=0.055`) | Q1 quarter-circle arc $\theta \in [0, \pi/2]$ | P2: `59×102 = 6,018` ($T=1.05$) | Direct Cholesky, $\alpha = 10^{-6}$ | Warped $\partial M_c(1.05)$ bulges past fast lens & indents through slow lens; $\hat{m}=2.2359$ vs. `2.3174` (`3.52%` err) | `pixi run demo-bcm-gif-lenses` |
+| **6** | Two-lens inhomogeneous control wave (Tier 3) | Variable-$c$ adapted P2 disk ($c \in [0.50, 1.75]$, `h=0.04`) | Q1 quarter-circle arc $\theta \in [0, \pi/2]$ | P2: `81×137 = 11,097` ($T=1.05$) | Direct Cholesky, $\alpha = 10^{-7}$ | Sharper plateau across fast/slow lenses & slow-lens cusp; $\hat{m}=2.2633$ vs. `2.3196` (`2.42%` err), `~7m 07s` cold / `1m 13s` cached | `pixi run demo-bcm-gif-lenses-tier3` |
 
 ---
 
@@ -97,23 +98,48 @@ All experiments were executed in `float64` precision on an **AMD Ryzen 9 3950X (
 
 ---
 
-## Example 5: Inhomogeneous Two-Lens Medium with Opposite Velocity Contrasts
+## Examples 5 & 6: Inhomogeneous Two-Lens Medium with Opposite Velocity Contrasts (Baseline vs. Tier 3)
 
-- **Script**: [`examples/bcm/demo_bcm_two_lenses_gif.py`](../examples/bcm/demo_bcm_two_lenses_gif.py) (`pixi run demo-bcm-gif-lenses`)
+- **Script**: [`examples/bcm/demo_bcm_two_lenses_gif.py`](../examples/bcm/demo_bcm_two_lenses_gif.py)
+  - Baseline: `pixi run demo-bcm-gif-lenses`
+  - Tier 3: `pixi run demo-bcm-gif-lenses-tier3` (`--tier tier3`)
 - **Wave speed field** (`GaussianLensSpeed` in [`src/bcm/geometries.py`](../src/bcm/geometries.py)):
   $$c(x, y) = 1.0 + 0.75 \exp\!\left(-\frac{(x + 0.25)^2 + (y - 0.35)^2}{2 \cdot 0.24^2}\right) - 0.50 \exp\!\left(-\frac{(x - 0.30)^2 + (y + 0.25)^2}{2 \cdot 0.16^2}\right)$$
   - **Wide high-velocity lens**: center $(-0.25, +0.35)$, $\sigma = 0.24$ ($\text{FWHM} \approx 0.57$), peak $c_{\max} \approx 1.75$.
   - **Narrow low-velocity lens**: center $(+0.30, -0.25)$, $\sigma = 0.16$ ($\text{FWHM} \approx 0.38$), min $c_{\min} \approx 0.50$ (`3.5×` total velocity contrast).
-- **Discretization**: Variable-$c$ adapted curved P2 unit disk (`h_scale = 0.055`, $h \in [0.025, 0.095]$ refined automatically inside the slow lens; $N_{\text{fem}} = 5{,}006$), Q1 quarter-circle arc P2 control ($N_{x,s} = 59$), $T = 1.05$, $N_{t,s} = 102$ ($\Delta t_s = 0.01$, $N_{t,r} = 1{,}261$), $N = 6{,}018$, $\alpha = 10^{-6}$, direct Cholesky.
-- **Reference geometry**: Exact geodesic travel time $d_c(x, \Gamma)$ solved via 2D Godunov Fast Sweeping ($301 \times 301$ grid) to plot the live expanding wavefront $d_c(x, \Gamma) = t$ and exact domain-of-influence boundary $\partial M_c(1.05)$.
+- **Reference geometry**: Exact geodesic travel time $d_c(x, \Gamma)$ solved via 2D Godunov Fast Sweeping ($301 \times 301$ grid for Baseline, $401 \times 401$ grid for Tier 3) to plot the live expanding wavefront $d_c(x, \Gamma) = t$ and exact domain-of-influence boundary $\partial M_c(1.05)$.
 
-### Results (Total wall time: `3m 3s`)
-- **Recording (14 workers)**: `113.70 s` (`D` shape `(59, 59, 1261)`, `35.12 MB`).
-- **Discrete reciprocity**: `1.854e-14` on the variable-$c$ adapted curved P2 mesh.
-- **$\tilde{K}$ assembly (`6018 × 6018`)**: `3.76 s`, raw asymmetry `6.054e-15`.
-- **Direct Cholesky solve**: `2.49 s`, relative residual `1.73e-15`.
-- **Euclidean volume recovery**: $\hat{m}(1.05) = 2.2359$ vs. eikonal geodesic ball area $|M_c(1.05)| = 2.3174$ (**`3.52%`** relative error), recovered strictly from boundary data on $\Gamma$ without interior access.
+### Baseline vs. Tier 3 Comparison
+
+| Metric | Example 5: Baseline | Example 6: Tier 3 |
+| :--- | :--- | :--- |
+| Mesh `h_scale` ($[h_{\min}, h_{\max}]$) | `0.055` (`[0.025, 0.095]`) | `0.040` (`[0.018, 0.075]`) |
+| Mesh cells / $N_{\text{fem}}$ | `2,445` / `5,006` | `4,599` / `9,358` |
+| Spatial control space ($N_{x,s}$) | P2 (`59`) | P2 (`81`) |
+| Temporal splines ($N_{t,s}$, $\Delta t_s$) | `102` (`0.0100`) | `137` (`0.0075`) |
+| Total control DOFs $N$ | `6,018` | `11,097` (`1.84×`) |
+| Recording grid ($N_{t,r}$, $\Delta t_r$) | `1,261` (`1.67 ms`) | `1,681` (`1.25 ms`) |
+| Trace tensor $D$ size | `35.12 MB` | `88.23 MB` |
+| Recording wall time (14 workers) | `113.70 s` | `351.75 s` |
+| Discrete reciprocity | `1.854e-14` | `2.151e-14` |
+| $\tilde{K}$ assembly & asymmetry | `3.76 s`, `6.054e-15` | `16.02 s`, `8.081e-15` |
+| Control solve (Direct Cholesky) | `2.49 s` ($\alpha = 10^{-6}$, `1.73e-15`) | `14.93 s` ($\alpha = 10^{-7}$, `5.57e-15`) |
+| Total wall time (incl. GIF) | `3m 3s` | `~7m 07s` cold (`1m 13s` cached) |
+| Recovered area $\hat{m}(1.05)$ | `2.2359` vs. `2.3174` (`3.52%` err) | **`2.2633` vs. `2.3196` (`2.42%` err)** |
+
+### Key Takeaways
 - **Physical behavior**: The wave accelerates and bulges deeply into Q2/Q3 behind the wide fast lens while refracting with shorter wavelengths and indenting sharply through the narrow slow lens, matching the exact warped eikonal boundary $\partial M_c(1.05)$ and leaving the shadow region flat at zero.
+- **Tier 3 refinement & regularization**: Scaling $h_{\text{scale}}$ (`0.055` $\to$ `0.040`, $h_{\min}=0.018$, local CFL max/min `1.70×`) and $\Delta t_s$ (`0.0100` $\to$ `0.0075`) maintains machine-precision discrete reciprocity (`2.15e-14`) on the variable-$c$ adapted curved P2 mesh and allows reducing $\alpha$ to $10^{-7}$, tightening the recovered Euclidean area error from `3.52%` to `2.42%` (and `1.51%` at $\alpha = 10^{-8}$) while sharpening the interior plateau around the slow-lens cusp.
+
+### Principled (Ground-Truth-Free) $\alpha$-Selection on Tier 3
+
+[`select_regularization_parameter`](../src/bcm/control.py) provides three non-cheating parameter-selection rules operating purely on $(\tilde{K}_\tau, G_\tau, \mathbf{b}_\tau)$ (selectable in [`demo_bcm_two_lenses_gif.py`](../examples/bcm/demo_bcm_two_lenses_gif.py) via `--alpha-method {morozov,l_curve,quasi_optimality,fixed}`; defaults to `morozov`, or `fixed` if `--alpha` is explicitly provided):
+
+| Method | CLI Flag | Selected $\alpha^*$ | Probes / Time | $\|f_{\alpha^*}\|_G$ | $\hat{m}(1.05)$ (exact `2.3196`) | $u^{f_{\alpha^*}}(T)$ range |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **Morozov discrepancy** | `--alpha-method morozov --noise-level-rel 1e-4` | `5.943e-07` | `12` / `167.7 s` | `136.0` | `2.2443` (`3.24%` err) | `[-0.67, 2.34]` |
+| **L-curve (exact $\kappa$)** | `--alpha-method l_curve` | `1.449e-05` | `16` / `222.1 s` | `30.6` | `2.2072` (`4.84%` err) | `[-0.67, 2.38]` |
+| **Quasi-optimality ($Q_{\mathrm{rel}}$)** | `--alpha-method quasi_optimality` | `6.971e-04` | `16` / `225.0 s` | `9.1` | `2.0962` (`9.63%` err) | `[-0.25, 1.83]` |
 
 ---
 
@@ -132,7 +158,12 @@ All experiments were executed in `float64` precision on an **AMD Ryzen 9 3950X (
 | `outputs/bcm_disk_quarter_arc_tier3_traces.h5` | Archived Tier 3 quarter-arc traces (`81×81×1441`, `75.6 MB`) | Example 4 |
 | `outputs/bcm_control_wave_disk_quarter_arc_tier3.gif` | Tier 3 high-resolution quarter-arc control wave animation (`111` frames) | Example 4 |
 | `outputs/bcm_control_wave_disk_quarter_arc_tier3_snapshots.png` | 6-frame static strip of the Tier 3 quarter-arc control wave | Example 4 |
-| `outputs/bcm_disk_two_lenses_traces.h5` | Archived two-lens variable-$c$ traces (`59×59×1261`, `35.1 MB`) | Example 5 (`demo-bcm-gif-lenses`) |
-| `outputs/bcm_control_wave_two_lenses.gif` | Two-lens control wave animation with live eikonal wavefront (`111` frames, 33 fixed levels) | Example 5 (`demo-bcm-gif-lenses`) |
-| `outputs/bcm_control_wave_two_lenses_snapshots.png` | 7-panel static strip ($c(x)$ map + 6 wave snapshots) | Example 5 (`demo-bcm-gif-lenses`) |
-| `outputs/bcm_two_lenses_mesh.png` | 3-panel adapted curved P2 mesh on $c(x)$, element size $h_K$, and local CFL diagnostics | Example 5 (`--mesh-only`) |
+| `outputs/bcm_disk_two_lenses_traces.h5` | Archived baseline two-lens variable-$c$ traces (`59×59×1261`, `35.1 MB`) | Example 5 (`demo-bcm-gif-lenses`) |
+| `outputs/bcm_control_wave_two_lenses.gif` | Baseline two-lens control wave animation with live eikonal wavefront (`111` frames, 33 fixed levels) | Example 5 (`demo-bcm-gif-lenses`) |
+| `outputs/bcm_control_wave_two_lenses_snapshots.png` | 7-panel static strip ($c(x)$ map + 6 wave snapshots, Baseline) | Example 5 (`demo-bcm-gif-lenses`) |
+| `outputs/bcm_two_lenses_mesh.png` | 3-panel adapted curved P2 mesh on $c(x)$, element size $h_K$, and local CFL diagnostics (Baseline) | Example 5 (`--mesh-only`) |
+| `outputs/bcm_disk_two_lenses_tier3_traces.h5` | Archived Tier 3 two-lens variable-$c$ traces (`81×81×1681`, `88.2 MB`) | Example 6 (`demo-bcm-gif-lenses-tier3`) |
+| `outputs/bcm_control_wave_two_lenses_tier3.gif` | Tier 3 two-lens control wave animation with live eikonal wavefront (`115` frames, 33 fixed levels) | Example 6 (`demo-bcm-gif-lenses-tier3`) |
+| `outputs/bcm_control_wave_two_lenses_tier3_snapshots.png` | 7-panel static strip ($c(x)$ map + 6 wave snapshots, Tier 3) | Example 6 (`demo-bcm-gif-lenses-tier3`) |
+| `outputs/bcm_two_lenses_tier3_mesh.png` | 3-panel adapted curved P2 mesh on $c(x)$, element size $h_K$, and local CFL diagnostics (Tier 3) | Example 6 (`--tier tier3 --mesh-only`) |
+| `outputs/bcm_two_lenses_tier3_alpha_{l_curve,morozov,quasi_optimality}.png` | 3-panel principled $\alpha$-selection diagnostics (L-curve, analytical $\kappa$ & $Q_{\mathrm{rel}}$, Morozov discrepancy) | Example 6 (`--alpha-method ...`) |
