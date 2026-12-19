@@ -2,6 +2,24 @@
 
 from __future__ import annotations
 
+from bcm.bdf import (
+    BDFCurveResult,
+    BoundaryDistanceLookup,
+    OverlapCurveDiagnostics,
+    SingleDistanceResult,
+    TauProfile,
+    VolumeCache,
+    WaveCapIntersectionResult,
+    compute_boundary_distance_curve,
+    compute_cap_volume,
+    compute_intersection_volume,
+    compute_overlap_curve,
+    estimate_single_distance,
+    make_tau_cap,
+    make_tau_cone,
+    make_tau_slab,
+    make_tau_union_caps,
+)
 from bcm.connecting import (
     ConnectingLinearOperator,
     ConnectingMatrixResult,
@@ -9,6 +27,7 @@ from bcm.connecting import (
 )
 from bcm.control import (
     AlphaSelectionResult,
+    BCVolumeEstimator,
     ControlSolveResult,
     build_spacetime_gram,
     build_volume_rhs,
@@ -25,9 +44,12 @@ from bcm.forward import (
     record_response_tensor,
 )
 from bcm.geometries import (
+    AffineGaussianSpeed,
     GaussianLensSpeed,
     create_adapted_disk_with_arc_2d,
     create_adapted_quarter_annulus_2d,
+    create_adapted_rectangle_with_active_top_2d,
+    make_test3_speed,
 )
 from bcm.spatial import (
     BoundaryControlSpace,
@@ -41,6 +63,15 @@ from bcm.temporal import (
     eval_cubic_bspline,
     eval_cubic_bspline_antiderivative,
     quadrature_weights,
+)
+from bcm.travel_time import (
+    AnalyticalOracle,
+    BoundaryDistanceProvider,
+    EikonalSolveDiagnostics,
+    FEniCSxEikonalOracle,
+    TravelTimeOracle,
+    build_travel_time_oracle,
+    oracle_boundary_distance_provider,
 )
 from bcm.validation import (
     BlagoveshchenskiiReport,
@@ -69,7 +100,10 @@ __all__ = [
     # geometries
     "create_adapted_quarter_annulus_2d",
     "create_adapted_disk_with_arc_2d",
+    "create_adapted_rectangle_with_active_top_2d",
     "GaussianLensSpeed",
+    "AffineGaussianSpeed",
+    "make_test3_speed",
     # forward
     "ForwardRunnerProtocol",
     "WaveSolverForwardAdapter",
@@ -82,6 +116,7 @@ __all__ = [
     "ConnectingLinearOperator",
     # control
     "AlphaSelectionResult",
+    "BCVolumeEstimator",
     "ControlSolveResult",
     "build_spacetime_gram",
     "build_volume_rhs",
@@ -89,6 +124,31 @@ __all__ = [
     "select_regularization_parameter",
     "solve_control_problem",
     "estimate_volume_curve",
+    # travel_time
+    "BoundaryDistanceProvider",
+    "TravelTimeOracle",
+    "AnalyticalOracle",
+    "FEniCSxEikonalOracle",
+    "EikonalSolveDiagnostics",
+    "build_travel_time_oracle",
+    "oracle_boundary_distance_provider",
+    # bdf
+    "BoundaryDistanceLookup",
+    "TauProfile",
+    "make_tau_cone",
+    "make_tau_slab",
+    "make_tau_cap",
+    "make_tau_union_caps",
+    "WaveCapIntersectionResult",
+    "VolumeCache",
+    "compute_cap_volume",
+    "compute_intersection_volume",
+    "OverlapCurveDiagnostics",
+    "SingleDistanceResult",
+    "BDFCurveResult",
+    "compute_overlap_curve",
+    "estimate_single_distance",
+    "compute_boundary_distance_curve",
     # validation
     "ReciprocityReport",
     "BlagoveshchenskiiReport",

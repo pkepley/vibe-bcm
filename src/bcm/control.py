@@ -34,16 +34,36 @@ def compute_support_mask(
     control_space: BoundaryControlSpace,
     tau: float | int | Callable[[np.ndarray], np.ndarray] | Any,
     tol: float = 1e-12,
+    support_mode: str = "strict",
 ) -> np.ndarray:
-    """Return sorted flat active indices ``I_tau`` satisfying strict space-time support ``supp(phi) subset S_tau``.
+    """Return sorted flat active indices ``I_tau`` for support profile ``tau``.
 
-    Includes ``(i, j)`` iff ``t_i >= T - min_{x in supp(phi_j)} tau(x) - tol * dt_s``.
+    Modes
+    -----
+    - ``"strict"`` (default): strict inclusion ``supp(phi_j) x supp(psi_i) subset S_tau``,
+      i.e. ``t_i >= T - min_{x in supp(phi_j)} tau(x) - tol * dt_s``.
+    - ``"nodal"``: evaluates ``tau(x_j)`` at each control DOF coordinate ``x_j``,
+      i.e. ``t_i >= T - tau(x_j) - tol * dt_s``.
+    - ``"centered"``: FWHM core midpoint ``0.5 * (min_{supp(phi_j)} tau + tau(x_j))``,
+      eliminating the ``+-h_x`` cone shift of strict/nodal masking while matching strict
+      masking identically on constant slabs.
     """
-    tau_min = control_space.min_tau_on_supports(tau)  # (N_xs,)
+    if support_mode == "strict":
+        tau_eff = control_space.min_tau_on_supports(tau)  # (N_xs,)
+    elif support_mode == "nodal":
+        tau_eff = control_space.nodal_tau_values(tau)  # (N_xs,)
+    elif support_mode == "centered":
+        tau_eff = 0.5 * (
+            control_space.min_tau_on_supports(tau) + control_space.nodal_tau_values(tau)
+        )
+    else:
+        raise ValueError(
+            f"Unsupported support_mode {support_mode!r}; expected 'strict', 'nodal', or 'centered'."
+        )
     t_i = basis.knots.reshape(-1, 1)  # (N_ts, 1)
-    threshold = (basis.T - tau_min.reshape(1, -1)) - float(tol) * basis.dt_s
-    # Also require tau_min > 0 so zero-tau regions never activate boundary knots
-    mask_2d = (t_i >= threshold) & (tau_min.reshape(1, -1) > 0.0)
+    threshold = (basis.T - tau_eff.reshape(1, -1)) - float(tol) * basis.dt_s
+    # Also require tau_eff > 0 so zero-tau regions never activate boundary knots
+    mask_2d = (t_i >= threshold) & (tau_eff.reshape(1, -1) > 0.0)
     return np.flatnonzero(mask_2d.reshape(-1)).astype(np.int64)
 
 
@@ -76,6 +96,7 @@ def solve_control_problem(
     rtol: float = 1e-10,
     atol: float = 0.0,
     maxiter: int = 2000,
+    compute_residual: bool = True,
 ) -> ControlSolveResult:
     """Solve the support-masked SPD regularized control system ``(K_tau + alpha G_tau) f = b_tau``.
 
@@ -121,11 +142,17 @@ def solve_control_problem(
         if not is_dense:
             raise ValueError("solver='direct' requires a dense K_tilde ndarray.")
         A_tau = np.array(K_tilde[np.ix_(idx, idx)], dtype=np.float64, copy=True)
-        A_tau += float(alpha) * G_tau.toarray()
-        cho = scipy.linalg.cho_factor(A_tau, lower=True, check_finite=False)
+        G_coo = G_tau.tocoo()
+        A_tau[G_coo.row, G_coo.col] += float(alpha) * G_coo.data
+        cho = scipy.linalg.cho_factor(A_tau, lower=True, overwrite_a=True, check_finite=False)
         f_act = scipy.linalg.cho_solve(cho, b_tau, check_finite=False)
-        res = A_tau @ f_act - b_tau
-        rel_res = float(np.linalg.norm(res)) / b_norm if b_norm > 0.0 else 0.0
+        if compute_residual:
+            # Recompute exact residual using K_tilde submatrix + sparse G_tau without keeping an extra dense copy
+            K_f = K_tilde[np.ix_(idx, idx)] @ f_act
+            res = K_f + float(alpha) * (G_tau @ f_act) - b_tau
+            rel_res = float(np.linalg.norm(res)) / b_norm if b_norm > 0.0 else 0.0
+        else:
+            rel_res = 0.0
         n_iters = 1
         converged = True
     elif solver == "cg":
@@ -240,6 +267,111 @@ def estimate_volume_curve(
         results.append(res)
 
     return taus, volumes, results
+
+
+class BCVolumeEstimator:
+    """Reusable Boundary Control volume primitive exposing ``compute_domain_volume(tau_fn, alpha)``.
+
+    Wraps ``(K_tilde, G, b, basis, control_space)``, pre-converts ``G`` to CSC once, and
+    optionally caches solves keyed by ``(active_indices_bytes, alpha)`` so identical discrete
+    support masks during 1D BDF root-finding incur zero redundant linear solves.
+    """
+
+    def __init__(
+        self,
+        K_tilde: np.ndarray | ConnectingLinearOperator,
+        G: sp.spmatrix,
+        b: np.ndarray,
+        basis: CubicBSplineBasis,
+        control_space: BoundaryControlSpace,
+        *,
+        solver: str = "direct",
+        preconditioner: str = "gram_lu",
+        support_mode: str = "strict",
+        tol: float = 1e-12,
+        rtol: float = 1e-10,
+        atol: float = 0.0,
+        maxiter: int = 2000,
+        cache_by_mask: bool = True,
+    ) -> None:
+        self.K_tilde = K_tilde
+        self.G = G.tocsc()
+        self.b = np.asarray(b, dtype=np.float64).reshape(-1)
+        self.basis = basis
+        self.control_space = control_space
+        self.solver = solver
+        self.preconditioner = preconditioner
+        self.support_mode = support_mode
+        self.tol = float(tol)
+        self.rtol = float(rtol)
+        self.atol = float(atol)
+        self.maxiter = int(maxiter)
+        self.cache_by_mask = bool(cache_by_mask)
+        self._mask_cache: dict[tuple[bytes, float], ControlSolveResult] = {}
+        self.n_solves: int = 0
+        self.n_cache_hits: int = 0
+
+    def clear_cache(self) -> None:
+        """Clear cached control solve results."""
+        self._mask_cache.clear()
+
+    def solve_for_tau(
+        self,
+        tau_fn: float | int | Callable[[np.ndarray], np.ndarray] | Any,
+        alpha: float,
+        *,
+        compute_residual: bool = True,
+    ) -> ControlSolveResult:
+        """Solve the regularized BC linear system on ``S_tau`` and return the full ``ControlSolveResult``."""
+        active = compute_support_mask(
+            self.basis,
+            self.control_space,
+            tau_fn,
+            tol=self.tol,
+            support_mode=self.support_mode,
+        )
+        alpha_f = float(alpha)
+        if self.cache_by_mask:
+            key = (active.tobytes(), alpha_f)
+            cached = self._mask_cache.get(key)
+            if cached is not None:
+                self.n_cache_hits += 1
+                return cached
+
+        res = solve_control_problem(
+            K_tilde=self.K_tilde,
+            G=self.G,
+            b=self.b,
+            active_indices=active,
+            alpha=alpha_f,
+            n_ts=self.basis.n_ts,
+            n_xs=self.control_space.n_xs,
+            solver=self.solver,
+            preconditioner=self.preconditioner,
+            rtol=self.rtol,
+            atol=self.atol,
+            maxiter=self.maxiter,
+            compute_residual=compute_residual,
+        )
+        self.n_solves += 1
+        if self.cache_by_mask:
+            self._mask_cache[(active.tobytes(), alpha_f)] = res
+        return res
+
+    def compute_domain_volume(
+        self,
+        tau_fn: float | int | Callable[[np.ndarray], np.ndarray] | Any,
+        alpha: float,
+    ) -> float:
+        """Solve the regularized BC system on ``S_tau`` and return estimated Euclidean volume ``m(tau)``."""
+        return float(self.solve_for_tau(tau_fn, alpha, compute_residual=False).volume_estimate)
+
+    def __call__(
+        self,
+        tau_fn: float | int | Callable[[np.ndarray], np.ndarray] | Any,
+        alpha: float,
+    ) -> float:
+        return self.compute_domain_volume(tau_fn, alpha)
 
 
 @dataclass
