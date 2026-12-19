@@ -51,6 +51,14 @@ from bcm.geometries import (
     create_adapted_rectangle_with_active_top_2d,
     make_test3_speed,
 )
+from bcm.noise import (
+    NoisyTraceResult,
+    OperatorNoiseEstimate,
+    compute_generalized_operator_norm,
+    estimate_operator_noise_norm,
+    estimate_trace_noise_from_reciprocity,
+    inject_trace_noise,
+)
 from bcm.spatial import (
     BoundaryControlSpace,
     build_coarse_to_fine_prolongation,
@@ -75,11 +83,13 @@ from bcm.travel_time import (
 )
 from bcm.validation import (
     BlagoveshchenskiiReport,
+    GeneralizedSpectrumReport,
     ReciprocityReport,
     SpectrumReport,
     check_blagoveshchenskii_identity,
     check_connecting_matrix_spectrum,
     check_discrete_reciprocity,
+    check_generalized_spectrum,
 )
 
 __version__ = "0.1.0"
@@ -149,11 +159,20 @@ __all__ = [
     "compute_overlap_curve",
     "estimate_single_distance",
     "compute_boundary_distance_curve",
+    # noise
+    "NoisyTraceResult",
+    "OperatorNoiseEstimate",
+    "inject_trace_noise",
+    "estimate_trace_noise_from_reciprocity",
+    "compute_generalized_operator_norm",
+    "estimate_operator_noise_norm",
     # validation
     "ReciprocityReport",
     "BlagoveshchenskiiReport",
     "SpectrumReport",
+    "GeneralizedSpectrumReport",
     "check_discrete_reciprocity",
     "check_blagoveshchenskii_identity",
     "check_connecting_matrix_spectrum",
+    "check_generalized_spectrum",
 ]

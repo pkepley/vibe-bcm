@@ -6,10 +6,12 @@ from dataclasses import dataclass
 
 import numpy as np
 import scipy.linalg
+import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 
 from bcm.connecting import ConnectingLinearOperator
 from bcm.forward import WaveSolverForwardAdapter
+from bcm.noise import _g_lanczos_extremal_eigs
 from bcm.spatial import BoundaryControlSpace
 from bcm.temporal import CubicBSplineBasis, RecordingGrid
 
@@ -43,6 +45,23 @@ class SpectrumReport:
     lambda_max: float
     smallest_eigenvalues: np.ndarray
     largest_eigenvalues: np.ndarray
+
+
+@dataclass(frozen=True)
+class GeneralizedSpectrumReport:
+    """Result of the generalized pencil ``(K_tilde_tau, G_tau)`` spectrum check.
+
+    Eigenvalues satisfy ``K_tilde_tau v = lambda G_tau v`` and share the exact physical units
+    of the Tikhonov regularization parameter ``alpha`` in ``(K_tilde_tau + alpha G_tau) f = b_tau``.
+    """
+
+    lambda_min: float
+    lambda_max: float
+    spd_alpha_floor: float
+    smallest_eigenvalues: np.ndarray
+    largest_eigenvalues: np.ndarray
+    n_active: int
+    exact_dense: bool
 
 
 def check_discrete_reciprocity(D: np.ndarray, norm_floor: float = 1e-15) -> ReciprocityReport:
@@ -151,4 +170,80 @@ def check_connecting_matrix_spectrum(
         lambda_max=float(largest[0]),
         smallest_eigenvalues=smallest,
         largest_eigenvalues=largest,
+    )
+
+
+def check_generalized_spectrum(
+    K_tilde: np.ndarray | ConnectingLinearOperator,
+    G: sp.spmatrix,
+    active_indices: np.ndarray | None = None,
+    *,
+    k_eigs: int = 6,
+    dense_eig_threshold: int = 1200,
+    n_lanczos: int = 50,
+    seed: int = 0,
+) -> GeneralizedSpectrumReport:
+    """Compute extremal generalized eigenvalues of ``K_tilde_tau v = lambda G_tau v``.
+
+    Uses exact dense ``scipy.linalg.eigh(K_tau, G_tau)`` when ``K_tilde`` is dense and
+    ``n_act <= dense_eig_threshold``, and ``G_tau``-orthogonalized symmetric Lanczos otherwise.
+    ``spd_alpha_floor = max(0.0, -lambda_min)`` is the exact minimum ``alpha`` needed for
+    ``K_tilde_tau + alpha G_tau`` to be positive semi-definite.
+    """
+    G_csc = G.tocsc()
+    n_full = int(G_csc.shape[0])
+    if active_indices is None:
+        idx = np.arange(n_full, dtype=np.int64)
+    else:
+        idx = np.asarray(active_indices, dtype=np.int64).reshape(-1)
+    n_act = int(idx.size)
+    if n_act == 0:
+        empty = np.empty(0, dtype=np.float64)
+        return GeneralizedSpectrumReport(
+            lambda_min=0.0,
+            lambda_max=0.0,
+            spd_alpha_floor=0.0,
+            smallest_eigenvalues=empty,
+            largest_eigenvalues=empty,
+            n_active=0,
+            exact_dense=True,
+        )
+
+    G_tau = G_csc[idx, :][:, idx].tocsc()
+    k = min(int(k_eigs), n_act)
+    is_dense = isinstance(K_tilde, np.ndarray)
+
+    if is_dense and n_act <= dense_eig_threshold:
+        K_tau = np.ascontiguousarray(K_tilde[np.ix_(idx, idx)], dtype=np.float64)
+        K_tau = 0.5 * (K_tau + K_tau.T)
+        eigs = scipy.linalg.eigh(K_tau, G_tau.toarray(), eigvals_only=True)
+        smallest = eigs[:k].copy()
+        largest = eigs[-k:][::-1].copy()
+        exact_dense = True
+    else:
+        if is_dense:
+            K_tau = np.ascontiguousarray(K_tilde[np.ix_(idx, idx)], dtype=np.float64)
+            mv = lambda v: K_tau @ v
+        else:
+            is_full = n_act == n_full and np.array_equal(idx, np.arange(n_full, dtype=np.int64))
+            op = K_tilde if is_full else K_tilde.restricted(idx)
+            mv = op.matvec
+        ritz, _, _ = _g_lanczos_extremal_eigs(
+            mv, G_tau, n_act, n_iter=max(int(n_lanczos), 2 * k + 10), tol=1e-6, seed=seed
+        )
+        k_eff = min(k, ritz.size)
+        smallest = ritz[:k_eff].copy()
+        largest = ritz[-k_eff:][::-1].copy()
+        exact_dense = False
+
+    lmin = float(smallest[0])
+    lmax = float(largest[0])
+    return GeneralizedSpectrumReport(
+        lambda_min=lmin,
+        lambda_max=lmax,
+        spd_alpha_floor=max(0.0, -lmin),
+        smallest_eigenvalues=smallest,
+        largest_eigenvalues=largest,
+        n_active=n_act,
+        exact_dense=exact_dense,
     )

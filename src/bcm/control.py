@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import math
 import time
 from typing import Any
+import warnings
 
 import numpy as np
 import scipy.linalg
@@ -97,6 +98,7 @@ def solve_control_problem(
     atol: float = 0.0,
     maxiter: int = 2000,
     compute_residual: bool = True,
+    alpha_floor: float | None = None,
 ) -> ControlSolveResult:
     """Solve the support-masked SPD regularized control system ``(K_tau + alpha G_tau) f = b_tau``.
 
@@ -104,6 +106,13 @@ def solve_control_problem(
     """
     if alpha <= 0.0:
         raise ValueError(f"Regularization parameter alpha must be > 0, got {alpha}")
+    if alpha_floor is not None and float(alpha) < float(alpha_floor):
+        warnings.warn(
+            f"Chosen alpha={alpha:.3e} falls below generalized noise/SPD floor "
+            f"alpha_floor={float(alpha_floor):.3e}.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
     t0 = time.perf_counter()
     b_arr = np.asarray(b, dtype=np.float64).reshape(-1)
@@ -205,10 +214,13 @@ def solve_control_problem(
             M=M_op,
             callback=_cb,
         )
-        res = A_op.matvec(f_act) - b_tau
+        Af = A_op.matvec(f_act)
+        res = Af - b_tau
         rel_res = float(np.linalg.norm(res)) / b_norm if b_norm > 0.0 else 0.0
         n_iters = iter_count
-        converged = info == 0
+        finite_ok = bool(np.all(np.isfinite(f_act)))
+        spd_ok = True if b_norm == 0.0 else (finite_ok and float(np.dot(f_act, Af)) > 0.0)
+        converged = (info == 0) and finite_ok and spd_ok and (rel_res <= max(1e-3, 100.0 * rtol))
     else:
         raise ValueError(f"Unsupported solver {solver!r}; expected 'cg' or 'direct'.")
 
@@ -293,6 +305,7 @@ class BCVolumeEstimator:
         atol: float = 0.0,
         maxiter: int = 2000,
         cache_by_mask: bool = True,
+        alpha_floor: float | None = None,
     ) -> None:
         self.K_tilde = K_tilde
         self.G = G.tocsc()
@@ -307,6 +320,7 @@ class BCVolumeEstimator:
         self.atol = float(atol)
         self.maxiter = int(maxiter)
         self.cache_by_mask = bool(cache_by_mask)
+        self.alpha_floor = float(alpha_floor) if alpha_floor is not None else None
         self._mask_cache: dict[tuple[bytes, float], ControlSolveResult] = {}
         self.n_solves: int = 0
         self.n_cache_hits: int = 0
@@ -352,6 +366,7 @@ class BCVolumeEstimator:
             atol=self.atol,
             maxiter=self.maxiter,
             compute_residual=compute_residual,
+            alpha_floor=self.alpha_floor,
         )
         self.n_solves += 1
         if self.cache_by_mask:
@@ -395,6 +410,9 @@ class AlphaSelectionResult:
     b_gram_inv_norm: float
     noise_level: float | None = None
     morozov_target: float | None = None
+    operator_noise_norm: float | None = None
+    rhs_noise_norm: float | None = None
+    alpha_floor: float | None = None
     selection_time: float = 0.0
 
 
@@ -410,6 +428,9 @@ def select_regularization_parameter(
     refine_steps: int = 4,
     noise_level: float | None = None,
     noise_level_rel: float | None = None,
+    operator_noise_norm: float | None = None,
+    rhs_noise_norm: float | None = None,
+    alpha_floor: float | None = None,
     morozov_tau: float = 1.05,
     n_ts: int | None = None,
     n_xs: int | None = None,
@@ -421,21 +442,31 @@ def select_regularization_parameter(
 ) -> AlphaSelectionResult:
     """Select the Tikhonov regularization parameter ``alpha`` for ``(K_tau + alpha G_tau) f = b_tau``.
 
-    Implements three non-cheating parameter selection rules in the natural Hilbert-space norms
+    Implements parameter selection rules in the natural Hilbert-space norms
     (control norm ``eta(alpha) = ||f_alpha||_{G_tau}``, normal-equation residual norm
     ``rho(alpha) = ||K_tau f_alpha - b_tau||_{G_tau^{-1}} = alpha * eta(alpha)``):
 
     - ``"l_curve"``: Maximizes the exact analytical curvature ``kappa(alpha)`` of the log-log
-      L-curve ``(log rho(alpha), log eta(alpha))`` computed via a single sensitivity solve
-      ``(K_tau + alpha G_tau) d_1 = -alpha G_tau f_alpha`` (zero finite-difference artifacts).
+      L-curve ``(log rho(alpha), log eta(alpha))``, constrained to ``alpha >= effective_floor``.
     - ``"quasi_optimality"``: Minimizes the normalized quasi-optimality functional
-      ``Q_rel(alpha) = ||alpha * df_alpha/dalpha||_{G_tau} / ||f_alpha||_{G_tau}``.
-    - ``"morozov"``: Solves ``rho(alpha) = morozov_tau * delta`` via safeguarded log-space
-      Newton-bisection using the exact analytical slope ``d(log rho)/d(log alpha) = 1 + g'(alpha)``.
-      Requires either ``noise_level`` (absolute ``delta`` in ``G_tau^{-1}``-norm) or
-      ``noise_level_rel`` (relative fraction of ``||b_tau||_{G_tau^{-1}}``).
+      ``Q_rel(alpha) = ||alpha * df_alpha/dalpha||_{G_tau} / ||f_alpha||_{G_tau}``,
+      constrained to ``alpha >= effective_floor``.
+    - ``"operator_floor"``: Closed-form spectral-shift floor ``alpha = morozov_tau * delta_op``
+      for pure operator noise ``delta_op = ||G_tau^{-1/2} delta_K_tau G_tau^{-1/2}||_2``
+      (where normal-equation discrepancy ``alpha * eta = tau * delta_op * eta`` cancels ``eta``).
+    - ``"generalized_discrepancy"``: Solves ``(alpha - morozov_tau * delta_op) * eta(alpha) = morozov_tau * delta_b``
+      for ``alpha > morozov_tau * delta_op`` when RHS/quadrature error ``delta_b > 0``; collapses
+      cleanly to ``alpha = morozov_tau * delta_op`` when ``delta_b == 0`` (and ``alpha_min`` when
+      both noise levels are zero).
+    - ``"morozov"``: Legacy RHS-noise discrepancy ``rho(alpha) = morozov_tau * delta``.
     """
-    valid_methods = ("l_curve", "quasi_optimality", "morozov")
+    valid_methods = (
+        "l_curve",
+        "quasi_optimality",
+        "morozov",
+        "operator_floor",
+        "generalized_discrepancy",
+    )
     if method not in valid_methods:
         raise ValueError(f"Unsupported alpha selection method {method!r}; expected one of {valid_methods}.")
 
@@ -446,11 +477,29 @@ def select_regularization_parameter(
         raise ValueError(f"n_grid must be >= 3, got {n_grid}.")
     if refine_steps < 0:
         raise ValueError(f"refine_steps must be >= 0, got {refine_steps}.")
+    if morozov_tau <= 0.0:
+        raise ValueError(f"morozov_tau must be > 0, got {morozov_tau}.")
+    if operator_noise_norm is not None and float(operator_noise_norm) < 0.0:
+        raise ValueError(f"operator_noise_norm must be >= 0, got {operator_noise_norm}.")
+    if rhs_noise_norm is not None and float(rhs_noise_norm) < 0.0:
+        raise ValueError(f"rhs_noise_norm must be >= 0, got {rhs_noise_norm}.")
+    if alpha_floor is not None and float(alpha_floor) < 0.0:
+        raise ValueError(f"alpha_floor must be >= 0, got {alpha_floor}.")
     if solver not in ("cg", "direct"):
         raise ValueError(f"Unsupported solver {solver!r}; expected 'cg' or 'direct'.")
     is_dense = isinstance(K_tilde, np.ndarray)
     if solver == "direct" and not is_dense:
         raise ValueError("solver='direct' requires a dense K_tilde ndarray.")
+
+    op_floor = (
+        float(morozov_tau) * float(operator_noise_norm)
+        if operator_noise_norm is not None and float(operator_noise_norm) > 0.0
+        else 0.0
+    )
+    explicit_floor = float(alpha_floor) if alpha_floor is not None else 0.0
+    effective_floor = max(op_floor, explicit_floor)
+    search_min = max(alpha_min, effective_floor) if effective_floor > 0.0 else alpha_min
+    search_max = max(alpha_max, search_min * 10.0) if search_min >= alpha_max else alpha_max
 
     t0 = time.perf_counter()
     b_arr = np.asarray(b, dtype=np.float64).reshape(-1)
@@ -724,8 +773,14 @@ def select_regularization_parameter(
 
     selected_rec: dict[str, Any]
 
-    if method in ("l_curve", "quasi_optimality"):
-        grid_alphas = np.geomspace(alpha_min, alpha_max, n_grid)
+    if method in ("operator_floor", "generalized_discrepancy"):
+        if operator_noise_norm is None:
+            raise ValueError(
+                f"method={method!r} requires operator_noise_norm (>= 0.0)."
+            )
+
+    if method == "l_curve" or method == "quasi_optimality":
+        grid_alphas = np.geomspace(search_min, search_max, n_grid)
         grid_recs = [_eval_alpha(float(a)) for a in grid_alphas]
         score_key = "kappa" if method == "l_curve" else "q_rel"
         maximize = method == "l_curve"
@@ -733,7 +788,7 @@ def select_regularization_parameter(
         valid_recs = [r for r in grid_recs if r["valid"] and math.isfinite(r[score_key])]
         if not valid_recs:
             raise RuntimeError(
-                f"No valid SPD solutions found in alpha_range={alpha_range} for method={method!r}."
+                f"No valid SPD solutions found in [{search_min:.3e}, {search_max:.3e}] for method={method!r}."
             )
 
         best_idx = int(
@@ -772,12 +827,107 @@ def select_regularization_parameter(
                     t_d = t_lo + inv_phi * (t_hi - t_lo)
                     rd = _eval_alpha(math.exp(t_d))
 
-            all_valid = [r for r in probes.values() if r["valid"] and math.isfinite(r[score_key])]
+            all_valid = [
+                r for r in probes.values()
+                if r["valid"] and math.isfinite(r[score_key]) and r["alpha"] >= search_min * (1.0 - 1e-12)
+            ]
             selected_rec = (
                 max(all_valid, key=lambda r: r[score_key])
                 if maximize
                 else min(all_valid, key=lambda r: r[score_key])
             )
+    elif method == "operator_floor" or (
+        method == "generalized_discrepancy"
+        and (rhs_noise_norm is None or float(rhs_noise_norm) == 0.0)
+    ):
+        # Pure operator noise in normal-equation space:
+        # ||K_tau^delta f_alpha - b_tau||_{G^{-1}} = alpha * ||f_alpha||_G = tau * delta_op * ||f_alpha||_G
+        # cancels ||f_alpha||_G identically -> closed-form alpha = max(effective_floor, alpha_min).
+        alpha_target = min(search_max, search_min)
+        rec = _eval_alpha(alpha_target)
+        if not rec["valid"]:
+            # Escalate above alpha_target until SPD
+            rec_hi = _eval_alpha(search_max)
+            if not rec_hi["valid"]:
+                raise RuntimeError(
+                    f"Upper bound {search_max:.3e} failed SPD/convergence check for method={method!r}."
+                )
+            lo_bad = math.log(alpha_target)
+            hi_good = math.log(search_max)
+            best_good = rec_hi
+            for _ in range(16):
+                mid = 0.5 * (lo_bad + hi_good)
+                rm = _eval_alpha(math.exp(mid))
+                if rm["valid"]:
+                    hi_good = mid
+                    best_good = rm
+                else:
+                    lo_bad = mid
+            rec = best_good
+        selected_rec = rec
+    elif method == "generalized_discrepancy":
+        # Non-degenerate shifted discrepancy with RHS/quadrature error delta_b > 0:
+        # Solve h(alpha) = (alpha - alpha_0) * eta(alpha) = tau * delta_b for alpha > alpha_0.
+        assert rhs_noise_norm is not None and float(rhs_noise_norm) > 0.0
+        alpha_0 = effective_floor
+        rhs_target = float(morozov_tau) * float(rhs_noise_norm)
+        morozov_delta_abs = float(rhs_noise_norm)
+        morozov_target = rhs_target
+
+        hi_bound = max(search_max, alpha_0 * 10.0) if alpha_0 >= search_max else search_max
+        rec_hi = _eval_alpha(hi_bound)
+        if not rec_hi["valid"]:
+            raise RuntimeError(
+                f"Upper bound {hi_bound:.3e} failed SPD/convergence check for generalized_discrepancy."
+            )
+
+        def _h_val(r: dict[str, Any]) -> float:
+            return (float(r["alpha"]) - alpha_0) * float(r["eta"])
+
+        lo_shift = max(1e-12 * max(1.0, alpha_0), 1e-6 * (hi_bound - alpha_0))
+        lo_alpha = max(alpha_min, alpha_0 + lo_shift)
+        rec_lo = _eval_alpha(lo_alpha)
+        if not rec_lo["valid"]:
+            u_bad = math.log(lo_alpha - alpha_0)
+            u_good = math.log(hi_bound - alpha_0)
+            best_good = rec_hi
+            for _ in range(12):
+                u_mid = 0.5 * (u_bad + u_good)
+                rm = _eval_alpha(alpha_0 + math.exp(u_mid))
+                if rm["valid"]:
+                    u_good = u_mid
+                    best_good = rm
+                else:
+                    u_bad = u_mid
+            rec_lo = best_good
+
+        if _h_val(rec_lo) >= rhs_target:
+            selected_rec = rec_lo
+        elif _h_val(rec_hi) <= rhs_target:
+            selected_rec = rec_hi
+        else:
+            u_lo = math.log(max(rec_lo["alpha"] - alpha_0, 1e-300))
+            u_hi = math.log(max(rec_hi["alpha"] - alpha_0, 1e-300))
+            log_target = math.log(rhs_target)
+            selected_rec = rec_hi
+            for _ in range(36):
+                u_mid = 0.5 * (u_lo + u_hi)
+                rc = _eval_alpha(alpha_0 + math.exp(u_mid))
+                if not rc["valid"]:
+                    u_lo = u_mid
+                    continue
+                selected_rec = rc
+                hv = _h_val(rc)
+                if hv <= 0.0:
+                    u_lo = u_mid
+                    continue
+                err = math.log(hv) - log_target
+                if abs(err) <= 5e-4 or abs(u_hi - u_lo) <= 1e-4:
+                    break
+                if err < 0.0:
+                    u_lo = u_mid
+                else:
+                    u_hi = u_mid
     else:
         # Morozov's discrepancy principle: solve log(rho(alpha)) = log(morozov_target)
         assert morozov_target is not None
@@ -859,6 +1009,14 @@ def select_regularization_parameter(
                     t_next = 0.5 * (t_lo + t_hi)
                 t_cur = t_next
 
+        if effective_floor > 0.0 and float(selected_rec["alpha"]) < effective_floor:
+            warnings.warn(
+                f"Legacy RHS Morozov selected alpha={float(selected_rec['alpha']):.3e} below "
+                f"generalized noise/SPD floor {effective_floor:.3e}.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+
     ordered = sorted(probes.values(), key=lambda r: r["alpha"])
     return AlphaSelectionResult(
         method=method,
@@ -873,5 +1031,8 @@ def select_regularization_parameter(
         b_gram_inv_norm=b_gram_inv_norm,
         noise_level=morozov_delta_abs,
         morozov_target=morozov_target,
+        operator_noise_norm=float(operator_noise_norm) if operator_noise_norm is not None else None,
+        rhs_noise_norm=float(rhs_noise_norm) if rhs_noise_norm is not None else None,
+        alpha_floor=effective_floor if effective_floor > 0.0 else None,
         selection_time=time.perf_counter() - t0,
     )

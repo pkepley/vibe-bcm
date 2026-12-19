@@ -183,6 +183,23 @@ class ConnectingLinearOperator(LinearOperator):
     def _rmatvec(self, x: np.ndarray) -> np.ndarray:
         return self._matvec(x)
 
+    def estimate_asymmetry_rel(self, n_probes: int = 8, seed: int = 0) -> float:
+        """Estimate pre-symmetrization asymmetry ``||M - M^T||_F / ||M||_F`` via randomized probes."""
+        if n_probes < 1:
+            raise ValueError(f"n_probes must be >= 1, got {n_probes}")
+        rng = np.random.default_rng(int(seed))
+        n = self.shape[0]
+        diff_sq = 0.0
+        norm_sq = 0.0
+        for _ in range(int(n_probes)):
+            v = rng.choice(np.array([-1.0, 1.0], dtype=np.float64), size=n)
+            mv = self.apply_M(v)
+            mtv = self.apply_M_T(v)
+            d = mv - mtv
+            diff_sq += float(np.dot(d, d))
+            norm_sq += float(np.dot(mv, mv))
+        return float(np.sqrt(diff_sq / norm_sq)) if norm_sq > 0.0 else 0.0
+
     def restricted(self, active_indices: np.ndarray) -> LinearOperator:
         """Return a symmetric ``LinearOperator`` representing ``K_tilde[I, I]``."""
         idx = np.asarray(active_indices, dtype=np.int64).reshape(-1)
