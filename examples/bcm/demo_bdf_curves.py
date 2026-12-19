@@ -173,6 +173,7 @@ def _run_test_scenario(
             h_gamma=0.025,
             transition_width=0.20,
             mesh_order=2,
+            include_midpoint_vertex=True,
         )
         c_spec = 1.0
         oracle = AnalyticalOracle.disk()
@@ -202,6 +203,7 @@ def _run_test_scenario(
             h_gamma=0.025,
             transition_width=0.20,
             mesh_order=2,
+            include_midpoint_vertex=True,
         )
         c_spec = speed
         eik_bundle = create_adapted_disk_with_arc_2d(

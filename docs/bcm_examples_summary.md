@@ -2,6 +2,9 @@
 
 A quantitative summary of the Boundary Control (BC) validation benchmarks and wave-steering animations run with [`src/bcm/`](../src/bcm/) and [`src/wave_solver/`](../src/wave_solver/) on curved isoparametric 2D P2 domains.
 
+> [!WARNING]
+> **Open deficiency (inverse crime).** These results use noise-free synthetic data generated on the same discretization as the inversion. They should be read as same-discretization upper bounds. See [bcm_inverse_crime_deficiencies.md](bcm_inverse_crime_deficiencies.md) and the remediation plan [plans/bcm/inverse_crime_todo.md](../plans/bcm/inverse_crime_todo.md).
+
 All experiments were executed in `float64` precision on an **AMD Ryzen 9 3950X (16 physical cores / 32 threads, 62 GiB RAM)** using single-core subprocess workers (`OMP_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`) for trace recording and the 4th-order energy-conserving `suzuki4` time integrator (except where explicitly comparing integrators).
 
 ---
@@ -16,6 +19,8 @@ All experiments were executed in `float64` precision on an **AMD Ryzen 9 3950X (
 | **4** | Quarter-arc control wave (Tier 3) | Curved P2 unit disk ($c \equiv 1$, `h=0.04`) | Q1 quarter-circle arc $\theta \in [0, \pi/2]$ | P2: `81×117 = 9,477` ($T=1.2$) | Direct Cholesky, $\alpha = 10^{-6}$ | Razor-sharp $\partial M(1.2)$ cusp; $\hat{m}=2.3369$ vs. `2.4095` (`3.01%` err), `6m 22s` total | See Example 4 below |
 | **5** | Two-lens inhomogeneous control wave (Baseline) | Variable-$c$ adapted P2 disk ($c \in [0.50, 1.75]$, `h=0.055`) | Q1 quarter-circle arc $\theta \in [0, \pi/2]$ | P2: `59×102 = 6,018` ($T=1.05$) | Direct Cholesky, $\alpha = 10^{-6}$ | Warped $\partial M_c(1.05)$ bulges past fast lens & indents through slow lens; $\hat{m}=2.2359$ vs. `2.3174` (`3.52%` err) | `pixi run demo-bcm-gif-lenses` |
 | **6** | Two-lens inhomogeneous control wave (Tier 3) | Variable-$c$ adapted P2 disk ($c \in [0.50, 1.75]$, `h=0.04`) | Q1 quarter-circle arc $\theta \in [0, \pi/2]$ | P2: `81×137 = 11,097` ($T=1.05$) | Direct Cholesky, $\alpha = 10^{-7}$ | Sharper plateau across fast/slow lenses & slow-lens cusp; $\hat{m}=2.2633$ vs. `2.3196` (`2.42%` err), `~7m 07s` cold / `1m 13s` cached | `pixi run demo-bcm-gif-lenses-tier3` |
+| **7** | BDF specification suite (Tests 1–3) | Flat rectangle ($c\equiv 1$), curved P2 disk ($c\equiv 1$ & heterogeneous $c\in[0.75,1.60]$) | Top segment $[-1.5,1.5]\times\{0\}$ & arc $[-2\pi/3,2\pi/3]$ | P1: `95×77` (Test 1), `~150×57` (Tests 2–3) | Direct Cholesky, $\alpha \in \{10^{-5}, 10^{-4}, 10^{-3}\}$ | Check 2 $O(h)$ convergence `0.0319→0.0079`; Test 1 BC RMSE `0.0172` (total `0.0252`) | `pixi run demo-bdf` |
+| **8** | Two-lens disk BDF (Baseline vs. Tier 3 + auto $\alpha$) | Variable-$c$ adapted P2 disk ($c \in [0.50, 1.75]$) | Q1 quarter-circle arc $\theta \in [0, \pi/2]$ | Baseline `59×102=6,018` vs. Tier 3 `81×137=11,097` ($T=1.05$) | Direct Cholesky, auto Morozov $\alpha^*$ | Tier 3 cuts pure BC RMSE by 46% at $s=0.30$ (`0.0160→0.0087`) & 23% at $s=0.50$ (`0.0171→0.0131`); Cartesian + polar plots | `pixi run demo-bdf-two-lenses` |
 
 ---
 
@@ -143,6 +148,33 @@ All experiments were executed in `float64` precision on an **AMD Ryzen 9 3950X (
 
 ---
 
+## Examples 7 & 8: Boundary Distance Function (BDF) Reconstruction & Two-Lens Tier Comparison
+
+Full technical derivation and numerical design notes are documented in [bdf_curves_implementation_note.md](bdf_curves_implementation_note.md).
+
+### Example 7: BDF Specification Benchmarks (Tests 1–3)
+- **Script**: [`examples/bcm/demo_bdf_curves.py`](../examples/bcm/demo_bdf_curves.py) (`pixi run demo-bdf`, or `pixi run demo-bdf --tests 1 --quick`)
+- **What it tests**: Runs Check 2 exact-volume $h$-convergence ($h \in \{0.05, 0.025, 0.0125\}$ on Test 1: max errors `0.0319 -> 0.0159 -> 0.0079`), Check 4 normalized overlap curves $\rho(r)$ with PAVA isotonic fits, and Check 5 end-to-end BDF curves across $\alpha \in \{10^{-5}, 10^{-4}, 10^{-3}\}$ (plus Test 2 arc-length regression).
+- **Test 1 smoke run (`--tests 1 --quick`, $s=0.30, h=0.045, \alpha=10^{-4}$)**: Pure BC `RMSE = 0.0172` (`max = 0.0308`), total `RMSE = 0.0252`.
+
+### Example 8: Two-Lens Curved Disk BDF — Auto Morozov $\alpha$ & Baseline vs. Tier 3
+- **Script**: [`examples/bcm/demo_bdf_two_lenses.py`](../examples/bcm/demo_bdf_two_lenses.py) (`pixi run demo-bdf-two-lenses`, instant re-plot via `--plot-only`)
+- **Setup**: Reuses the archived Baseline (`outputs/bcm_disk_two_lenses_traces.h5`, $N=6{,}018$, $\Delta t_s=0.0100$) and Tier 3 (`outputs/bcm_disk_two_lenses_tier3_traces.h5`, $N=11{,}097$, $\Delta t_s=0.0075$) trace datasets on the 3.5×-contrast two-lens disk ($c \in [0.50, 1.75]$, Q1 arc $\Gamma = [0, \pi/2]$, $T = 1.05$). Anchor $y = (\cos\frac{\pi}{4}, \sin\frac{\pi}{4})$ at $\theta_y = 45^\circ$, depths $s \in \{0.30, 0.50\}$, cap height $h = 0.04$, FWHM `"centered"` support masking, and shared Tier 3 `FEniCSxEikonalOracle` reference.
+- **Auto $\alpha$-selection**: Uses `select_regularization_parameter(..., method="morozov", noise_level_rel=1e-4)` (also supports `l_curve` and `quasi_optimality`) once per `(tier, depth)` on the slab support mask $I_{\tau_{\text{slab}}}$, holding each tier's $\alpha^*$ fixed across all four Lemma 7 profiles so boundary-endpoint regularization bias cancels in $V_\cap = m_A + m_B - m_{A \cup B} - m_{\text{slab}}$.
+
+| Depth $s$ | Tier | Auto $\alpha^*$ (Morozov) | Slab Area Err | Pure BC RMSE | Max Err | Total RMSE vs. True |
+| :---: | :--- | :---: | :---: | :---: | :---: | :---: |
+| `0.30` | Baseline ($N=6{,}018$) | `1.44e-08` | `-0.04%` | `0.0160` | `0.0285` | `0.0272` |
+| `0.30` | **Tier 3** ($N=11{,}097$) | `3.89e-08` | `-1.59%` | **`0.0087`** (−46%) | **`0.0182`** | **`0.0166`** (−39%) |
+| `0.50` | Baseline ($N=6{,}018$) | `1.26e-07` | `-2.14%` | `0.0171` | `0.0314` | `0.0315` |
+| `0.50` | **Tier 3** ($N=11{,}097$) | `1.79e-07` | `-3.27%` | **`0.0131`** (−23%) | **`0.0299`** | **`0.0222`** (−30%) |
+
+- **What the Polar Coordinate BDF Plot (`outputs/bdf_two_lenses_polar.png`) Represents**:
+  - Plots each depth $s \in \{0.30, 0.50\}$ on a Q1 polar sector ($\theta_z \in [0^\circ, 90^\circ]$) where **polar angle** is the receiver location $z(\theta_z) = (\cos\theta_z, \sin\theta_z) \in \Gamma$ ($0^\circ$: slow-lens end, $45^\circ$: normal-geodesic anchor $y$, $90^\circ$: fast-lens end) and **polar radius** is the Riemannian boundary distance $r = d(\theta_z) = d_g(x(y, s), z(\theta_z))$ (travel-time distance, not physical disk radius).
+  - Minimum radius occurs along the $45^\circ$ anchor ray ($r = s$), expanding toward both endpoints. Relative to the symmetric dotted gray $c \equiv 1$ curve, the two-lens BDF pulls visibly inward toward the origin near $90^\circ$ due to acceleration through the wide fast lens ($c_{\max} \approx 1.75$), while staying extended near $0^\circ$ past the slow lens ($c_{\min} \approx 0.50$).
+
+---
+
 ## Generated Artifacts Reference (`outputs/`)
 
 | File | Description | Source Example |
@@ -167,3 +199,11 @@ All experiments were executed in `float64` precision on an **AMD Ryzen 9 3950X (
 | `outputs/bcm_control_wave_two_lenses_tier3_snapshots.png` | 7-panel static strip ($c(x)$ map + 6 wave snapshots, Tier 3) | Example 6 (`demo-bcm-gif-lenses-tier3`) |
 | `outputs/bcm_two_lenses_tier3_mesh.png` | 3-panel adapted curved P2 mesh on $c(x)$, element size $h_K$, and local CFL diagnostics (Tier 3) | Example 6 (`--tier tier3 --mesh-only`) |
 | `outputs/bcm_two_lenses_tier3_alpha_{l_curve,morozov,quasi_optimality}.png` | 3-panel principled $\alpha$-selection diagnostics (L-curve, analytical $\kappa$ & $Q_{\mathrm{rel}}$, Morozov discrepancy) | Example 6 (`--alpha-method ...`) |
+| `outputs/bdf_test1_h_convergence.png` | Check 2 exact-volume BDF $h$-convergence across $h \in \{0.05, 0.025, 0.0125\}$ | Example 7 (`demo-bdf`) |
+| `outputs/bdf_overlap_diagnostics.png` | Check 4 normalized overlap curves $\rho(r)$ (BC vs. exact + isotonic fit) | Example 7 (`demo-bdf`) |
+| `outputs/bdf_curves_test{1,2,3}.png` | Check 5 reconstructed BDF curves & errors across $\alpha \in \{10^{-5}, 10^{-4}, 10^{-3}\}$ | Example 7 (`demo-bdf`) |
+| `outputs/bdf_two_lenses_geometry.png` | Two-lens wave speed $c(x)$, curved normal geodesic $x(y, t)$, wave caps, and warped FEniCSx eikonal contours | Example 8 (`demo-bdf-two-lenses`) |
+| `outputs/bdf_two_lenses_alpha_selection.png` | Side-by-side Baseline vs. Tier 3 Morozov/L-curve auto-$\alpha$ diagnostics | Example 8 (`demo-bdf-two-lenses`) |
+| `outputs/bdf_two_lenses_tier_comparison.png` | Cartesian Baseline vs. Tier 3 BDF curves, pure BC & total errors, and Check 4 overlap curves | Example 8 (`demo-bdf-two-lenses`) |
+| `outputs/bdf_two_lenses_polar.png` | Polar-coordinate BDF plot over Q1 sector ($\theta_z \in [0^\circ, 90^\circ]$, radius $r = d(\theta_z)$) for Baseline vs. Tier 3 | Example 8 (`demo-bdf-two-lenses`) |
+| `outputs/bdf_two_lenses_results.npz` | Cached two-lens BDF arrays enabling instant re-plotting via `--plot-only` | Example 8 (`demo-bdf-two-lenses`) |

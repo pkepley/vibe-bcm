@@ -2,6 +2,9 @@
 
 This note summarizes what was implemented for [plans/bcm/bdf_curves.md](../plans/bcm/bdf_curves.md), how each component integrates with the existing Boundary Control (BC) solver in `src/bcm/`, and the key mathematical and numerical findings that shaped the final design.
 
+> [!WARNING]
+> **Open deficiency (inverse crime, critical).** The BC-data BDF path currently gets its cap profiles and root-finding brackets from a travel-time oracle built from the true $c$ (IC-3). The reported BDF accuracies are therefore not data-driven. See [bcm_inverse_crime_deficiencies.md](bcm_inverse_crime_deficiencies.md) and [plans/bcm/inverse_crime_todo.md](../plans/bcm/inverse_crime_todo.md).
+
 ---
 
 ## 1. What Was Built
@@ -10,7 +13,8 @@ This note summarizes what was implemented for [plans/bcm/bdf_curves.md](../plans
 - **[src/bcm/geometries.py](../src/bcm/geometries.py)**:
   - `create_adapted_rectangle_with_active_top_2d(...)`: Gmsh OCC generator for Test 1 ($\Omega = [-3, 3] \times [-1.5, 0]$, active top segment $\Gamma = [-1.5, 1.5] \times \{0\}$ tagged `1`, inactive boundary tagged `2`), placing exact vertices at the endpoints of $\Gamma$.
   - Smooth boundary-graded sizing (`h_gamma`, `transition_width`) added to both `create_adapted_rectangle_with_active_top_2d` and `create_adapted_disk_with_arc_2d` so fine spatial control resolution along $\Gamma$ does not blow up interior FEM DOF counts.
-  - Updated `create_adapted_disk_with_arc_2d` to use an even active-arc split count `n_act`, guaranteeing symmetric active arcs (like $[-2\pi/3, 2\pi/3]$) have an exact mesh vertex at the anchor midpoint $\theta = 0$ ($y = (1, 0)$).
+  - Optional `include_midpoint_vertex: bool = False` on `create_adapted_disk_with_arc_2d`: when `True` (used in Tests 2–3), enforces an even active-arc split count `n_act` so symmetric arcs have an exact mesh vertex at their midpoint; defaulting to `False` preserves exact bit-for-bit DOF alignment with previously archived two-lens Q1-arc HDF5 trace datasets.
+  - Added exact analytical `c_and_grad(pt)` to `GaussianLensSpeed` so existing multi-lens speeds work directly with `TravelTimeOracle.normal_geodesic_point` and `true_bdf`.
   - `AffineGaussianSpeed` and `make_test3_speed()`: picklable heterogeneous speed $c(x_1, x_2) = 1.0 + 0.25 x_1 + 0.35\exp(-((x_1-0.2)^2+(x_2-0.25)^2)/0.09)$ implementing both FEniCSx `(3, M) -> (M,)` evaluation and exact `c_and_grad(pt)` for Hamiltonian geodesic tracing.
 - **[src/bcm/spatial.py](../src/bcm/spatial.py)**:
   - Added `nodal_tau_values(tau)` and `interpolate_boundary_values(values)` on `BoundaryControlSpace` alongside existing `min_tau_on_supports(tau)`.
@@ -35,7 +39,7 @@ This note summarizes what was implemented for [plans/bcm/bdf_curves.md](../plans
 ### 1.4 Tests, Demo & Tasks
 - **[tests/test_fenicsx_eikonal.py](../tests/test_fenicsx_eikonal.py)**: Check 0 (SNES convergence & $\varepsilon$-stability, $D_\Gamma$ symmetry/caching/parallelism, analytical & disk wave-cap volume agreement, backend swappability) and Check 1 (Tests 1–2 analytical BDF, Test 3 cut-locus agreement, mesh convergence, symmetry breaking, and ray-exit error).
 - **[tests/test_bdf_validation.py](../tests/test_bdf_validation.py)**: Check 2 (exact-volume distortion, overlap monotonicity, Test 1 $h$-convergence, `VolumeCache` & $V_y \le 0$ guard), Check 3 (4-profile and $V_y$ spot checks across Tests 1–3), Check 4 (overlap curves & isotonic crossing across Tests 1–3), and Check 5 (end-to-end BDF RMSE/max error, $\alpha$-stability across $\{10^{-5}, 10^{-4}, 10^{-3}\}$, Test 2 curved-boundary arc-length regression, and Test 3 heterogeneous asymmetry).
-- **[examples/bcm/demo_bdf_curves.py](../examples/bcm/demo_bdf_curves.py)** & **[pyproject.toml](../pyproject.toml)**: Headless CLI benchmark generating Check 2/4/5 figures in `outputs/` with HDF5 trace caching, wired to `pixi run test-eikonal`, `pixi run test-bdf`, and `pixi run demo-bdf`.
+- **[examples/bcm/demo_bdf_curves.py](../examples/bcm/demo_bdf_curves.py)**, **[examples/bcm/demo_bdf_two_lenses.py](../examples/bcm/demo_bdf_two_lenses.py)** & **[pyproject.toml](../pyproject.toml)**: Headless CLI benchmarks generating Check 2/4/5 figures, two-lens Baseline vs. Tier 3 comparisons with automatic $\alpha$-selection, and polar-coordinate BDF plots in `outputs/` with HDF5/NPZ caching, wired to `pixi run test-eikonal`, `pixi run test-bdf`, `pixi run demo-bdf`, and `pixi run demo-bdf-two-lenses`.
 
 ---
 
@@ -57,3 +61,50 @@ This note summarizes what was implemented for [plans/bcm/bdf_curves.md](../plans
 ### 2.4 Convex-Domain Chord vs. Arc-Length Property (Test 2)
 - On a convex unit disk, boundary arc length satisfies $d_{\text{arc}}(z', z) \ge d_{\text{chord}}(z', z)$ everywhere with equality at $z' = z$. Consequently $\tau_z^{\text{arc}} \le \tau_z^{\text{chord}}$ with $\tau_z^{\text{arc}}(z) = R$, which implies $M(\tau_z^{\text{arc}}) = B(z, R) = M(\tau_z^{\text{chord}})$ **identically in the continuum**.
 - Therefore, substituting arc length on a convex disk degrades BC reconstruction strictly through **shrinking the discrete control support** $S_{\tau^{\text{arc}}} \subsetneq S_{\tau^{\text{chord}}}$ (most pronounced at shallow depth $s$ / larger probe radius $r$, where $\Delta\theta - 2\sin(\Delta\theta/2) \approx \Delta\theta^3 / 24$ grows substantially). Check 5 verifies both the geometric profile discrepancy on $\Gamma$ and the strictly worse BC RMSE at $s = 0.15$.
+
+---
+
+## 3. Executed Demos & What Each Demo Tests
+
+### 3.1 Specification Suite Demo (`examples/bcm/demo_bdf_curves.py`)
+- **Command:** `pixi run demo-bdf` (supports `--tests 1 2 3`, `--quick`, `--workers`, `--no-cache-traces`, `--output-dir`).
+- **What it tests:**
+  1. **Check 2 ($h$-convergence on Test 1):** Runs the exact-volume oracle (`AnalyticalOracle`) across $h \in \{0.05, 0.025, 0.0125\}$ at $s = 0.30$ and plots $d_h^{\text{exact}}(z_1)$ and $d_h^{\text{exact}}(z_1) - \sqrt{z_1^2 + s^2}$ in `outputs/bdf_test1_h_convergence.png` (verified $O(h)$ max errors `0.0319 -> 0.0159 -> 0.0079`).
+  2. **Check 4 (Normalized overlap quality):** Plots $\hat{\rho}(r) = \hat{V}_\cap(r)/\hat{V}_y$, PAVA isotonic fit, and exact $\rho(r)$ at three offsets ($z = y$, small, moderate) in `outputs/bdf_overlap_diagnostics.png`.
+  3. **Check 5 (End-to-end BDF accuracy & $\alpha$-stability):** Records/caches HDF5 traces (`outputs/bdf_test{1,2,3}_traces.h5`) and plots $\hat{d}_h$ across $\alpha \in \{10^{-5}, 10^{-4}, 10^{-3}\}$ alongside $d_h^{\text{exact}}$ and $r_{x(y,s)}$ in `outputs/bdf_curves_test{1,2,3}.png` (including the Test 2 arc-length regression curve).
+  - Verified smoke run (`pixi run demo-bdf --tests 1 --quick`): `RMSE(bc, dh_exact) = 0.0172`, `max = 0.0308`, `RMSE(bc, true) = 0.0252`.
+
+### 3.2 Two-Lens Disk Demo: Auto $\alpha$-Selection & Baseline vs. Tier 3 (`examples/bcm/demo_bdf_two_lenses.py`)
+- **Command:** `pixi run demo-bdf-two-lenses` (supports `--alpha-method morozov | l_curve | quasi_optimality`, `--depths`, `--h`, `--n-receivers`, `--support-mode`, `--xtol`, and instant `--plot-only` reloading from `outputs/bdf_two_lenses_results.npz`).
+- **What it tests:**
+  - Uses the exact variable-$c$ two-lens curved P2 unit disk from [demo_bcm_two_lenses_gif.py](../examples/bcm/demo_bcm_two_lenses_gif.py): Q1 active arc $\Gamma = \{\theta \in [0, \pi/2]\}$, $T = 1.05$, wide fast lens at $(-0.25, +0.35)$ ($c_{\max} \approx 1.75$), narrow slow lens at $(+0.30, -0.25)$ ($c_{\min} \approx 0.50$), anchor $y = (\cos\frac{\pi}{4}, \sin\frac{\pi}{4})$ at $\theta_y = 45^\circ$, depths $s \in \{0.30, 0.50\}$, cap height $h = 0.04$.
+  - Loads both already-archived HDF5 trace tiers (`outputs/bcm_disk_two_lenses_traces.h5` for **Baseline**, $N = 6{,}018$, $\Delta t_s = 0.0100$; and `outputs/bcm_disk_two_lenses_tier3_traces.h5` for **Tier 3**, $N = 11{,}097$, $\Delta t_s = 0.0075$), verifying `0.000e+00` DOF coordinate alignment and reciprocity $\le 2.15 \times 10^{-14}$.
+  - **Principled automatic $\alpha$-selection:** Calls `select_regularization_parameter` once per `(tier, depth)` on the slab support mask $I_{\tau_{\text{slab}}}$ (default `morozov` with `noise_level_rel=1e-4`, `morozov_tau=1.05` — zero ground truth used), then holds that tier's $\alpha^*$ fixed across all four profiles ($\tau_{\text{slab}}, \tau_A, \tau_B, \tau_{A \cup B}$) during Lemma 9 root-finding so boundary-endpoint regularization bias cancels in inclusion-exclusion.
+  - Compares Baseline vs. Tier 3 against both the high-resolution `FEniCSxEikonalOracle` exact-volume ceiling $d_h^{\text{exact}}$ and the true geodesic distance curve $r_{x(y,s)}(\theta)$.
+
+#### Quantitative Results (`--n-receivers 11 --xtol 3e-3`, `morozov`, `mode="centered"`, $h = 0.04$)
+
+| Depth $s$ | Tier | Auto $\alpha^*$ | Slab Area Err | Pure BC RMSE | Max Err | Total RMSE vs. True |
+| :---: | :--- | :---: | :---: | :---: | :---: | :---: |
+| `0.30` | Baseline ($N=6{,}018$) | `1.44e-08` | `-0.04%` | `0.0160` | `0.0285` | `0.0272` |
+| `0.30` | **Tier 3** ($N=11{,}097$) | `3.89e-08` | `-1.59%` | **`0.0087`** (−46%) | **`0.0182`** | **`0.0166`** (−39%) |
+| `0.50` | Baseline ($N=6{,}018$) | `1.26e-07` | `-2.14%` | `0.0171` | `0.0314` | `0.0315` |
+| `0.50` | **Tier 3** ($N=11{,}097$) | `1.79e-07` | `-3.27%` | **`0.0131`** (−23%) | **`0.0299`** | **`0.0222`** (−30%) |
+
+#### Generated Figures & What the Polar Plot Represents
+1. `outputs/bdf_two_lenses_geometry.png`: Two-panel physical view showing $c(x)$, the active Q1 arc $\Gamma$, the curved normal geodesic $t \mapsto x(y, t)$, the slab wavefronts $d_g(\cdot, \Gamma) = s$, the highlighted wave caps $\operatorname{cap}_\Gamma(y, s, h)$, and the warped FEniCSx eikonal travel-time contours $d_g(x(y, 0.50), \cdot)$.
+2. `outputs/bdf_two_lenses_alpha_selection.png`: Side-by-side Baseline vs. Tier 3 L-curve, Morozov discrepancy crossing, and slab area stability $\hat{m}(\tau_{\text{slab}}; \alpha)$.
+3. `outputs/bdf_two_lenses_tier_comparison.png`: Cartesian BDF curves $d(\theta_z)$, pure BC and total error curves, and Check 4 normalized overlap curves $\rho(r)$ at $\theta_z = 1.35\text{ rad}$ for both depths.
+4. **`outputs/bdf_two_lenses_polar.png` (Polar-Coordinate BDF Plot):**
+   - Each subplot is a **polar coordinate graph** over the Q1 active boundary sector $\theta_z \in [0^\circ, 90^\circ]$ (one subplot per depth $s \in \{0.30, 0.50\}$).
+   - **Polar angle $\theta_z$** denotes the receiver position $z(\theta_z) = (\cos\theta_z, \sin\theta_z) \in \Gamma$ along the active quarter-circle arc:
+     - $\theta_z = 0^\circ$ is the $(1, 0)$ endpoint adjacent to the **slow lens** ($c_{\min} \approx 0.50$);
+     - $\theta_z = 45^\circ$ (green dotted radial ray) is the **anchor point** $y = (\frac{\sqrt{2}}{2}, \frac{\sqrt{2}}{2})$ from which the normal geodesic $x(y, s)$ is launched;
+     - $\theta_z = 90^\circ$ is the $(0, 1)$ endpoint adjacent to the **wide fast lens** ($c_{\max} \approx 1.75$).
+   - **Polar radius $r = d(\theta_z)$** denotes the **Riemannian travel-time distance** from the fixed interior point $x(y, s)$ to receiver $z(\theta_z)$ (note: this is travel-time distance, not physical Cartesian radius inside the unit disk).
+   - **How to read the curves:**
+     - The curve pinches closest to the origin at $\theta_z = 45^\circ$ (minimum distance $d(45^\circ) = s$ directly along the normal geodesic to $y$) and sweeps outward toward larger radii near $0^\circ$ and $90^\circ$.
+     - Comparing against the dotted gray **homogeneous $c \equiv 1$** reference (which is symmetric about $45^\circ$), the heterogeneous two-lens BDF visibly **pulls inward** near $90^\circ$ (shorter travel times accelerated through the fast lens) while staying pushed outward near $0^\circ$ (slower propagation near the slow lens).
+     - Both Baseline (blue circles) and Tier 3 (red squares) track the exact-volume ceiling $d_h^{\text{exact}}$ (dashed black) and true geodesic curve $r_{x(y,s)}$ (solid black), with Tier 3 hugging $d_h^{\text{exact}}$ markedly more tightly across the full $90^\circ$ sector.
+5. `outputs/bdf_two_lenses_results.npz`: Cached arrays (`thetas`, `r_true`, `r_homog`, `d_exact`, Baseline & Tier 3 `d_hat`, `alpha*`, RMSEs, and overlap curves) so `--plot-only` regenerates both Cartesian and polar plots in `< 1s`.
+

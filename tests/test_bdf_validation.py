@@ -135,6 +135,7 @@ def scenario_test2() -> _BCScenario:
         h_gamma=0.028,
         transition_width=0.20,
         mesh_order=2,
+        include_midpoint_vertex=True,
     )
     an = AnalyticalOracle.disk()
     return _build_scenario(
@@ -164,6 +165,7 @@ def scenario_test3() -> Any:
         h_gamma=0.028,
         transition_width=0.20,
         mesh_order=2,
+        include_midpoint_vertex=True,
     )
     eik_bundle = create_adapted_disk_with_arc_2d(
         radius=1.0,

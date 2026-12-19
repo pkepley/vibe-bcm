@@ -131,6 +131,7 @@ def create_adapted_disk_with_arc_2d(
     high_order_optimize: int = 2,
     h_gamma: float | None = None,
     transition_width: float = 0.35,
+    include_midpoint_vertex: bool = False,
 ) -> MeshBundle:
     """Create a curved 2D disk with a tagged active circular arc ``Gamma`` on its boundary.
 
@@ -153,9 +154,9 @@ def create_adapted_disk_with_arc_2d(
         p_c = occ.addPoint(cx, cy, 0.0)
 
         # Split both active and inactive arcs into sub-arcs strictly < pi for OCC addCircleArc.
-        # Use an even active split count so symmetric arcs have an exact mesh vertex at their midpoint.
-        n_act = max(2, int(math.ceil(span / (0.6 * math.pi))))
-        if n_act % 2 == 1:
+        # When include_midpoint_vertex=True, use an even split count so the arc midpoint is an exact vertex.
+        n_act = max(1, int(math.ceil(span / (0.6 * math.pi))))
+        if include_midpoint_vertex and n_act % 2 == 1:
             n_act += 1
         n_inact = max(2, int(math.ceil((2.0 * math.pi - span) / (0.6 * math.pi))))
 
@@ -326,6 +327,21 @@ class GaussianLensSpeed:
             r2 = (pts[0] - float(cx)) ** 2 + (pts[1] - float(cy)) ** 2
             vals += float(amp) * np.exp(-r2 / (2.0 * float(sigma) ** 2))
         return vals
+
+    def c_and_grad(self, pt: np.ndarray) -> tuple[float, np.ndarray]:
+        """Return ``(c(pt), grad_c(pt))`` for a 2D point ``pt`` of shape ``(2,)`` or ``(3,)``."""
+        x0, x1 = float(pt[0]), float(pt[1])
+        val = float(self.c0)
+        gx, gy = 0.0, 0.0
+        for cx, cy, sigma, amp in self.lenses:
+            dx = x0 - float(cx)
+            dy = x1 - float(cy)
+            inv_s2 = 1.0 / (float(sigma) ** 2)
+            bump = float(amp) * math.exp(-0.5 * (dx * dx + dy * dy) * inv_s2)
+            val += bump
+            gx -= bump * dx * inv_s2
+            gy -= bump * dy * inv_s2
+        return float(val), np.array([gx, gy], dtype=np.float64)
 
 
 @dataclass(frozen=True)
