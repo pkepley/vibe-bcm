@@ -1,71 +1,129 @@
-# TODO: Remove Inverse Crime from the BC / BDF Pipeline
+# TODO: Remove Idealizations, Inverse Crime, and Data Leaks from the BC / BDF Pipeline
 
-Remediation plan for the deficiencies in
-[docs/bcm_inverse_crime_deficiencies.md](../../docs/bcm_inverse_crime_deficiencies.md)
-(IDs IC-1 … IC-6 refer to that document).
+Remediation plan for [docs/bcm_inverse_crime_deficiencies.md](../../docs/bcm_inverse_crime_deficiencies.md)
+(IDs IC-1 … IC-6 refer to that document), ordered by scientific impact.
 
-**Goal:** every reported reconstruction metric comes from data that was generated independently
-of the inversion's discretization, contains realistic noise, and was processed without any access
-to the true wave speed $c$.
+**Goal:** Every reported reconstruction metric comes from noisy data acquired via a $c$-independent
+boundary basis and discrete receiver array, processed without any access to the true wave speed $c$,
+and verified against independent references. Because the BC inversion has **no interior mesh or PDE
+solver**, we intentionally do **not** build a dual-interior-solver engine for volume/BDF inversion;
+instead, we focus on realistic boundary acquisition, noise-aware regularization, oracle-free BDF
+estimation, and independent evaluation meshes.
 
-## Shared data/inversion discretization (IC-1)
+---
 
-- [ ] Define the control basis $\varphi_j$ geometrically on the exact $\Gamma$ (e.g. B-splines or hats
-      in arc angle $\theta$), independent of any FEM mesh. Compute `G_x` and `b_x` from the geometry
-      (analytically or with high-order quadrature).
-- [ ] Let the data generator assemble its own `C_data[j, p] = ∫_Γ φ_j ϕ_p^{data} dS` on its own mesh,
-      for both source loads and receiver projection.
-- [ ] Generate data on an independent discretization: a different or perturbed mesh (finer, not
-      nested), a different FEM order, a different integrator, and a `dt_fem` that is not
-      commensurate with `dt_r`.
-- [ ] Interpolate the recorded traces in time (high-order) onto the inversion's recording grid, and
-      drop the exact-integer-substep requirement for the data path.
-- [ ] Split the `TraceDataset` metadata into "data provenance" and "inversion discretization" so the
-      two can't be mixed up silently.
+## Phase 1: Measurement Noise, Generalized Spectrum & Regularization (IC-2, IC-1 diagnostics)
 
-## Noise (IC-2)
+- [ ] **Add configurable, non-symmetrized noise injection for $D$:**
+  - Seeded additive Gaussian noise (optionally correlated in time) at configurable relative levels
+    (e.g. $\sigma_{\text{rel}} \in \{0, 10^{-4}, 10^{-3}, 10^{-2}\}$ relative to RMS $\|D\|_F / \sqrt{|D|}$),
+    applied **independently** to $D_{k,j}$ and $D_{j,k}$ before assembling $\tilde K$ so reciprocity
+    and $M$-asymmetry reflect actual measurement noise.
+- [ ] **Report generalized spectral and acquisition-error diagnostics:**
+  - Report discrete reciprocity residual, pre-symmetrization asymmetry $\|M - M^T\|_F / \|M\|_F$
+    (including an estimate for matrix-free `ConnectingLinearOperator`), and the **generalized**
+    minimum eigenvalue $\lambda_{\min}(\tilde K_\tau, G_\tau) = \lambda_{\min}(G_\tau^{-1/2}\tilde K_\tau G_\tau^{-1/2})$
+    (not raw Euclidean $\lambda_{\min}(\tilde K_\tau)$, which is off from $\alpha$ by $\sim \|G_\tau\|^{-1}$).
+  - Compute the operator noise norm $\delta_{\text{op}} = \|G_\tau^{-1/2} \delta\tilde K_\tau G_\tau^{-1/2}\|_2$
+    from injected noise variance, noise-only assembly of $\delta\tilde K_\tau$, or data-driven
+    estimation from the antisymmetric part $\frac{1}{2}(D - D^T)$.
+- [ ] **Upgrade `select_regularization_parameter` for operator noise:**
+  - Account for the fact that $b_\tau$ is exact while $\tilde K_\tau$ carries operator noise
+    $\delta\tilde K_\tau$, and note that in normal-equation space
+    $\|\tilde K_\tau^\delta f_\alpha - b_\tau\|_{G_\tau^{-1}} \equiv \alpha \|f_\alpha\|_{G_\tau}$,
+    so pure operator-noise discrepancy collapses to the closed-form spectral-shift floor
+    $\alpha_{\min} = \tau \delta_{\text{op}}$ (with $\tau > 1$).
+  - Support: (a) the closed-form operator-noise floor $\alpha = \tau \delta_{\text{op}}$,
+    (b) non-degenerate generalized discrepancy $(\alpha - \tau \delta_{\text{op}})\|f_\alpha\|_{G_\tau} = \tau \delta_b$
+    when boundary-quadrature RHS error $\delta_b > 0$, and (c) L-curve / quasi-optimality constrained
+    to $\alpha > \max(\tau \delta_{\text{op}}, -\lambda_{\min}(\tilde K_\tau, G_\tau))$.
+  - Warn when a manually supplied $\alpha$ falls below the generalized noise/SPD floor, handle
+    indefinite $\tilde K_\tau^\delta + \alpha G_\tau$ safely in `solver="cg"` as well as Cholesky,
+    and ensure BDF $\alpha$-selection respects Cauchy interlacing across nested masks
+    ($I_{\tau_{\text{slab}}} \subseteq I_{\tau_{A\cup B}}$, e.g. flooring $\alpha$ on the full/largest mask).
+- [ ] **Add a noise-sweep test and $\alpha$-selection comparison:**
+  - Re-run Morozov / operator-floor / L-curve / quasi-optimality across $\sigma_{\text{rel}}$,
+    verifying that $\alpha^*$ grows monotonically with noise and volume/BDF errors degrade gracefully.
 
-- [ ] Add a noise-injection utility for `D` (relative Gaussian, optionally correlated in time; seeded).
-- [ ] Set the Morozov δ to the noise norm actually injected, mapped to the $G_\tau^{-1}$-norm used by
-      `select_regularization_parameter`. Document the mapping.
-- [ ] Re-run the α-selection comparison (Morozov / L-curve / quasi-optimality) across several
-      noise levels.
+---
 
-## Modelling-error diagnostics (IC-1)
+## Phase 2: $c$-Independent Geometric Control Basis & Discrete Receiver Array (IC-6, IC-1, IC-4)
 
-- [ ] Report the reciprocity residual, Blagoveshchenskii identity residual, the asymmetry of `M`
-      before symmetrisation, and $\lambda_{\min}(\tilde K_\tau)$ for independent data.
-- [ ] Use these as the documented lower bound on α. Warn when the chosen α falls below it.
+- [ ] **Decouple the boundary control basis from the FEM submesh (IC-6, IC-4):**
+  - Define a pure geometric, $c$-independent control basis $\varphi_j$ on exact 1D parameterized
+    curves $\gamma(u)$ (supporting straight segments for Test 1, open circular arcs, and closed
+    circles/loops), using uniform hats or B-splines in arc length / angle $\theta$.
+  - Compute `G_x`, `b_x`, `dof_coords`, and support-masking metadata analytically or via fixed
+    high-order quadrature—never from `_graded_size_speed` or a FEM boundary submesh.
+  - Serialize the geometric basis inside `TraceDataset` and split metadata into `"data_provenance"`
+    vs. `"inversion_discretization"`, so inversion scripts (`demo_bcm_two_lenses_gif.py`,
+    `demo_bdf_two_lenses.py`) never rebuild a DOLFINx mesh or import `TWO_LENS_SPEED` on reload.
+- [ ] **Assemble data-mesh source loads independently:**
+  - Assemble $C_{\text{src}}[j, p] = \int_\Gamma \varphi_j(x)\,\phi_p^{\text{data}}(x)\,dS$ on the
+    forward FEM mesh via direct high-order 1D Gauss quadrature per curved boundary facet.
+- [ ] **Separate receiver sampling from source injection (IC-1):**
+  - Replace exact $C u(t_n)$ receiver projection with point-sampled Dirichlet traces at a discrete
+    receiver array $\{x_{r,k}\}_{k=1}^{N_{x,r}} \subset \Gamma$ (e.g. $N_{x,r} \approx 2 N_{x,s}$),
+    precomputing the sparse point-evaluation matrix $E \in \mathbb{R}^{N_{x,r} \times N_{\text{fem}}}$
+    and boundary quadrature projection $Q \in \mathbb{R}^{N_{x,s} \times N_{x,r}}$ so each recording
+    step is a fast sparse matvec $C_{\text{rec}} u_n = (Q E) u_n$ with $C_{\text{rec}} \ne C_{\text{src}}$.
+  - Optionally archive the raw point-sampled receiver traces $u_h(x_{r,k}, t_n)$ alongside $D$ for
+    Phase 3 first-arrival picking.
+- [ ] **Drop exact integer time-substep requirement for data acquisition (IC-1):**
+  - Allow `dt_fem` to be non-commensurate with `dt_r` and resample recorded traces onto `grid.times`
+    via causal cubic spline interpolation (enforcing $D(\cdot, \cdot, 0) = 0$ and clamped $D'(0) = 0$
+    to prevent pre-arrival ringing).
+- [ ] **Keep exact Galerkin mode strictly for code verification:**
+  - Retain exact $C / C^T$ + integer-substep recording only as a fast unit-test / code-verification
+    mode (machine-precision reciprocity and Blagoveshchenskii checks), clearly labeled as
+    *verification*, not *inversion validation*.
+- [ ] **Add $c$-invariance unit test (IC-6):**
+  - Verify that the inversion control basis (`G_x`, `b_x`, `dof_coords`, and support masks) is
+    identical for two different $c(x)$ fields on the same geometry.
 
-## Ground-truth leaks in BDF (IC-3)
+---
 
-- [ ] Remove `oracle=` from all BC-data calls to `compute_boundary_distance_curve` /
-      `compute_overlap_curve`. Keep the oracle for evaluation only.
-- [ ] Build `BoundaryDistanceLookup.from_provider(...)` from data-derived boundary travel times
-      (first-arrival picking on `D`, or recursive BC-volume estimates), with `is_exact_metric=False`.
-- [ ] Alternatively, add metric-free cap profiles ($s\,\mathbf 1_\Gamma + h\,\mathbf 1_{B_\varepsilon(y)}$).
-- [ ] Choose root-finding brackets `[r_min, r_max]` without the true `d_yz` (e.g. `[0, T - s - dt_s]`
-      or data-derived bounds).
-- [ ] Add a guard or test that fails if a ground-truth oracle reaches the BC estimation path.
+## Phase 3: Oracle-Free BDF Estimation & Independent References (IC-3, IC-5, IC-1 replay)
 
-## Mesh dependence on $c$ (IC-4, IC-5, IC-6)
+- [ ] **Implement data-driven first-arrival picking for $\hat d|_{\Gamma \times \Gamma}$ (IC-3):**
+  - Pick boundary-to-boundary travel times $\hat d(y, z)$ directly from recorded traces (preferring
+    the Phase 2 point-sampled receiver traces, or compensating extended-basis $D_{k,j}$ picks for
+    support width $2h_\Gamma / c$ to prevent systematic early bias).
+  - Bias picks slightly conservative (late rather than early) to avoid triangle-inequality
+    violations that corrupt $M(\tau)$, symmetrize $\hat D = \frac{1}{2}(\hat D + \hat D^T)$ with
+    zero diagonal, and enforce metric consistency via shortest-path closure on $\Gamma$.
+  - Construct `BoundaryDistanceLookup.from_provider(..., is_exact_metric=False)` for all BC-data
+    cap and sweeping-cap profiles $\tau_z^{s+r_h}(w) = \max(s + r_h - \hat d(z, w), 0)$.
+- [ ] **Remove all ground-truth oracle leaks from the BC-data BDF path (IC-3):**
+  - Remove `oracle=` from all BC-data calls to `compute_boundary_distance_curve` and
+    `compute_overlap_curve` in `demo_bdf_two_lenses.py` and `demo_bdf_curves.py`.
+  - Remove exact $d_{yz}$ from root-finding brackets in both `estimate_single_distance` and
+    `compute_overlap_curve` (bracket using data-picked $\hat d_{yz}$ with a conservative margin, or
+    $[0, T - s - \Delta t_s]$).
+  - Remove `oracle.true_bdf` receiver horizon pre-filtering from `demo_bdf_curves.py:266`.
+  - Optionally support metric-free target caps ($s\,\mathbf 1_\Gamma + h\,\mathbf 1_{B_\varepsilon(y)}$)
+    for the small cap $\operatorname{cap}_\Gamma(y, s, h)$ while retaining $\hat d|_{\Gamma \times \Gamma}$
+    for the sweeping cap $\operatorname{cap}_\Gamma(z, s, r_h)$.
+- [ ] **Add oracle-leak guard and update BDF test suite (IC-3):**
+  - Add a guard/test that fails if a `TravelTimeOracle` reaches the BC-data estimation path.
+  - Update `tests/test_bdf_validation.py` Checks 3–5 to validate data-driven BDF estimation (keeping
+    oracle-based checks strictly in Check 2 exact-volume ceilings or explicitly marked ablations).
+- [ ] **Use independent finer meshes for reference ceilings and wave-steering replays (IC-5, IC-1):**
+  - Compute the exact BDF reference ceiling in `demo_bdf_two_lenses.py` on an independent, finer
+    mesh (not the Tier 3 data-generating mesh).
+  - Replay the recovered control wave $u^{f_\alpha}(t, x)$ in Examples 2–6
+    (`demo_bcm_control_wave_gif.py`, `demo_bcm_two_lenses_gif.py`) on an independent finer reference
+    mesh using the Phase 2 geometric source coupling, so $u^{f_\alpha}(T)$ metrics are not evaluated
+    on the data-generating solver.
 
-- [ ] (IC-6) Make the inversion's control space independent of $c$. Preferred: the geometric basis
-      from the IC-1 section. Interim: set `h_gamma` in `demo_bcm_two_lenses_gif.py` (lines 479, 578,
-      worker factory) and `demo_bdf_two_lenses.py` (line 186, tier loader).
-- [ ] (IC-6) In `_graded_size_speed`, raise or warn when `h_gamma > h_scale * min_Γ c`, because then
-      `min(h_gamma, h_scale*c)` lets $c$ reach the size on $\Gamma$. Alternatively, apply `h_gamma`
-      exactly on $\Gamma$ instead of taking the min.
-- [ ] (IC-6) Add a test that the control-space `dof_coords` / `G_x` are identical for two different
-      $c$ fields on the same geometry.
-- [ ] Compute ground-truth references (eikonal areas, exact BDF ceilings) on a discretization
-      independent of the data mesh.
+---
 
-## Re-validation and docs
+## Phase 4: Re-Validation and Documentation
 
-- [ ] Re-run Examples 1–6 and the BDF demos on the uncommitted data. Tabulate old ("same-discretization")
-      vs. new metrics side by side.
-- [ ] Update [bcm_examples_summary.md](../../docs/bcm_examples_summary.md) and
-      [bdf_curves_implementation_note.md](../../docs/bdf_curves_implementation_note.md). Present
-      reciprocity and identity checks as code verification only.
-- [ ] Close the deficiency finding once all items above are done.
+- [ ] Re-run Examples 1–8 on noisy, independently acquired data and tabulate old ("idealized") vs.
+      new metrics side by side.
+- [ ] Update [docs/bcm_examples_summary.md](../../docs/bcm_examples_summary.md) and
+      [docs/bdf_curves_implementation_note.md](../../docs/bdf_curves_implementation_note.md),
+      presenting reciprocity and Blagoveshchenskii checks as code verification only.
+- [ ] Close [docs/bcm_inverse_crime_deficiencies.md](../../docs/bcm_inverse_crime_deficiencies.md)
+      once all items above are complete.
