@@ -8,11 +8,13 @@ from bcm.connecting import (
     assemble_connecting_matrix,
 )
 from bcm.control import (
+    AlphaSelectionResult,
     ControlSolveResult,
     build_spacetime_gram,
     build_volume_rhs,
     compute_support_mask,
     estimate_volume_curve,
+    select_regularization_parameter,
     solve_control_problem,
 )
 from bcm.forward import (
@@ -79,10 +81,12 @@ __all__ = [
     "assemble_connecting_matrix",
     "ConnectingLinearOperator",
     # control
+    "AlphaSelectionResult",
     "ControlSolveResult",
     "build_spacetime_gram",
     "build_volume_rhs",
     "compute_support_mask",
+    "select_regularization_parameter",
     "solve_control_problem",
     "estimate_volume_curve",
     # validation

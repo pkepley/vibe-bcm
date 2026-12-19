@@ -12,10 +12,12 @@ import pytest
 
 from bcm.connecting import ConnectingLinearOperator, assemble_connecting_matrix
 from bcm.control import (
+    AlphaSelectionResult,
     build_spacetime_gram,
     build_volume_rhs,
     compute_support_mask,
     estimate_volume_curve,
+    select_regularization_parameter,
     solve_control_problem,
 )
 from bcm.forward import (
@@ -329,3 +331,188 @@ def test_curved_disk_euclidean_volume_recovery() -> None:
     assert rel_errors[0] < 0.18
     # Monotonicity of recovered volumes
     assert np.all(np.diff(vols) >= -1e-4)
+
+
+def test_alpha_selection_methods_synthetic_and_cg_equivalence() -> None:
+    """Verify L-curve, quasi-optimality, and Morozov on a synthetic noisy normal-equation system."""
+    import scipy.sparse as sp
+
+    rng = np.random.default_rng(1234)
+    n = 60
+    # Tridiagonal SPD Gram matrix G
+    G = sp.diags([0.2, 1.0, 0.2], offsets=[-1, 0, 1], shape=(n, n), format="csc", dtype=np.float64)
+    G_arr = G.toarray()
+    L_G = np.linalg.cholesky(G_arr)
+
+    # Ill-posed whitened normal operator K_hat with geometrically decaying eigenvalues
+    Q, _ = np.linalg.qr(rng.standard_normal((n, n)))
+    lams = np.geomspace(1.0, 1e-10, n)
+    K_hat = (Q * lams) @ Q.T
+    K = L_G @ K_hat @ L_G.T
+    K = 0.5 * (K + K.T)
+
+    # Smooth true control + small additive perturbation in b_hat
+    f_hat_true = Q @ np.exp(-0.25 * np.arange(n))
+    noise_vec = rng.standard_normal(n)
+    noise_level_abs = 5e-3
+    noise_vec = noise_level_abs * noise_vec / np.linalg.norm(noise_vec)
+    b_hat = K_hat @ f_hat_true + noise_vec
+    b = L_G @ b_hat
+    active = np.arange(n, dtype=np.int64)
+
+    # 1. L-curve: exact curvature matches finite differences & finds an interior corner
+    res_l = select_regularization_parameter(
+        K, G, b, active, method="l_curve", alpha_range=(1e-9, 1e-1), n_grid=17, refine_steps=4, solver="direct"
+    )
+    assert isinstance(res_l, AlphaSelectionResult)
+    assert res_l.control_result.converged
+    assert 1e-7 < res_l.alpha < 1e-1
+    assert np.nanmax(res_l.curvatures) > 0.0
+
+    # Verify analytical curvature against finite differences on the uniform log grid
+    a_mid = res_l.alpha
+    eps = 1e-3
+    r_m = solve_control_problem(K, G, b, active, alpha=a_mid * math.exp(-eps), solver="direct")
+    r_0 = solve_control_problem(K, G, b, active, alpha=a_mid, solver="direct")
+    r_p = solve_control_problem(K, G, b, active, alpha=a_mid * math.exp(+eps), solver="direct")
+    g_m = 0.5 * math.log(float(r_m.f_active @ (G @ r_m.f_active)))
+    g_0 = 0.5 * math.log(float(r_0.f_active @ (G @ r_0.f_active)))
+    g_p = 0.5 * math.log(float(r_p.f_active @ (G @ r_p.f_active)))
+    gp_fd = (g_p - g_m) / (2.0 * eps)
+    gpp_fd = (g_p - 2.0 * g_0 + g_m) / (eps * eps)
+    kappa_fd = gpp_fd / ((1.0 + gp_fd) ** 2 + gp_fd**2) ** 1.5
+    idx_sel = int(np.argmin(np.abs(res_l.alphas - a_mid)))
+    assert abs(res_l.curvatures[idx_sel] - kappa_fd) / max(1e-6, abs(kappa_fd)) < 1e-3
+
+    # 2. Quasi-optimality finds a clean interior minimum
+    res_q = select_regularization_parameter(
+        K, G, b, active, method="quasi_optimality", alpha_range=(1e-9, 1e-1), n_grid=17, refine_steps=4, solver="direct"
+    )
+    assert res_q.control_result.converged
+    assert 1e-7 < res_q.alpha < 1e-1
+    assert np.nanmin(res_q.quasi_opt_scores) < 0.8
+
+    # 3. Morozov hits rho(alpha) == tau * noise_level accurately (absolute & relative forms)
+    res_m = select_regularization_parameter(
+        K, G, b, active, method="morozov", alpha_range=(1e-9, 1e-1), noise_level=noise_level_abs, morozov_tau=1.05, solver="direct"
+    )
+    assert res_m.control_result.converged
+    assert res_m.morozov_target is not None
+    eta_m = math.sqrt(float(res_m.control_result.f_active @ (G @ res_m.control_result.f_active)))
+    rho_m = res_m.alpha * eta_m
+    assert abs(rho_m - res_m.morozov_target) / res_m.morozov_target < 2e-3
+
+    rel_noise = noise_level_abs / res_m.b_gram_inv_norm
+    res_m_rel = select_regularization_parameter(
+        K, G, b, active, method="morozov", alpha_range=(1e-9, 1e-1), noise_level_rel=rel_noise, morozov_tau=1.05, solver="direct"
+    )
+    assert abs(res_m_rel.alpha - res_m.alpha) / res_m.alpha < 1e-3
+
+    # 4. CG solver reproduces direct solver selection for all three methods
+    res_l_cg = select_regularization_parameter(
+        K, G, b, active, method="l_curve", alpha_range=(1e-7, 1e-1), n_grid=9, refine_steps=2, solver="cg", rtol=1e-12
+    )
+    res_l_dir = select_regularization_parameter(
+        K, G, b, active, method="l_curve", alpha_range=(1e-7, 1e-1), n_grid=9, refine_steps=2, solver="direct"
+    )
+    assert abs(res_l_cg.alpha - res_l_dir.alpha) / res_l_dir.alpha < 1e-3
+
+    res_m_cg = select_regularization_parameter(
+        K, G, b, active, method="morozov", alpha_range=(1e-7, 1e-1), noise_level=noise_level_abs, morozov_tau=1.05, solver="cg", rtol=1e-12
+    )
+    assert abs(res_m_cg.alpha - res_m.alpha) / res_m.alpha < 2e-3
+
+    # 5. Handles slightly indefinite noisy K gracefully (skips non-SPD small alphas)
+    K_noisy = K - 1e-5 * G_arr
+    res_noisy = select_regularization_parameter(
+        K_noisy, G, b, active, method="l_curve", alpha_range=(1e-8, 1e-1), n_grid=13, refine_steps=2, solver="direct"
+    )
+    assert res_noisy.alpha > 1e-5
+    assert res_noisy.control_result.converged
+
+    # 6. Validation errors
+    with pytest.raises(ValueError, match="Unsupported alpha selection method"):
+        select_regularization_parameter(K, G, b, active, method="bogus", solver="direct")
+    with pytest.raises(ValueError, match="requires exactly one of noise_level"):
+        select_regularization_parameter(K, G, b, active, method="morozov", solver="direct")
+    with pytest.raises(ValueError, match="requires exactly one of noise_level"):
+        select_regularization_parameter(
+            K, G, b, active, method="morozov", noise_level=1e-3, noise_level_rel=1e-3, solver="direct"
+        )
+
+
+def test_alpha_selection_end_to_end_bc_matrix_free() -> None:
+    """Verify principled alpha selection end-to-end on a curved BC problem (dense & matrix-free FFT)."""
+    T = 0.8
+    basis = CubicBSplineBasis(T=T, n_ts=9)
+    grid = basis.recording_grid(substeps_per_spline=6)
+    adapter, cs, _ = _make_disk_worker(
+        T=T, n_ts=9, substeps_per_spline=6, substeps_per_record=1, h_scale=0.28, method="suzuki4"
+    )
+    try:
+        ds = record_response_tensor(basis, grid, runner=adapter, control_space=cs)
+    finally:
+        adapter.close()
+
+    conn = assemble_connecting_matrix(ds.D, basis, grid, quadrature="simpson")
+    K_op = ConnectingLinearOperator(ds.D, basis, grid, quadrature="simpson")
+    G = build_spacetime_gram(basis.gram_matrix(), cs.G_x)
+    b = build_volume_rhs(basis, cs.b_x)
+    active = compute_support_mask(basis, cs, tau=0.6)
+
+    for method, extra in [
+        ("l_curve", {}),
+        ("quasi_optimality", {}),
+        ("morozov", {"noise_level_rel": 5e-3}),
+    ]:
+        sel_dir = select_regularization_parameter(
+            conn.K_tilde,
+            G,
+            b,
+            active,
+            method=method,
+            alpha_range=(1e-6, 1e-1),
+            n_grid=9,
+            refine_steps=2,
+            n_ts=basis.n_ts,
+            n_xs=cs.n_xs,
+            solver="direct",
+            **extra,
+        )
+        assert sel_dir.control_result.converged
+        assert sel_dir.control_result.f_full.shape == (basis.n_ts, cs.n_xs)
+        assert sel_dir.control_result.volume_estimate > 0.0
+
+        # Selected ControlSolveResult matches standalone solve_control_problem at the chosen alpha
+        ref = solve_control_problem(
+            conn.K_tilde, G, b, active, alpha=sel_dir.alpha, n_ts=basis.n_ts, n_xs=cs.n_xs, solver="direct"
+        )
+        np.testing.assert_allclose(sel_dir.control_result.f_active, ref.f_active, rtol=1e-12, atol=1e-12)
+
+    # Matrix-free FFT operator + CG matches dense direct for Morozov
+    sel_mf = select_regularization_parameter(
+        K_op,
+        G,
+        b,
+        active,
+        method="morozov",
+        alpha_range=(1e-6, 1e-1),
+        noise_level_rel=5e-3,
+        n_ts=basis.n_ts,
+        n_xs=cs.n_xs,
+        solver="cg",
+        rtol=1e-11,
+    )
+    sel_d = select_regularization_parameter(
+        conn.K_tilde,
+        G,
+        b,
+        active,
+        method="morozov",
+        alpha_range=(1e-6, 1e-1),
+        noise_level_rel=5e-3,
+        n_ts=basis.n_ts,
+        n_xs=cs.n_xs,
+        solver="direct",
+    )
+    assert abs(sel_mf.alpha - sel_d.alpha) / sel_d.alpha < 2e-3

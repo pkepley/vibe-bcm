@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+import math
 import time
 from typing import Any
 
@@ -239,3 +240,506 @@ def estimate_volume_curve(
         results.append(res)
 
     return taus, volumes, results
+
+
+@dataclass
+class AlphaSelectionResult:
+    """Result of principled Tikhonov regularization parameter selection.
+
+    All diagnostics are computed purely from ``(K_tilde_tau, G_tau, b_tau)`` (plus an explicit
+    noise/discrepancy level for Morozov's principle), without using any ground-truth solution
+    or target volume.
+    """
+
+    method: str
+    alpha: float
+    control_result: ControlSolveResult
+    alphas: np.ndarray
+    solution_norms: np.ndarray
+    residual_norms: np.ndarray
+    volume_estimates: np.ndarray
+    curvatures: np.ndarray
+    quasi_opt_scores: np.ndarray
+    b_gram_inv_norm: float
+    noise_level: float | None = None
+    morozov_target: float | None = None
+    selection_time: float = 0.0
+
+
+def select_regularization_parameter(
+    K_tilde: np.ndarray | ConnectingLinearOperator,
+    G: sp.spmatrix,
+    b: np.ndarray,
+    active_indices: np.ndarray,
+    *,
+    method: str = "morozov",
+    alpha_range: tuple[float, float] = (1e-9, 1e-2),
+    n_grid: int = 15,
+    refine_steps: int = 4,
+    noise_level: float | None = None,
+    noise_level_rel: float | None = None,
+    morozov_tau: float = 1.05,
+    n_ts: int | None = None,
+    n_xs: int | None = None,
+    solver: str = "cg",
+    preconditioner: str = "gram_lu",
+    rtol: float = 1e-10,
+    atol: float = 0.0,
+    maxiter: int = 2000,
+) -> AlphaSelectionResult:
+    """Select the Tikhonov regularization parameter ``alpha`` for ``(K_tau + alpha G_tau) f = b_tau``.
+
+    Implements three non-cheating parameter selection rules in the natural Hilbert-space norms
+    (control norm ``eta(alpha) = ||f_alpha||_{G_tau}``, normal-equation residual norm
+    ``rho(alpha) = ||K_tau f_alpha - b_tau||_{G_tau^{-1}} = alpha * eta(alpha)``):
+
+    - ``"l_curve"``: Maximizes the exact analytical curvature ``kappa(alpha)`` of the log-log
+      L-curve ``(log rho(alpha), log eta(alpha))`` computed via a single sensitivity solve
+      ``(K_tau + alpha G_tau) d_1 = -alpha G_tau f_alpha`` (zero finite-difference artifacts).
+    - ``"quasi_optimality"``: Minimizes the normalized quasi-optimality functional
+      ``Q_rel(alpha) = ||alpha * df_alpha/dalpha||_{G_tau} / ||f_alpha||_{G_tau}``.
+    - ``"morozov"``: Solves ``rho(alpha) = morozov_tau * delta`` via safeguarded log-space
+      Newton-bisection using the exact analytical slope ``d(log rho)/d(log alpha) = 1 + g'(alpha)``.
+      Requires either ``noise_level`` (absolute ``delta`` in ``G_tau^{-1}``-norm) or
+      ``noise_level_rel`` (relative fraction of ``||b_tau||_{G_tau^{-1}}``).
+    """
+    valid_methods = ("l_curve", "quasi_optimality", "morozov")
+    if method not in valid_methods:
+        raise ValueError(f"Unsupported alpha selection method {method!r}; expected one of {valid_methods}.")
+
+    alpha_min, alpha_max = float(alpha_range[0]), float(alpha_range[1])
+    if not (0.0 < alpha_min < alpha_max):
+        raise ValueError(f"Require 0 < alpha_range[0] < alpha_range[1], got {alpha_range}.")
+    if n_grid < 3:
+        raise ValueError(f"n_grid must be >= 3, got {n_grid}.")
+    if refine_steps < 0:
+        raise ValueError(f"refine_steps must be >= 0, got {refine_steps}.")
+    if solver not in ("cg", "direct"):
+        raise ValueError(f"Unsupported solver {solver!r}; expected 'cg' or 'direct'.")
+    is_dense = isinstance(K_tilde, np.ndarray)
+    if solver == "direct" and not is_dense:
+        raise ValueError("solver='direct' requires a dense K_tilde ndarray.")
+
+    t0 = time.perf_counter()
+    b_arr = np.asarray(b, dtype=np.float64).reshape(-1)
+    n_full = int(b_arr.size)
+    idx = np.asarray(active_indices, dtype=np.int64).reshape(-1)
+    n_act = int(idx.size)
+
+    def _reshape_full(vec: np.ndarray) -> np.ndarray:
+        if n_ts is not None and n_xs is not None:
+            return vec.reshape(n_ts, n_xs)
+        if isinstance(K_tilde, ConnectingLinearOperator):
+            return vec.reshape(K_tilde.n_ts, K_tilde.n_xs)
+        return vec
+
+    if n_act == 0:
+        alpha_mid = math.sqrt(alpha_min * alpha_max)
+        empty_res = ControlSolveResult(
+            f_active=np.empty(0, dtype=np.float64),
+            f_full=_reshape_full(np.zeros(n_full, dtype=np.float64)),
+            active_indices=idx,
+            volume_estimate=0.0,
+            alpha=alpha_mid,
+            converged=True,
+            n_iters=0,
+            rel_residual=0.0,
+            solve_time=0.0,
+        )
+        return AlphaSelectionResult(
+            method=method,
+            alpha=alpha_mid,
+            control_result=empty_res,
+            alphas=np.array([alpha_mid], dtype=np.float64),
+            solution_norms=np.array([0.0], dtype=np.float64),
+            residual_norms=np.array([0.0], dtype=np.float64),
+            volume_estimates=np.array([0.0], dtype=np.float64),
+            curvatures=np.array([0.0], dtype=np.float64),
+            quasi_opt_scores=np.array([0.0], dtype=np.float64),
+            b_gram_inv_norm=0.0,
+            noise_level=None,
+            morozov_target=None,
+            selection_time=time.perf_counter() - t0,
+        )
+
+    G_csc = G.tocsc()
+    G_tau = G_csc[idx, :][:, idx].tocsc()
+    b_tau = b_arr[idx]
+    b_norm = float(np.linalg.norm(b_tau))
+
+    G_tau_lu = spla.splu(G_tau)
+    b_ginv_sq = float(np.dot(b_tau, G_tau_lu.solve(b_tau)))
+    b_gram_inv_norm = math.sqrt(max(0.0, b_ginv_sq))
+
+    morozov_delta_abs: float | None = None
+    morozov_target: float | None = None
+    if method == "morozov":
+        if (noise_level is None) == (noise_level_rel is None):
+            raise ValueError(
+                "method='morozov' requires exactly one of noise_level (absolute) or "
+                "noise_level_rel (relative to ||b_tau||_{G_tau^{-1}})."
+            )
+        if morozov_tau <= 0.0:
+            raise ValueError(f"morozov_tau must be > 0, got {morozov_tau}.")
+        if noise_level is not None:
+            if noise_level <= 0.0:
+                raise ValueError(f"noise_level must be > 0, got {noise_level}.")
+            morozov_delta_abs = float(noise_level)
+        else:
+            assert noise_level_rel is not None
+            if noise_level_rel <= 0.0:
+                raise ValueError(f"noise_level_rel must be > 0, got {noise_level_rel}.")
+            morozov_delta_abs = float(noise_level_rel) * b_gram_inv_norm
+        morozov_target = float(morozov_tau) * morozov_delta_abs
+
+    # Shared workspace / operators for fast repeated alpha evaluations
+    if is_dense:
+        K_tau_dense = np.ascontiguousarray(K_tilde[np.ix_(idx, idx)], dtype=np.float64)
+        K_tau_op: Any = None
+    else:
+        K_tau_dense = None
+        K_tau_op = K_tilde.restricted(idx)
+
+    if solver == "direct":
+        assert K_tau_dense is not None
+        G_coo = G_tau.tocoo()
+        g_rows = G_coo.row
+        g_cols = G_coo.col
+        g_data = G_coo.data
+        A_buf = np.empty_like(K_tau_dense)
+    else:
+        g_rows = g_cols = g_data = A_buf = None
+        g_diag = G_tau.diagonal()
+        k_diag = np.diag(K_tau_dense) if K_tau_dense is not None else None
+
+    if solver == "cg" and preconditioner not in ("gram_lu", "jacobi", "none"):
+        raise ValueError(
+            f"Unsupported preconditioner {preconditioner!r}; expected 'gram_lu', 'jacobi', or 'none'."
+        )
+
+    need_derivative = solver == "direct" or method in ("l_curve", "quasi_optimality")
+
+    # Cache probe results by alpha value
+    probes: dict[float, dict[str, Any]] = {}
+
+    def _eval_alpha(alpha_val: float) -> dict[str, Any]:
+        key = float(alpha_val)
+        if key in probes:
+            return probes[key]
+
+        t_solve = time.perf_counter()
+        if solver == "direct":
+            assert K_tau_dense is not None and A_buf is not None
+            np.copyto(A_buf, K_tau_dense)
+            A_buf[g_rows, g_cols] += key * g_data
+            try:
+                cho = scipy.linalg.cho_factor(A_buf, lower=True, overwrite_a=True, check_finite=False)
+            except scipy.linalg.LinAlgError:
+                rec = {
+                    "alpha": key,
+                    "valid": False,
+                    "eta": math.nan,
+                    "rho": math.nan,
+                    "m_hat": math.nan,
+                    "kappa": math.nan,
+                    "q_rel": math.nan,
+                    "gp": math.nan,
+                    "ctrl_res": None,
+                }
+                probes[key] = rec
+                return rec
+            f_act = scipy.linalg.cho_solve(cho, b_tau, check_finite=False)
+            Gf = G_tau @ f_act
+            res = (K_tau_dense @ f_act) + key * Gf - b_tau
+            rel_res = float(np.linalg.norm(res)) / b_norm if b_norm > 0.0 else 0.0
+            n_iters = 1
+            converged = True
+            d1_vec = scipy.linalg.cho_solve(cho, -key * Gf, check_finite=False) if need_derivative else None
+        else:
+            if K_tau_dense is not None:
+
+                def _matvec(v: np.ndarray) -> np.ndarray:
+                    return K_tau_dense @ v + key * (G_tau @ v)
+
+            else:
+
+                def _matvec(v: np.ndarray) -> np.ndarray:
+                    return K_tau_op.matvec(v) + key * (G_tau @ v)
+
+            A_op = spla.LinearOperator((n_act, n_act), matvec=_matvec, rmatvec=_matvec, dtype=np.float64)
+
+            M_op: spla.LinearOperator | None
+            if preconditioner == "gram_lu":
+                inv_alpha = 1.0 / key
+                M_op = spla.LinearOperator(
+                    (n_act, n_act),
+                    matvec=lambda v, ia=inv_alpha: ia * G_tau_lu.solve(v),
+                    rmatvec=lambda v, ia=inv_alpha: ia * G_tau_lu.solve(v),
+                    dtype=np.float64,
+                )
+            elif preconditioner == "jacobi":
+                diag = key * g_diag
+                if k_diag is not None:
+                    diag = diag + k_diag
+                inv_diag = 1.0 / np.maximum(diag, 1e-15)
+                M_op = spla.LinearOperator(
+                    (n_act, n_act),
+                    matvec=lambda v, idg=inv_diag: idg * v,
+                    rmatvec=lambda v, idg=inv_diag: idg * v,
+                    dtype=np.float64,
+                )
+            else:
+                M_op = None
+
+            iter_count = 0
+
+            def _cb(_xk: np.ndarray) -> None:
+                nonlocal iter_count
+                iter_count += 1
+
+            f_act, info = spla.cg(
+                A_op, b_tau, rtol=rtol, atol=atol, maxiter=maxiter, M=M_op, callback=_cb
+            )
+            res = A_op.matvec(f_act) - b_tau
+            rel_res = float(np.linalg.norm(res)) / b_norm if b_norm > 0.0 else 0.0
+            n_iters = iter_count
+            converged = info == 0
+            Gf = G_tau @ f_act
+            if not (converged and np.all(np.isfinite(f_act))):
+                rec = {
+                    "alpha": key,
+                    "valid": False,
+                    "eta": math.nan,
+                    "rho": math.nan,
+                    "m_hat": math.nan,
+                    "kappa": math.nan,
+                    "q_rel": math.nan,
+                    "gp": math.nan,
+                    "ctrl_res": None,
+                }
+                probes[key] = rec
+                return rec
+            if need_derivative:
+                d1_vec, info_d = spla.cg(
+                    A_op, -key * Gf, rtol=rtol, atol=atol, maxiter=maxiter, M=M_op
+                )
+                if info_d != 0 or not np.all(np.isfinite(d1_vec)):
+                    d1_vec = None
+            else:
+                d1_vec = None
+
+        solve_dt = time.perf_counter() - t_solve
+        s0 = float(np.dot(f_act, Gf))
+        if not (math.isfinite(s0) and s0 > 0.0):
+            rec = {
+                "alpha": key,
+                "valid": False,
+                "eta": math.nan,
+                "rho": math.nan,
+                "m_hat": math.nan,
+                "kappa": math.nan,
+                "q_rel": math.nan,
+                "gp": math.nan,
+                "ctrl_res": None,
+            }
+            probes[key] = rec
+            return rec
+
+        eta = math.sqrt(s0)
+        rho = key * eta
+        m_hat = float(np.dot(f_act, b_tau))
+
+        if d1_vec is not None:
+            Gd1 = G_tau @ d1_vec
+            fGd1 = float(np.dot(f_act, Gd1))
+            d1Gd1 = max(0.0, float(np.dot(d1_vec, Gd1)))
+            gp = fGd1 / s0
+            gpp = gp + 3.0 * (d1Gd1 / s0) - 2.0 * gp * gp
+            denom = ((1.0 + gp) ** 2 + gp * gp) ** 1.5
+            kappa = gpp / denom if denom > 0.0 else math.nan
+            q_rel = math.sqrt(d1Gd1 / s0)
+        else:
+            gp = math.nan
+            kappa = math.nan
+            q_rel = math.nan
+
+        f_full_flat = np.zeros(n_full, dtype=np.float64)
+        f_full_flat[idx] = f_act
+        ctrl_res = ControlSolveResult(
+            f_active=f_act,
+            f_full=_reshape_full(f_full_flat),
+            active_indices=idx,
+            volume_estimate=m_hat,
+            alpha=key,
+            converged=converged,
+            n_iters=n_iters,
+            rel_residual=rel_res,
+            solve_time=solve_dt,
+        )
+        rec = {
+            "alpha": key,
+            "valid": True,
+            "eta": eta,
+            "rho": rho,
+            "m_hat": m_hat,
+            "kappa": kappa,
+            "q_rel": q_rel,
+            "gp": gp,
+            "ctrl_res": ctrl_res,
+        }
+        probes[key] = rec
+        return rec
+
+    selected_rec: dict[str, Any]
+
+    if method in ("l_curve", "quasi_optimality"):
+        grid_alphas = np.geomspace(alpha_min, alpha_max, n_grid)
+        grid_recs = [_eval_alpha(float(a)) for a in grid_alphas]
+        score_key = "kappa" if method == "l_curve" else "q_rel"
+        maximize = method == "l_curve"
+
+        valid_recs = [r for r in grid_recs if r["valid"] and math.isfinite(r[score_key])]
+        if not valid_recs:
+            raise RuntimeError(
+                f"No valid SPD solutions found in alpha_range={alpha_range} for method={method!r}."
+            )
+
+        best_idx = int(
+            np.argmax([r[score_key] for r in valid_recs])
+            if maximize
+            else np.argmin([r[score_key] for r in valid_recs])
+        )
+        selected_rec = valid_recs[best_idx]
+
+        # Golden-section refinement in log(alpha) around an interior grid extremum
+        if refine_steps > 0 and 0 < best_idx < len(valid_recs) - 1:
+            t_lo = math.log(valid_recs[best_idx - 1]["alpha"])
+            t_hi = math.log(valid_recs[best_idx + 1]["alpha"])
+            inv_phi = 0.5 * (math.sqrt(5.0) - 1.0)  # ~0.618034
+            inv_phi2 = 1.0 - inv_phi  # ~0.381966
+
+            t_c = t_lo + inv_phi2 * (t_hi - t_lo)
+            t_d = t_lo + inv_phi * (t_hi - t_lo)
+            rc = _eval_alpha(math.exp(t_c))
+            rd = _eval_alpha(math.exp(t_d))
+
+            def _better(r1: dict[str, Any], r2: dict[str, Any]) -> bool:
+                v1 = r1[score_key] if r1["valid"] else (-math.inf if maximize else math.inf)
+                v2 = r2[score_key] if r2["valid"] else (-math.inf if maximize else math.inf)
+                return v1 > v2 if maximize else v1 < v2
+
+            for _ in range(refine_steps):
+                if _better(rc, rd):
+                    t_hi = t_d
+                    t_d, rd = t_c, rc
+                    t_c = t_lo + inv_phi2 * (t_hi - t_lo)
+                    rc = _eval_alpha(math.exp(t_c))
+                else:
+                    t_lo = t_c
+                    t_c, rc = t_d, rd
+                    t_d = t_lo + inv_phi * (t_hi - t_lo)
+                    rd = _eval_alpha(math.exp(t_d))
+
+            all_valid = [r for r in probes.values() if r["valid"] and math.isfinite(r[score_key])]
+            selected_rec = (
+                max(all_valid, key=lambda r: r[score_key])
+                if maximize
+                else min(all_valid, key=lambda r: r[score_key])
+            )
+    else:
+        # Morozov's discrepancy principle: solve log(rho(alpha)) = log(morozov_target)
+        assert morozov_target is not None
+        log_target = math.log(morozov_target)
+
+        rec_hi = _eval_alpha(alpha_max)
+        if not rec_hi["valid"]:
+            raise RuntimeError(
+                f"Upper bound alpha_max={alpha_max:.3e} failed SPD/convergence check for Morozov."
+            )
+
+        rec_lo = _eval_alpha(alpha_min)
+        if not rec_lo["valid"]:
+            # Find lowest valid SPD bound in [alpha_min, alpha_max] via log-space binary search
+            lo_bad = math.log(alpha_min)
+            hi_good = math.log(alpha_max)
+            best_good = rec_hi
+            for _ in range(10):
+                mid = 0.5 * (lo_bad + hi_good)
+                rm = _eval_alpha(math.exp(mid))
+                if rm["valid"]:
+                    hi_good = mid
+                    best_good = rm
+                else:
+                    lo_bad = mid
+            rec_lo = best_good
+
+        if rec_lo["rho"] >= morozov_target:
+            selected_rec = rec_lo
+        elif rec_hi["rho"] <= morozov_target:
+            selected_rec = rec_hi
+        else:
+            t_lo = math.log(rec_lo["alpha"])
+            t_hi = math.log(rec_hi["alpha"])
+            f_lo = math.log(rec_lo["rho"]) - log_target
+            f_hi = math.log(rec_hi["rho"]) - log_target
+            # Start with bracket midpoint in log-space (robust across strongly convex curves)
+            t_cur = 0.5 * (t_lo + t_hi)
+            selected_rec = rec_hi
+            last_side = 0
+            stagnant_count = 0
+            for _ in range(32):
+                rc = _eval_alpha(math.exp(t_cur))
+                if not rc["valid"]:
+                    t_lo = t_cur
+                    t_cur = 0.5 * (t_lo + t_hi)
+                    continue
+                selected_rec = rc
+                f_cur = math.log(rc["rho"]) - log_target
+                if abs(f_cur) <= 5e-4 or abs(t_hi - t_lo) <= 1e-4:
+                    break
+                if f_cur < 0.0:
+                    t_lo, f_lo = t_cur, f_cur
+                    side = -1
+                else:
+                    t_hi, f_hi = t_cur, f_cur
+                    side = 1
+
+                if side == last_side:
+                    stagnant_count += 1
+                else:
+                    stagnant_count = 0
+                last_side = side
+
+                # Safeguarded Newton step (exact slope 1 + g'(t)), falling back to secant/bisection
+                slope = 1.0 + rc["gp"] if math.isfinite(rc["gp"]) else math.nan
+                if stagnant_count >= 2:
+                    t_next = 0.5 * (t_lo + t_hi)
+                    stagnant_count = 0
+                elif math.isfinite(slope) and slope > 1e-4:
+                    t_next = t_cur - f_cur / slope
+                elif f_hi > f_lo:
+                    t_next = t_lo + (-f_lo / (f_hi - f_lo)) * (t_hi - t_lo)
+                else:
+                    t_next = 0.5 * (t_lo + t_hi)
+
+                margin = 0.1 * (t_hi - t_lo)
+                if not (t_lo + margin < t_next < t_hi - margin):
+                    t_next = 0.5 * (t_lo + t_hi)
+                t_cur = t_next
+
+    ordered = sorted(probes.values(), key=lambda r: r["alpha"])
+    return AlphaSelectionResult(
+        method=method,
+        alpha=float(selected_rec["alpha"]),
+        control_result=selected_rec["ctrl_res"],
+        alphas=np.array([r["alpha"] for r in ordered], dtype=np.float64),
+        solution_norms=np.array([r["eta"] for r in ordered], dtype=np.float64),
+        residual_norms=np.array([r["rho"] for r in ordered], dtype=np.float64),
+        volume_estimates=np.array([r["m_hat"] for r in ordered], dtype=np.float64),
+        curvatures=np.array([r["kappa"] for r in ordered], dtype=np.float64),
+        quasi_opt_scores=np.array([r["q_rel"] for r in ordered], dtype=np.float64),
+        b_gram_inv_norm=b_gram_inv_norm,
+        noise_level=morozov_delta_abs,
+        morozov_target=morozov_target,
+        selection_time=time.perf_counter() - t0,
+    )
