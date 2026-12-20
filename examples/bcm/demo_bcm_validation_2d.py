@@ -31,8 +31,10 @@ import scipy.linalg
 
 from bcm import (
     BoundaryControlSpace,
+    CircularArcCurve,
     ConnectingLinearOperator,
     CubicBSplineBasis,
+    GeometricBoundaryBasis,
     TraceDataset,
     WaveSolverForwardAdapter,
     WaveSolverWorkerFactory,
@@ -42,9 +44,12 @@ from bcm import (
     check_blagoveshchenskii_identity,
     check_connecting_matrix_spectrum,
     check_discrete_reciprocity,
+    check_generalized_spectrum,
     coarsen_boundary_mesh_1d,
     create_adapted_quarter_annulus_2d,
+    estimate_operator_noise_norm,
     estimate_volume_curve,
+    inject_trace_noise,
     record_response_tensor,
 )
 from wave_solver import SolverConfig, TimeStepperConfig, WaveProblem, WaveSolver, create_adapted_disk_2d
@@ -114,7 +119,7 @@ def main() -> None:
     grid = basis.recording_grid(substeps_per_spline=substeps_per_spline)
 
     print("=" * 72)
-    print("1. Curved P2 Unit Disk (Direct Submesh Trace) — Recording & Validation")
+    print("1. [Code Verification] Curved P2 Unit Disk (Exact Galerkin Submesh Trace)")
     print("=" * 72)
     factory_direct = WaveSolverWorkerFactory(
         mesh_factory=partial(create_adapted_disk_2d, h_scale=args.h_scale, mesh_order=2),
@@ -122,6 +127,7 @@ def main() -> None:
         solver_config=SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0),
         c=1.0,
         gamma_tags=1,
+        acquisition_mode="exact_galerkin",
         control_degree=1,
         coarse_factor=None,
     )
@@ -173,7 +179,7 @@ def main() -> None:
     print(f"  [Bonus]   Matrix-free FFT vs dense rel err : {mf_err:.3e}")
 
     print("\n" + "=" * 72)
-    print("2. Curved P2 Unit Disk (Coarser Curved Boundary Mesh, factor=2)")
+    print("2. [Code Verification] Curved P2 Unit Disk (Coarser Exact Galerkin Mesh, factor=2)")
     print("=" * 72)
     factory_coarse = WaveSolverWorkerFactory(
         mesh_factory=partial(create_adapted_disk_2d, h_scale=args.h_scale, mesh_order=2),
@@ -181,6 +187,7 @@ def main() -> None:
         solver_config=SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0),
         c=1.0,
         gamma_tags=1,
+        acquisition_mode="exact_galerkin",
         control_degree=1,
         coarse_factor=2,
         coarse_mesh_order=2,
@@ -367,6 +374,59 @@ def main() -> None:
     plt.close(fig)
 
     print(f"\nSaved plots:\n  - {diag_path}\n  - {vol_path}")
+
+    print("\n" + "=" * 72)
+    print("6. [Inversion Validation] Discrete Receivers + Non-Commensurate dt_fem + Noise Sweep")
+    print("=" * 72)
+    circle = CircularArcCurve(center=(0.0, 0.0), radius=1.0, closed=True)
+    geom_basis = GeometricBoundaryBasis.uniform(circle, n_xs=cs_disk.n_xs, degree=1)
+    dt_fem_nc = grid.dt_r * 0.83
+    factory_disc = WaveSolverWorkerFactory(
+        mesh_factory=partial(create_adapted_disk_2d, h_scale=args.h_scale, mesh_order=2),
+        time_config=TimeStepperConfig.suzuki4(dt=dt_fem_nc, t_end=2.0 * T + 2.0 * dt_fem_nc),
+        solver_config=SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0),
+        c=1.0,
+        gamma_tags=1,
+        geom_basis=geom_basis,
+        receiver_oversampling=2.0,
+    )
+    ds_disc = record_response_tensor(
+        basis,
+        grid,
+        worker_factory=factory_disc,
+        n_workers=args.workers,
+        archive_path=out_dir / "bcm_disk_discrete_traces.h5",
+        metadata={"geometry": "unit_disk_p2_discrete", "method": "suzuki4", "h_scale": args.h_scale},
+    )
+    assert ds_disc.control_basis is not None
+    G_disc = build_spacetime_gram(basis.gram_matrix(), ds_disc.control_basis.G_x)
+    b_disc = build_volume_rhs(basis, ds_disc.control_basis.b_x)
+    for noise_lvl in (0.0, 1e-3, 1e-2):
+        D_use = inject_trace_noise(ds_disc.D, noise_lvl, seed=0).D_noisy
+        rec_n = check_discrete_reciprocity(D_use)
+        conn_n = assemble_connecting_matrix(D_use, basis, grid, quadrature="simpson")
+        spec_g = check_generalized_spectrum(conn_n.K_tilde, G_disc)
+        est_op = estimate_operator_noise_norm(
+            basis, grid, G_disc, method="from_antisymmetric", D=D_use, n_draws=3, seed=5
+        )
+        alpha_use = max(1e-4, 1.2 * est_op.delta_op, 1.5 * spec_g.spd_alpha_floor)
+        _, vols_d, _ = estimate_volume_curve(
+            conn_n.K_tilde,
+            G_disc,
+            b_disc,
+            basis,
+            ds_disc.control_basis,
+            tau_grid,
+            alpha=alpha_use,
+            solver="direct",
+        )
+        rel_full = abs(vols_d[-1] - math.pi) / math.pi
+        max_rel_d = float(np.max(np.abs(vols_d - exact_vols) / exact_vols))
+        print(
+            f"  noise={noise_lvl:.0e} | recip={rec_n.max_rel_error:.2e}, asym={conn_n.asymmetry_rel:.2e}, "
+            f"gen_lmin={spec_g.lambda_min:.2e}, delta_op={est_op.delta_op:.2e} | "
+            f"alpha={alpha_use:.2e} -> full_err={100*rel_full:.2f}%, max_curve_err={100*max_rel_d:.2f}%"
+        )
 
 
 if __name__ == "__main__":

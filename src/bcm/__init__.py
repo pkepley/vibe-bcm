@@ -5,6 +5,7 @@ from __future__ import annotations
 from bcm.bdf import (
     BDFCurveResult,
     BoundaryDistanceLookup,
+    FirstArrivalResult,
     OverlapCurveDiagnostics,
     SingleDistanceResult,
     TauProfile,
@@ -15,10 +16,13 @@ from bcm.bdf import (
     compute_intersection_volume,
     compute_overlap_curve,
     estimate_single_distance,
+    make_first_arrival_provider,
     make_tau_cap,
     make_tau_cone,
+    make_tau_local_cap,
     make_tau_slab,
     make_tau_union_caps,
+    pick_boundary_distances_from_traces,
 )
 from bcm.boundary_basis import (
     BoundaryCurve,
@@ -167,11 +171,15 @@ __all__ = [
     "oracle_boundary_distance_provider",
     # bdf
     "BoundaryDistanceLookup",
+    "FirstArrivalResult",
     "TauProfile",
     "make_tau_cone",
     "make_tau_slab",
     "make_tau_cap",
+    "make_tau_local_cap",
     "make_tau_union_caps",
+    "pick_boundary_distances_from_traces",
+    "make_first_arrival_provider",
     "WaveCapIntersectionResult",
     "VolumeCache",
     "compute_cap_volume",

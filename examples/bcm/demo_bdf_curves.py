@@ -29,20 +29,29 @@ import numpy as np
 from bcm import (
     AnalyticalOracle,
     BCVolumeEstimator,
+    BoundaryDistanceLookup,
+    CircularArcCurve,
     CubicBSplineBasis,
     FEniCSxEikonalOracle,
+    GeometricBoundaryBasis,
+    LineSegmentCurve,
     TraceDataset,
     VolumeCache,
     WaveSolverWorkerFactory,
     assemble_connecting_matrix,
     build_spacetime_gram,
     build_volume_rhs,
+    check_discrete_reciprocity,
+    check_generalized_spectrum,
     compute_boundary_distance_curve,
-    compute_intersection_volume,
     compute_overlap_curve,
     create_adapted_disk_with_arc_2d,
     create_adapted_rectangle_with_active_top_2d,
+    estimate_operator_noise_norm,
+    inject_trace_noise,
+    make_first_arrival_provider,
     make_test3_speed,
+    pick_boundary_distances_from_traces,
     record_response_tensor,
 )
 from wave_solver import SolverConfig, TimeStepperConfig
@@ -55,24 +64,36 @@ def _load_or_record(
     factory: WaveSolverWorkerFactory,
     n_workers: int,
     metadata: dict[str, Any],
+    store_receiver_traces: bool = True,
 ) -> tuple[TraceDataset, Any]:
-    adapter, cs = factory()
-    adapter.close()
+    expected_n_xs = factory.geom_basis.n_xs if factory.geom_basis is not None else None
     if cache_path is not None and cache_path.exists():
         ds = TraceDataset.load(cache_path)
-        if ds.n_xs == cs.n_xs and ds.n_ts == basis.n_ts and ds.n_tr == grid.n_tr:
+        cb_ok = (ds.control_basis is not None) if factory.acquisition_mode == "discrete_receivers" else True
+        nxs_ok = (expected_n_xs is None) or (ds.n_xs == expected_n_xs)
+        if cb_ok and nxs_ok and ds.n_ts == basis.n_ts and ds.n_tr == grid.n_tr:
             print(f"  Loaded cached traces from {cache_path}")
+            if ds.control_basis is not None:
+                return ds, ds.control_basis
+            adapter, cs = factory()
+            adapter.close()
             return ds, cs
+
     t0 = time.perf_counter()
     ds = record_response_tensor(
         basis,
         grid,
         worker_factory=factory,
         n_workers=n_workers,
+        store_receiver_traces=store_receiver_traces and factory.acquisition_mode == "discrete_receivers",
         archive_path=cache_path,
         metadata=metadata,
     )
-    print(f"  Recorded traces in {time.perf_counter() - t0:.1f}s (N_xs={cs.n_xs}, N_ts={basis.n_ts})")
+    print(f"  Recorded traces in {time.perf_counter() - t0:.1f}s (N_xs={ds.n_xs}, N_ts={basis.n_ts})")
+    if ds.control_basis is not None:
+        return ds, ds.control_basis
+    adapter, cs = factory()
+    adapter.close()
     return ds, cs
 
 
@@ -135,6 +156,9 @@ def _run_test_scenario(
     n_workers: int,
     use_cache: bool,
     quick: bool,
+    acquisition_mode: str = "discrete_receivers",
+    noise_level_rel: float = 0.0,
+    noise_seed: int = 0,
 ) -> dict[str, Any]:
     alphas = (1e-5, 1e-4, 1e-3)
     if test_id == 1:
@@ -150,6 +174,9 @@ def _run_test_scenario(
             h_gamma=0.032,
             transition_width=0.22,
             mesh_order=1,
+        )
+        geom_basis = GeometricBoundaryBasis.uniform(
+            LineSegmentCurve(start=(-1.5, 0.0), end=(1.5, 0.0)), n_xs=95, degree=1
         )
         c_spec: Any = 1.0
         oracle: Any = AnalyticalOracle.flat_rectangle()
@@ -174,6 +201,11 @@ def _run_test_scenario(
             transition_width=0.20,
             mesh_order=2,
             include_midpoint_vertex=True,
+        )
+        geom_basis = GeometricBoundaryBasis.uniform(
+            CircularArcCurve((0.0, 0.0), 1.0, -2.0 * math.pi / 3.0, 2.0 * math.pi / 3.0, closed=False),
+            n_xs=121,
+            degree=1,
         )
         c_spec = 1.0
         oracle = AnalyticalOracle.disk()
@@ -204,6 +236,11 @@ def _run_test_scenario(
             transition_width=0.20,
             mesh_order=2,
             include_midpoint_vertex=True,
+        )
+        geom_basis = GeometricBoundaryBasis.uniform(
+            CircularArcCurve((0.0, 0.0), 1.0, -2.0 * math.pi / 3.0, 2.0 * math.pi / 3.0, closed=False),
+            n_xs=121,
+            degree=1,
         )
         c_spec = speed
         eik_bundle = create_adapted_disk_with_arc_2d(
@@ -239,58 +276,91 @@ def _run_test_scenario(
         raise ValueError(f"Unsupported test_id {test_id}")
 
     print("\n" + "=" * 72)
-    print(f"{name} (T={T}, dt_s={dt_s:.4f}, s={s}, h={h})")
+    print(f"{name} (T={T}, dt_s={dt_s:.4f}, s={s}, h={h}, mode={acquisition_mode}, noise={noise_level_rel:.1e})")
     print("=" * 72)
 
     try:
         basis = CubicBSplineBasis.from_dt_s(T, dt_s)
-        grid = basis.recording_grid(substeps_per_spline=2)
-        factory = WaveSolverWorkerFactory(
-            mesh_factory=mesh_fac,
-            time_config=TimeStepperConfig.suzuki4(dt=grid.dt_r, t_end=2.0 * T, n_steps=grid.n_tr - 1),
-            solver_config=SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0),
-            c=c_spec,
-            gamma_tags=1,
-            control_degree=1,
-        )
-        cache_path = (out_dir / f"bdf_test{test_id}_traces.h5") if use_cache else None
+        sub_sp = 4 if acquisition_mode == "discrete_receivers" else 2
+        grid = basis.recording_grid(substeps_per_spline=sub_sp)
+        if acquisition_mode == "discrete_receivers":
+            dt_fem = grid.dt_r * 0.83
+            time_cfg = TimeStepperConfig.suzuki4(dt=dt_fem, t_end=2.0 * T + 2.0 * dt_fem)
+            factory = WaveSolverWorkerFactory(
+                mesh_factory=mesh_fac,
+                time_config=time_cfg,
+                solver_config=SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0),
+                c=c_spec,
+                gamma_tags=1,
+                acquisition_mode="discrete_receivers",
+                geom_basis=geom_basis,
+                receiver_oversampling=2.0,
+            )
+            cache_suffix = "_discrete_traces.h5"
+        else:
+            factory = WaveSolverWorkerFactory(
+                mesh_factory=mesh_fac,
+                time_config=TimeStepperConfig.suzuki4(dt=grid.dt_r, t_end=2.0 * T, n_steps=grid.n_tr - 1),
+                solver_config=SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0),
+                c=c_spec,
+                gamma_tags=1,
+                acquisition_mode="exact_galerkin",
+                control_degree=1,
+            )
+            cache_suffix = "_traces.h5"
+
+        cache_path = (out_dir / f"bdf_test{test_id}{cache_suffix}") if use_cache else None
         ds, cs = _load_or_record(
             cache_path, basis, grid, factory, n_workers, metadata={"test_id": test_id, "name": name}
         )
-        conn = assemble_connecting_matrix(ds.D, basis, grid, quadrature="simpson")
+
+        # Optional noise injection (0.0 -> exact noise-free copy)
+        D_use = inject_trace_noise(ds.D, noise_level_rel, seed=noise_seed).D_noisy
+        U_use = (
+            inject_trace_noise(ds.U_rec, noise_level_rel, seed=noise_seed + 101).D_noisy
+            if ds.U_rec is not None
+            else None
+        )
+        recip = check_discrete_reciprocity(D_use)
+        conn = assemble_connecting_matrix(D_use, basis, grid, quadrature="simpson")
         G = build_spacetime_gram(basis.gram_matrix(), cs.G_x)
         b = build_volume_rhs(basis, cs.b_x)
-        est = BCVolumeEstimator(conn.K_tilde, G, b, basis, cs, solver="direct", support_mode="centered")
-
-        # True reference BDF & horizon filter
-        r_all = oracle.true_bdf(y, nu, s, z_all, c_and_grad, cut_locus_tol=5e-3)
-        keep = r_all < (T - 2.0 * dt_s)
-        coords_keep = coords_1d[keep]
-        z_keep = z_all[keep]
-        r_true = r_all[keep]
-
-        # Check 2 exact-volume BDF ceiling
-        res_ex = compute_boundary_distance_curve(
-            volume_fn=lambda tau, _a: oracle.exact_domain_volume(tau),
-            y=y,
-            s=s,
-            h=h,
-            z_pts=z_keep,
-            T=T,
-            dt_s=dt_s,
-            alpha=0.0,
-            oracle=oracle,
-            xtol=1e-3,
+        spec_full = check_generalized_spectrum(conn.K_tilde, G)
+        est_op = estimate_operator_noise_norm(
+            basis, grid, G, method="from_antisymmetric", D=D_use, n_draws=3, seed=5
+        )
+        alpha_floor = max(1.2 * est_op.delta_op, 1.5 * spec_full.spd_alpha_floor)
+        print(
+            f"  [Diagnostics] recip={recip.max_rel_error:.2e}, asym={conn.asymmetry_rel:.2e}, "
+            f"gen_lmin={spec_full.lambda_min:.2e}, delta_op={est_op.delta_op:.2e}, alpha_floor={alpha_floor:.2e}"
         )
 
-        # Check 4 diagnostic overlaps
+        # Oracle-free data-driven boundary travel times (IC-3)
+        fa = pick_boundary_distances_from_traces(
+            D_use,
+            grid.times,
+            cs.dof_coords,
+            dt_s,
+            G_x=cs.G_x,
+            U_rec=U_use,
+            receiver_coords=ds.receiver_coords,
+        )
+        data_lookup = BoundaryDistanceLookup.from_provider(
+            fa.pts_gamma, make_first_arrival_provider(fa), is_exact_metric=False
+        )
+        est = BCVolumeEstimator(
+            conn.K_tilde, G, b, basis, cs, solver="direct", support_mode="centered", alpha_floor=spec_full.spd_alpha_floor
+        )
+
+        # Check 4 diagnostic overlaps (oracle-free on BC path; oracle ONLY for exact-volume ceiling)
         overlaps_bc = []
         overlaps_ex = []
         vc_bc, vc_ex = VolumeCache(), VolumeCache()
+        alpha_ov = max(1e-4, alpha_floor)
         for z_d in diag_offsets:
             overlaps_bc.append(
                 compute_overlap_curve(
-                    est.compute_domain_volume, y, s, h, z_d, T, dt_s, 1e-4, oracle=oracle, n_samples=15, cache=vc_bc
+                    est.compute_domain_volume, y, s, h, z_d, T, dt_s, alpha_ov, dist_lookup=data_lookup, n_samples=15, cache=vc_bc
                 )
             )
             overlaps_ex.append(
@@ -309,29 +379,52 @@ def _run_test_scenario(
                 )
             )
 
-        # Check 5 BDF curves across alpha in {1e-5, 1e-4, 1e-3}
+        # Check 5 oracle-free BDF curves across alpha (no true_bdf receiver pre-filtering!)
         bc_curves: dict[float, np.ndarray] = {}
+        bc_horizon: dict[float, np.ndarray] = {}
         for alpha in alphas:
+            a_eff = max(alpha, alpha_floor)
             res_bc = compute_boundary_distance_curve(
                 est.compute_domain_volume,
                 y,
                 s,
                 h,
-                z_keep,
+                z_all,
                 T,
                 dt_s,
-                alpha,
-                oracle=oracle,
+                a_eff,
+                dist_lookup=data_lookup,
                 xtol=2e-3,
             )
             bc_curves[alpha] = res_bc.d_hat
+            bc_horizon[alpha] = res_bc.out_of_horizon
 
-        d_1e4 = bc_curves[1e-4]
-        rmse_bc = float(np.sqrt(np.mean((d_1e4 - res_ex.d_hat) ** 2)))
-        max_bc = float(np.max(np.abs(d_1e4 - res_ex.d_hat)))
+        # Evaluation-only ground truth & Check 2 exact-volume ceiling
+        r_all = oracle.true_bdf(y, nu, s, z_all, c_and_grad, cut_locus_tol=5e-3)
+        res_ex_all = compute_boundary_distance_curve(
+            volume_fn=lambda tau, _a: oracle.exact_domain_volume(tau),
+            y=y,
+            s=s,
+            h=h,
+            z_pts=z_all,
+            T=T,
+            dt_s=dt_s,
+            alpha=0.0,
+            oracle=oracle,
+            xtol=1e-3,
+        )
+        keep = (~bc_horizon[1e-4]) & (~res_ex_all.out_of_horizon)
+        coords_keep = coords_1d[keep]
+        z_keep = z_all[keep]
+        r_true = r_all[keep]
+        d_ex_keep = res_ex_all.d_hat[keep]
+
+        d_1e4 = bc_curves[1e-4][keep]
+        rmse_bc = float(np.sqrt(np.mean((d_1e4 - d_ex_keep) ** 2)))
+        max_bc = float(np.max(np.abs(d_1e4 - d_ex_keep)))
         rmse_tot = float(np.sqrt(np.mean((d_1e4 - r_true) ** 2)))
         print(
-            f"  [Check 5] alpha=1e-4: RMSE(bc, dh_exact)={rmse_bc:.4f}, "
+            f"  [Check 5] alpha={max(1e-4, alpha_floor):.1e}: RMSE(bc, dh_exact)={rmse_bc:.4f}, "
             f"max={max_bc:.4f}, RMSE(bc, true)={rmse_tot:.4f}"
         )
 
@@ -350,7 +443,7 @@ def _run_test_scenario(
                 z_keep,
                 T,
                 dt_s,
-                1e-4,
+                max(1e-4, alpha_floor),
                 boundary_distance_provider=_arc_provider,
                 pts_gamma_for_provider=cs.dof_coords[:, :2],
                 xtol=2e-3,
@@ -358,25 +451,26 @@ def _run_test_scenario(
             arc_curve = arc_res.d_hat
             valid = ~arc_res.out_of_horizon
             rmse_arc = float(np.sqrt(np.mean((arc_curve[valid] - r_true[valid]) ** 2)))
-            print(f"  [Check 5 Regression] Arc-length RMSE={rmse_arc:.4f} vs chord RMSE={rmse_tot:.4f}")
+            print(f"  [Check 5 Regression] Arc-length RMSE={rmse_arc:.4f} vs data-picked RMSE={rmse_tot:.4f}")
 
         # Plot BDF curve & errors for this test
         fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.4))
         axes[0].plot(coords_keep, r_true, "k-", lw=2.2, label="True $r_{x(y,s)}(z)$")
-        axes[0].plot(coords_keep, res_ex.d_hat, "k--", lw=1.6, label="$d_h^{\\mathrm{exact}}$")
+        axes[0].plot(coords_keep, d_ex_keep, "k--", lw=1.6, label="$d_h^{\\mathrm{exact}}$")
         styles = {1e-5: ("tab:blue", "o-"), 1e-4: ("tab:red", "s-"), 1e-3: ("tab:green", "^-")}
         for alpha in alphas:
             col, sty = styles[alpha]
-            axes[0].plot(coords_keep, bc_curves[alpha], sty, color=col, ms=4, lw=1.3, label=f"BC $\\alpha={alpha:.0e}$")
+            a_eff = max(alpha, alpha_floor)
+            axes[0].plot(coords_keep, bc_curves[alpha][keep], sty, color=col, ms=4, lw=1.3, label=f"BC $\\alpha={a_eff:.1e}$")
         if arc_curve is not None:
             axes[0].plot(coords_keep, arc_curve, "x:", color="tab:purple", lw=1.5, label="Arc-length (regression)")
         axes[0].set_xlabel(xlabel)
         axes[0].set_ylabel("Boundary distance")
-        axes[0].set_title(f"{name}: BDF Curve ($s={s}, h={h}$)")
+        axes[0].set_title(f"{name}: Oracle-Free BDF ($s={s}, h={h}$)")
         axes[0].legend(fontsize=8)
         axes[0].grid(True, alpha=0.3)
 
-        axes[1].plot(coords_keep, d_1e4 - res_ex.d_hat, "s-", color="tab:red", ms=4, label=f"Pure BC err (RMSE={rmse_bc:.4f})")
+        axes[1].plot(coords_keep, d_1e4 - d_ex_keep, "s-", color="tab:red", ms=4, label=f"Pure BC err (RMSE={rmse_bc:.4f})")
         axes[1].plot(coords_keep, d_1e4 - r_true, "o--", color="tab:blue", ms=4, label=f"Total err (RMSE={rmse_tot:.4f})")
         axes[1].axhline(0.0, color="k", lw=0.8, alpha=0.5)
         axes[1].set_xlabel(xlabel)
@@ -439,6 +533,19 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, default=Path("outputs"))
     parser.add_argument("--no-cache-traces", action="store_true", help="Re-record traces even if cached HDF5 exists")
     parser.add_argument("--quick", action="store_true", help="Use fewer receiver points for a faster run")
+    parser.add_argument(
+        "--acquisition-mode",
+        choices=("discrete_receivers", "exact_galerkin"),
+        default="discrete_receivers",
+        help="Boundary acquisition mode (default: discrete_receivers; exact_galerkin for verification)",
+    )
+    parser.add_argument(
+        "--noise-level-rel",
+        type=float,
+        default=0.0,
+        help="Relative trace noise level injected before inversion (0.0 = noise-free)",
+    )
+    parser.add_argument("--noise-seed", type=int, default=0, help="PRNG seed for trace noise injection")
     args = parser.parse_args()
 
     out_dir: Path = args.output_dir
@@ -448,7 +555,16 @@ def main() -> None:
         _plot_test1_h_convergence(out_dir)
 
     results = [
-        _run_test_scenario(tid, out_dir, args.workers, not args.no_cache_traces, args.quick)
+        _run_test_scenario(
+            tid,
+            out_dir,
+            args.workers,
+            not args.no_cache_traces,
+            args.quick,
+            acquisition_mode=args.acquisition_mode,
+            noise_level_rel=args.noise_level_rel,
+            noise_seed=args.noise_seed,
+        )
         for tid in args.tests
     ]
     _plot_overlap_diagnostics(results, out_dir)

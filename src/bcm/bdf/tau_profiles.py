@@ -69,6 +69,11 @@ class BoundaryDistanceLookup:
             self._D = None
             self._tree = None
 
+    @property
+    def uses_oracle(self) -> bool:
+        """True if this lookup is backed by a ground-truth ``TravelTimeOracle``."""
+        return self._oracle is not None
+
     @classmethod
     def from_oracle(cls, oracle: TravelTimeOracle) -> BoundaryDistanceLookup:
         """Create a continuous lookup backed directly by a ``TravelTimeOracle``."""
@@ -250,6 +255,39 @@ def make_tau_cap(
         peaks=peaks,
         eval_fn=_eval,
         is_exact_cap_profile=is_exact_cap_profile,
+    )
+
+
+def make_tau_local_cap(
+    y: np.ndarray,
+    s: float,
+    h: float,
+    eps_radius: float,
+    T: float,
+) -> TauProfile:
+    """Build metric-free local target cap ``tau(z') = clip(s + h * 1_{|z' - y| <= eps_radius}, 0, T)``.
+
+    Useful as an optional metric-free profile for the small target cap ``cap_Gamma(y, s, h)``;
+    the large sweeping cap ``cap_Gamma(z, s, r)`` still requires data-driven ``d_hat|_{Gamma x Gamma}``.
+    """
+    T_val = float(T)
+    s_clamped = float(np.clip(s, 0.0, T_val))
+    R_clamped = float(np.clip(s + h, 0.0, T_val))
+    rad = max(0.0, float(eps_radius))
+    y_arr = np.asarray(y, dtype=np.float64).reshape(-1)[:2].copy()
+
+    def _eval(x: np.ndarray) -> np.ndarray:
+        pts = _coords_3xM_to_Mx2(x, gdim=2)
+        d = np.hypot(pts[:, 0] - y_arr[0], pts[:, 1] - y_arr[1])
+        return np.where(d <= rad, R_clamped, s_clamped)
+
+    peaks = ((y_arr, R_clamped),) if R_clamped > s_clamped else ()
+    return TauProfile(
+        T=T_val,
+        slab_depth=s_clamped,
+        peaks=peaks,
+        eval_fn=_eval,
+        is_exact_cap_profile=False,
     )
 
 

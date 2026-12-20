@@ -13,6 +13,34 @@ from bcm.bdf.wave_cap_volume import VolumeCache, VolumeEvaluator, compute_cap_vo
 from bcm.travel_time.base import BoundaryDistanceProvider, TravelTimeOracle
 
 
+def _is_bc_volume_evaluator(volume_fn: VolumeEvaluator) -> bool:
+    """Return True if ``volume_fn`` is a ``BCVolumeEstimator`` instance or bound method."""
+    from bcm.control import BCVolumeEstimator
+
+    if isinstance(volume_fn, BCVolumeEstimator):
+        return True
+    owner = getattr(volume_fn, "__self__", None)
+    return isinstance(owner, BCVolumeEstimator)
+
+
+def _assert_no_oracle_for_bc(
+    volume_fn: VolumeEvaluator,
+    *,
+    oracle: TravelTimeOracle | None,
+    dist_lookup: BoundaryDistanceLookup | None,
+    allow_oracle_for_bc: bool,
+) -> None:
+    """Fail fast if a ground-truth ``TravelTimeOracle`` reaches the BC-data BDF path (IC-3)."""
+    if allow_oracle_for_bc or not _is_bc_volume_evaluator(volume_fn):
+        return
+    if oracle is not None or (dist_lookup is not None and dist_lookup.uses_oracle):
+        raise ValueError(
+            "Ground-truth TravelTimeOracle cannot be passed to a BCVolumeEstimator BDF path (IC-3). "
+            "Supply a data-derived boundary_distance_provider or BoundaryDistanceLookup.from_provider(...) "
+            "(or pass allow_oracle_for_bc=True explicitly for controlled ablation tests)."
+        )
+
+
 def _isotonic_pava(values: np.ndarray) -> np.ndarray:
     """Pool Adjacent Violators Algorithm (PAVA) for non-decreasing L2 isotonic regression."""
     y = np.asarray(values, dtype=np.float64).reshape(-1)
@@ -123,8 +151,12 @@ def compute_overlap_curve(
     r_grid: np.ndarray | None = None,
     n_samples: int = 21,
     cache: VolumeCache | None = None,
+    allow_oracle_for_bc: bool = False,
 ) -> OverlapCurveDiagnostics:
     """Evaluate normalized overlap ``rho(r) = V_cap(r) / V_y`` on ``[r_min, r_max]`` for Check 4 diagnostics."""
+    _assert_no_oracle_for_bc(
+        volume_fn, oracle=oracle, dist_lookup=dist_lookup, allow_oracle_for_bc=allow_oracle_for_bc
+    )
     if dist_lookup is None:
         if oracle is None:
             raise ValueError("Provide either dist_lookup or oracle.")
@@ -133,8 +165,9 @@ def compute_overlap_curve(
     y_arr = np.asarray(y, dtype=np.float64).reshape(-1)[:2]
     z_arr = np.asarray(z, dtype=np.float64).reshape(-1)[:2]
     d_yz = dist_lookup.pair_distance(y_arr, z_arr)
-    r_min = max(0.0, d_yz - 2.0 * float(s) - float(h))
-    r_max = min(float(T) - float(s) - float(dt_s), d_yz + float(h))
+    margin = 0.0 if dist_lookup.is_exact_metric else max(2.0 * float(dt_s), 0.15 * d_yz)
+    r_min = max(0.0, d_yz - 2.0 * float(s) - float(h) - margin)
+    r_max = min(float(T) - float(s) - float(dt_s), d_yz + float(h) + margin)
 
     if r_grid is None:
         r_arr = np.linspace(r_min, max(r_min, r_max), max(3, int(n_samples)), dtype=np.float64)
@@ -204,12 +237,17 @@ def estimate_single_distance(
     max_iter: int = 40,
     skip_trivial_y: bool = False,
     is_exact_cap_profile: bool | None = None,
+    allow_oracle_for_bc: bool = False,
 ) -> SingleDistanceResult:
     """Estimate ``d_h(y, s; z) = s + r_h`` by solving ``F(r) = V_cap(r) - 0.5 * V_y = 0`` (Lemma 9)."""
     if method not in ("bisection", "coarse_then_bisect"):
         raise ValueError(f"Unsupported root-finding method {method!r}; expected 'bisection' or 'coarse_then_bisect'.")
     if xtol <= 0.0:
         raise ValueError(f"xtol must be positive, got {xtol}.")
+
+    _assert_no_oracle_for_bc(
+        volume_fn, oracle=oracle, dist_lookup=dist_lookup, allow_oracle_for_bc=allow_oracle_for_bc
+    )
 
     y_arr = np.asarray(y, dtype=np.float64).reshape(-1)[:2]
     z_arr = np.asarray(z, dtype=np.float64).reshape(-1)[:2]
@@ -271,8 +309,10 @@ def estimate_single_distance(
             bracket_rho=(0.0, 1.0),
         )
 
-    r_min = max(0.0, d_yz - 2.0 * s_val - h_val)
-    r_max = min(T_val - s_val - dt_val, d_yz + h_val)
+    r_horizon = T_val - s_val - dt_val
+    margin = 0.0 if exact_flag else max(2.0 * dt_val, 0.15 * d_yz)
+    r_min = max(0.0, d_yz - 2.0 * s_val - h_val - margin)
+    r_max = min(r_horizon, d_yz + h_val + margin)
 
     if r_max <= r_min:
         return SingleDistanceResult(
@@ -321,6 +361,10 @@ def estimate_single_distance(
         F_lo, rho_lo = _eval_r(r_min)
 
     F_hi, rho_hi = _eval_r(r_max)
+    # Defensive upper-bracket widening for data-derived distances before flagging out-of-horizon
+    if F_hi <= 0.0 and (not exact_flag) and r_max < r_horizon - 1e-12:
+        r_max = r_horizon
+        F_hi, rho_hi = _eval_r(r_max)
 
     if F_hi <= 0.0:
         return SingleDistanceResult(
@@ -441,12 +485,16 @@ def compute_boundary_distance_curve(
     xtol: float = 2e-3,
     max_iter: int = 40,
     skip_trivial_y: bool = False,
+    allow_oracle_for_bc: bool = False,
 ) -> BDFCurveResult:
     """Assemble the full boundary distance curve ``z_i -> d_h(y, s; z_i)`` for receiver points ``z_pts``.
 
-    Supports swapping travel-time backends via ``oracle`` or injecting any custom
-    ``boundary_distance_provider(pts_gamma) -> D_gamma`` without touching the BDF solver.
+    Supports swapping travel-time backends via ``oracle`` (exact-volume ceilings) or injecting
+    data-driven ``boundary_distance_provider(pts_gamma) -> D_gamma`` for BC-data reconstruction.
     """
+    _assert_no_oracle_for_bc(
+        volume_fn, oracle=oracle, dist_lookup=dist_lookup, allow_oracle_for_bc=allow_oracle_for_bc
+    )
     y_arr = np.asarray(y, dtype=np.float64).reshape(-1)[:2]
     z_arr = np.asarray(z_pts, dtype=np.float64)
     if z_arr.ndim == 1:
@@ -506,6 +554,7 @@ def compute_boundary_distance_curve(
             xtol=xtol,
             max_iter=max_iter,
             skip_trivial_y=skip_trivial_y,
+            allow_oracle_for_bc=allow_oracle_for_bc,
         )
         d_hat[i] = res_i.d_hat
         out_of_horizon[i] = res_i.out_of_horizon

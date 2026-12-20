@@ -33,15 +33,21 @@ from PIL import Image
 
 from bcm import (
     BoundaryControlSpace,
+    CircularArcCurve,
     CubicBSplineBasis,
+    GeometricBoundaryBasis,
     TraceDataset,
     WaveSolverWorkerFactory,
     assemble_connecting_matrix,
+    assemble_geometric_source_matrix,
     build_spacetime_gram,
     build_volume_rhs,
     check_discrete_reciprocity,
+    check_generalized_spectrum,
     compute_support_mask,
     create_adapted_disk_with_arc_2d,
+    estimate_operator_noise_norm,
+    inject_trace_noise,
     record_response_tensor,
     solve_control_problem,
 )
@@ -124,7 +130,22 @@ def main() -> None:
     parser.add_argument("--n-ts", type=int, default=33, help="Number of temporal cubic B-splines")
     parser.add_argument("--substeps", type=int, default=8, help="Recording substeps per temporal spline dt_s")
     parser.add_argument("--h-scale", type=float, default=None, help="Mesh h_scale (default 0.14 full / 0.12 arc)")
-    parser.add_argument("--control-degree", type=int, default=1, help="Spatial boundary control FEM degree")
+    parser.add_argument("--control-degree", type=int, default=1, help="Spatial boundary control degree (1 or 2)")
+    parser.add_argument("--n-xs", type=int, default=None, help="Spatial control DOFs for geometric basis")
+    parser.add_argument(
+        "--acquisition-mode",
+        choices=("discrete_receivers", "exact_galerkin"),
+        default="discrete_receivers",
+        help="Boundary acquisition mode (default: discrete_receivers; exact_galerkin for verification)",
+    )
+    parser.add_argument("--receiver-oversampling", type=float, default=2.0, help="Discrete receiver oversampling ratio")
+    parser.add_argument(
+        "--noise-level-rel",
+        type=float,
+        default=0.0,
+        help="Relative Gaussian noise injected into D before inversion (0.0 = noise-free)",
+    )
+    parser.add_argument("--noise-seed", type=int, default=0, help="PRNG seed for trace noise")
     parser.add_argument("--solver", choices=("cg", "direct"), default="cg", help="Control linear solver")
     parser.add_argument("--subdivide", type=int, default=None, help="Sub-triangulation level for 2D rendering")
     parser.add_argument("--workers", type=int, default=4, help="Single-core workers for trace recording")
@@ -137,8 +158,14 @@ def main() -> None:
     args = parser.parse_args()
 
     is_arc = args.gamma == "quarter-arc"
+    is_disc = args.acquisition_mode == "discrete_receivers"
+    tag_mode = "_discrete" if is_disc else ""
     if args.h5 is None:
-        args.h5 = Path("outputs/bcm_disk_quarter_arc_traces.h5" if is_arc else "outputs/bcm_disk_traces.h5")
+        args.h5 = Path(
+            f"outputs/bcm_disk_quarter_arc{tag_mode}_traces.h5"
+            if is_arc
+            else f"outputs/bcm_disk{tag_mode}_traces.h5"
+        )
     if args.output_gif is None:
         args.output_gif = Path(
             "outputs/bcm_control_wave_disk_quarter_arc.gif" if is_arc else "outputs/bcm_control_wave_disk.gif"
@@ -152,6 +179,21 @@ def main() -> None:
 
     mesh_builder = create_adapted_disk_with_arc_2d if is_arc else create_adapted_disk_2d
     default_h = float(args.h_scale) if args.h_scale is not None else (0.12 if is_arc else 0.14)
+    curve = (
+        CircularArcCurve((0.0, 0.0), 1.0, 0.0, 0.5 * math.pi, closed=False)
+        if is_arc
+        else CircularArcCurve((0.0, 0.0), 1.0, 0.0, closed=True)
+    )
+    if args.n_xs is not None:
+        n_xs_cfg = int(args.n_xs)
+    else:
+        n_panels_def = max(6, int(round(curve.length / default_h)))
+        n_xs_cfg = (
+            args.control_degree * n_panels_def
+            if curve.closed
+            else args.control_degree * n_panels_def + 1
+        )
+    geom_basis_cfg = GeometricBoundaryBasis.uniform(curve, n_xs=n_xs_cfg, degree=int(args.control_degree))
 
     # 1. Load archived traces (or record if missing)
     if args.h5.exists():
@@ -161,22 +203,37 @@ def main() -> None:
         control_degree = int(ds.metadata.get("control_degree", args.control_degree))
     else:
         print(
-            f"Recording curved P2 unit disk traces (gamma={args.gamma}, h_scale={default_h}, "
-            f"ctrl_deg={args.control_degree}, n_ts={args.n_ts}, substeps={args.substeps}, workers={args.workers}) ...",
+            f"Recording curved P2 unit disk traces (gamma={args.gamma}, mode={args.acquisition_mode}, "
+            f"h_scale={default_h}, ctrl_deg={args.control_degree}, n_ts={args.n_ts}, "
+            f"substeps={args.substeps}, workers={args.workers}) ...",
             flush=True,
         )
         h_scale = default_h
         control_degree = int(args.control_degree)
         basis_rec = CubicBSplineBasis(T=args.T, n_ts=args.n_ts)
         grid_rec = basis_rec.recording_grid(substeps_per_spline=args.substeps)
-        factory = WaveSolverWorkerFactory(
-            mesh_factory=partial(mesh_builder, h_scale=h_scale, mesh_order=2),
-            time_config=TimeStepperConfig.suzuki4(dt=grid_rec.dt_r, t_end=2.0 * args.T, n_steps=grid_rec.n_tr - 1),
-            solver_config=SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0),
-            c=1.0,
-            gamma_tags=1,
-            control_degree=control_degree,
-        )
+        if is_disc:
+            dt_fem_rec = grid_rec.dt_r * 0.83  # non-commensurate
+            factory = WaveSolverWorkerFactory(
+                mesh_factory=partial(mesh_builder, h_scale=h_scale, mesh_order=2),
+                time_config=TimeStepperConfig.suzuki4(dt=dt_fem_rec, t_end=2.0 * args.T + 2.0 * dt_fem_rec),
+                solver_config=SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0),
+                c=1.0,
+                gamma_tags=1,
+                acquisition_mode="discrete_receivers",
+                geom_basis=geom_basis_cfg,
+                receiver_oversampling=float(args.receiver_oversampling),
+            )
+        else:
+            factory = WaveSolverWorkerFactory(
+                mesh_factory=partial(mesh_builder, h_scale=h_scale, mesh_order=2),
+                time_config=TimeStepperConfig.suzuki4(dt=grid_rec.dt_r, t_end=2.0 * args.T, n_steps=grid_rec.n_tr - 1),
+                solver_config=SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0),
+                c=1.0,
+                gamma_tags=1,
+                acquisition_mode="exact_galerkin",
+                control_degree=control_degree,
+            )
         ds = record_response_tensor(
             basis_rec,
             grid_rec,
@@ -196,83 +253,115 @@ def main() -> None:
             flush=True,
         )
 
-    recip = check_discrete_reciprocity(ds.D)
-    print(f"Discrete reciprocity max rel err: {recip.max_rel_error:.3e}", flush=True)
+    D_use = inject_trace_noise(ds.D, args.noise_level_rel, seed=args.noise_seed).D_noisy
+    recip = check_discrete_reciprocity(D_use)
+    print(
+        f"Trace diagnostics (mode={ds.metadata.get('acquisition_mode', args.acquisition_mode)}, "
+        f"noise={args.noise_level_rel:.1e}): reciprocity max rel err = {recip.max_rel_error:.3e}",
+        flush=True,
+    )
 
     basis = ds.basis
     grid = ds.grid
     T = basis.T
 
-    # 2. Rebuild matching curved P2 disk mesh & WaveSolver
-    bundle = mesh_builder(h_scale=h_scale, mesh_order=2, comm=MPI.COMM_SELF)
+    # 2. Inversion purely from archived control basis (no FEM mesh needed in discrete_receivers mode!)
+    inv_basis: Any
+    if ds.control_basis is not None:
+        inv_basis = ds.control_basis
+    else:
+        bundle_leg = mesh_builder(h_scale=h_scale, mesh_order=2, comm=MPI.COMM_SELF)
+        from wave_solver.sources import create_lagrange_space
+
+        V_leg = create_lagrange_space(bundle_leg.mesh, 2)
+        inv_basis = BoundaryControlSpace.from_domain(
+            bundle_leg.mesh, V_leg, facet_tags=bundle_leg.facet_tags, gamma_tags=1, control_degree=control_degree
+        )
+        assert inv_basis.n_xs == ds.n_xs, f"Mesh DOF mismatch ({inv_basis.n_xs} vs {ds.n_xs}); delete {args.h5}."
+
+    conn = assemble_connecting_matrix(D_use, basis, grid, quadrature="simpson")
+    G = build_spacetime_gram(basis.gram_matrix(), inv_basis.G_x)
+    b = build_volume_rhs(basis, inv_basis.b_x)
+    spec_g = check_generalized_spectrum(conn.K_tilde, G)
+    est_op = estimate_operator_noise_norm(
+        basis, grid, G, method="from_antisymmetric", D=D_use, n_draws=3, seed=5
+    )
+    alpha_floor = max(1.2 * est_op.delta_op, 1.5 * spec_g.spd_alpha_floor)
+    print(
+        f"Assembled K_tilde ({conn.size}x{conn.size}) in {conn.assembly_time:.2f}s, "
+        f"asymmetry={conn.asymmetry_rel:.3e}, gen_lmin={spec_g.lambda_min:.3e}, delta_op={est_op.delta_op:.3e}",
+        flush=True,
+    )
+
+    if args.tau is None:
+        active = np.arange(conn.size, dtype=np.int64)
+        tau_eff = T
+    else:
+        active = compute_support_mask(basis, inv_basis, tau=float(args.tau))
+        tau_eff = float(args.tau)
+
+    alpha_use = max(float(args.alpha), alpha_floor) if (args.noise_level_rel > 0.0 or spec_g.spd_alpha_floor > 0.0) else float(args.alpha)
+    ctrl_res = solve_control_problem(
+        conn.K_tilde,
+        G,
+        b,
+        active_indices=active,
+        alpha=alpha_use,
+        n_ts=basis.n_ts,
+        n_xs=inv_basis.n_xs,
+        solver=args.solver,
+        preconditioner="gram_lu",
+        rtol=1e-12,
+        alpha_floor=spec_g.spd_alpha_floor,
+    )
+    assert ctrl_res.converged, f"Control solve failed to converge (rel_res={ctrl_res.rel_residual:.2e})"
+
+    if is_arc:
+        exact_area = exact_quarter_arc_influence_area(tau_eff)
+        target_label = rf"Target $\mathbf{{1}}_{{M(\tau)}}$ ($\tau={tau_eff:.2f}$, Q1 arc)"
+    else:
+        exact_area = math.pi * tau_eff * (2.0 - tau_eff) if tau_eff < 1.0 else math.pi
+        target_label = (
+            r"Full disk target $u(T, x) \equiv 1$"
+            if tau_eff >= 1.0
+            else rf"Target $\mathbf{{1}}_{{M(\tau)}}$ ($\tau={tau_eff:.2f}$)"
+        )
+
+    print(
+        f"Solved control (gamma={args.gamma}, solver={args.solver}): alpha={alpha_use:.2e}, "
+        f"active={active.size}/{conn.size}, iters={ctrl_res.n_iters}, "
+        f"solve={ctrl_res.solve_time:.2f}s, rel_res={ctrl_res.rel_residual:.2e}",
+        flush=True,
+    )
+    print(
+        f"Recovered volume m_hat = {ctrl_res.volume_estimate:.6f} "
+        f"(exact |M({tau_eff:.2f})| = {exact_area:.6f}, "
+        f"rel err = {100*abs(ctrl_res.volume_estimate - exact_area)/exact_area:.3f}%)"
+    )
+
+    # 3. Independent finer reference mesh & WaveSolver for wave-steering replay (IC-1 replay fix!)
+    h_replay = 0.72 * h_scale if ds.control_basis is not None else h_scale
+    bundle = mesh_builder(h_scale=h_replay, mesh_order=2, comm=MPI.COMM_SELF)
     problem = WaveProblem(mesh=bundle.mesh, c=1.0)
     time_cfg = TimeStepperConfig.suzuki4(dt=grid.dt_r, t_end=T, n_steps=grid.n_tr_T - 1)
     solver_cfg = SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0)
 
     with WaveSolver(problem, time_cfg, solver_cfg) as solver:
         solver.assemble()
-        cs = BoundaryControlSpace.from_domain(
-            bundle.mesh, solver.V, facet_tags=bundle.facet_tags, gamma_tags=1, control_degree=control_degree
-        )
-        assert cs.n_xs == ds.n_xs, f"Mesh DOF mismatch ({cs.n_xs} vs {ds.n_xs}); delete {args.h5} to re-record."
-
-        # 3. Assemble K_tilde and solve (K_tilde + alpha * G) f = b
-        conn = assemble_connecting_matrix(ds.D, basis, grid, quadrature="simpson")
-        print(
-            f"Assembled K_tilde ({conn.size}x{conn.size}) in {conn.assembly_time:.2f}s, "
-            f"asymmetry={conn.asymmetry_rel:.3e}",
-            flush=True,
-        )
-        G = build_spacetime_gram(basis.gram_matrix(), cs.G_x)
-        b = build_volume_rhs(basis, cs.b_x)
-
-        if args.tau is None:
-            active = np.arange(conn.size, dtype=np.int64)
-            tau_eff = T
-        else:
-            active = compute_support_mask(basis, cs, tau=float(args.tau))
-            tau_eff = float(args.tau)
-
-        ctrl_res = solve_control_problem(
-            conn.K_tilde,
-            G,
-            b,
-            active_indices=active,
-            alpha=args.alpha,
-            n_ts=basis.n_ts,
-            n_xs=cs.n_xs,
-            solver=args.solver,
-            preconditioner="gram_lu",
-            rtol=1e-12,
-        )
-        assert ctrl_res.converged, f"Control solve failed to converge (rel_res={ctrl_res.rel_residual:.2e})"
-
-        if is_arc:
-            exact_area = exact_quarter_arc_influence_area(tau_eff)
-            target_label = rf"Target $\mathbf{{1}}_{{M(\tau)}}$ ($\tau={tau_eff:.2f}$, Q1 arc)"
-        else:
-            exact_area = math.pi * tau_eff * (2.0 - tau_eff) if tau_eff < 1.0 else math.pi
-            target_label = (
-                r"Full disk target $u(T, x) \equiv 1$"
-                if tau_eff >= 1.0
-                else rf"Target $\mathbf{{1}}_{{M(\tau)}}$ ($\tau={tau_eff:.2f}$)"
+        if ds.control_basis is not None:
+            C_replay = assemble_geometric_source_matrix(
+                bundle.mesh, solver.V, ds.control_basis, facet_tags=bundle.facet_tags, gamma_tags=1
             )
-
-        print(
-            f"Solved control (gamma={args.gamma}, solver={args.solver}): alpha={args.alpha:.1e}, "
-            f"active={active.size}/{conn.size}, iters={ctrl_res.n_iters}, "
-            f"solve={ctrl_res.solve_time:.2f}s, rel_res={ctrl_res.rel_residual:.2e}",
-            flush=True,
-        )
-        print(
-            f"Recovered volume m_hat = {ctrl_res.volume_estimate:.6f} "
-            f"(exact |M({tau_eff:.2f})| = {exact_area:.6f}, "
-            f"rel err = {100*abs(ctrl_res.volume_estimate - exact_area)/exact_area:.3f}%)"
-        )
+            cs = ds.control_basis
+        else:
+            cs = BoundaryControlSpace.from_domain(
+                bundle.mesh, solver.V, facet_tags=bundle.facet_tags, gamma_tags=1, control_degree=control_degree
+            )
+            C_replay = cs.C
 
         # 4. Run forward solver on [0, T] driven by f_alpha and record snapshots
         F_mat = ctrl_res.f_full  # (N_ts, N_xs)
-        CT = cs.C.T.tocsr()
+        CT = C_replay.T.tocsr()
         n_owned = solver.V.dofmap.index_map.size_local
         n_steps_T = grid.n_tr_T - 1
         rec_every = max(1, round(n_steps_T / max(1, args.n_frames)))

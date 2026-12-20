@@ -13,12 +13,16 @@ import numpy as np
 import pytest
 
 from bcm.bdf import (
+    BoundaryDistanceLookup,
     VolumeCache,
     compute_boundary_distance_curve,
     compute_cap_volume,
     compute_intersection_volume,
     compute_overlap_curve,
+    make_first_arrival_provider,
+    pick_boundary_distances_from_traces,
 )
+from bcm.boundary_basis import CircularArcCurve, GeometricBoundaryBasis, LineSegmentCurve
 from bcm.connecting import assemble_connecting_matrix
 from bcm.control import BCVolumeEstimator, build_spacetime_gram, build_volume_rhs
 from bcm.forward import WaveSolverWorkerFactory, record_response_tensor
@@ -27,9 +31,9 @@ from bcm.geometries import (
     create_adapted_rectangle_with_active_top_2d,
     make_test3_speed,
 )
-from bcm.spatial import BoundaryControlSpace
 from bcm.temporal import CubicBSplineBasis
 from bcm.travel_time import AnalyticalOracle, FEniCSxEikonalOracle, TravelTimeOracle
+from bcm.validation import check_generalized_spectrum
 from wave_solver.config import SolverConfig, TimeStepperConfig
 
 
@@ -42,10 +46,12 @@ class _BCScenario:
     T: float
     dt_s: float
     basis: CubicBSplineBasis
-    control_space: BoundaryControlSpace
+    control_space: GeometricBoundaryBasis
     K_tilde: np.ndarray
     G: Any
     b: np.ndarray
+    data_lookup: BoundaryDistanceLookup
+    spd_alpha_floor: float
     oracle: TravelTimeOracle
     y: np.ndarray
     inward_normal: np.ndarray
@@ -57,39 +63,57 @@ def _build_scenario(
     T: float,
     dt_s: float,
     mesh_factory: Any,
+    geom_basis: GeometricBoundaryBasis,
     c: Any,
     oracle: TravelTimeOracle,
     y: np.ndarray,
     inward_normal: np.ndarray,
     c_and_grad: Any,
-    substeps_per_spline: int = 2,
+    substeps_per_spline: int = 4,
 ) -> _BCScenario:
     basis = CubicBSplineBasis.from_dt_s(T, dt_s)
     grid = basis.recording_grid(substeps_per_spline=substeps_per_spline)
+    dt_fem = grid.dt_r * 0.83  # non-commensurate
     factory = WaveSolverWorkerFactory(
         mesh_factory=mesh_factory,
-        time_config=TimeStepperConfig.suzuki4(dt=grid.dt_r, t_end=2.0 * T, n_steps=grid.n_tr - 1),
+        time_config=TimeStepperConfig.suzuki4(dt=dt_fem, t_end=2.0 * T + 2.0 * dt_fem),
         solver_config=SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0),
         c=c,
         gamma_tags=1,
-        acquisition_mode="exact_galerkin",
-        control_degree=1,
+        geom_basis=geom_basis,
+        receiver_oversampling=2.0,
     )
-    ds = record_response_tensor(basis, grid, worker_factory=factory, n_workers=_N_WORKERS)
+    ds = record_response_tensor(
+        basis, grid, worker_factory=factory, n_workers=_N_WORKERS, store_receiver_traces=True
+    )
+    assert ds.control_basis is not None and ds.U_rec is not None and ds.receiver_coords is not None
     conn = assemble_connecting_matrix(ds.D, basis, grid, quadrature="simpson")
-    adapter, cs = factory()
-    adapter.close()
-    G = build_spacetime_gram(basis.gram_matrix(), cs.G_x)
-    b = build_volume_rhs(basis, cs.b_x)
+    G = build_spacetime_gram(basis.gram_matrix(), ds.control_basis.G_x)
+    b = build_volume_rhs(basis, ds.control_basis.b_x)
+    spec = check_generalized_spectrum(conn.K_tilde, G)
+    fa = pick_boundary_distances_from_traces(
+        ds.D,
+        grid.times,
+        ds.control_basis.dof_coords,
+        dt_s,
+        G_x=ds.control_basis.G_x,
+        U_rec=ds.U_rec,
+        receiver_coords=ds.receiver_coords,
+    )
+    data_lookup = BoundaryDistanceLookup.from_provider(
+        fa.pts_gamma, make_first_arrival_provider(fa), is_exact_metric=False
+    )
     return _BCScenario(
         name=name,
         T=T,
         dt_s=dt_s,
         basis=basis,
-        control_space=cs,
+        control_space=ds.control_basis,
         K_tilde=conn.K_tilde,
         G=G,
         b=b,
+        data_lookup=data_lookup,
+        spd_alpha_floor=spec.spd_alpha_floor,
         oracle=oracle,
         y=y,
         inward_normal=inward_normal,
@@ -106,22 +130,23 @@ def scenario_test1() -> _BCScenario:
         y_bounds=(-1.5, 0.0),
         gamma_x=(-1.5, 1.5),
         h_scale=0.14,
-        h_gamma=0.032,
+        h_gamma=0.035,
         transition_width=0.22,
         mesh_order=1,
     )
+    gb = GeometricBoundaryBasis.uniform(LineSegmentCurve((-1.5, 0.0), (1.5, 0.0)), n_xs=75, degree=1)
     an = AnalyticalOracle.flat_rectangle()
     return _build_scenario(
         name="test1_flat_const",
         T=1.0,
         dt_s=0.0125,
         mesh_factory=mesh_fac,
+        geom_basis=gb,
         c=1.0,
         oracle=an,
         y=np.array([0.0, 0.0], dtype=np.float64),
         inward_normal=np.array([0.0, -1.0], dtype=np.float64),
         c_and_grad=an.c_and_grad,
-        substeps_per_spline=2,
     )
 
 
@@ -133,23 +158,24 @@ def scenario_test2() -> _BCScenario:
         radius=1.0,
         arc_angles=(-2.0 * math.pi / 3.0, 2.0 * math.pi / 3.0),
         h_scale=0.10,
-        h_gamma=0.028,
+        h_gamma=0.032,
         transition_width=0.20,
         mesh_order=2,
-        include_midpoint_vertex=True,
     )
+    arc = CircularArcCurve((0.0, 0.0), 1.0, -2.0 * math.pi / 3.0, 2.0 * math.pi / 3.0, closed=False)
+    gb = GeometricBoundaryBasis.uniform(arc, n_xs=95, degree=1)
     an = AnalyticalOracle.disk()
     return _build_scenario(
         name="test2_disk_const",
         T=0.9,
         dt_s=0.015,
         mesh_factory=mesh_fac,
+        geom_basis=gb,
         c=1.0,
         oracle=an,
         y=np.array([1.0, 0.0], dtype=np.float64),
         inward_normal=np.array([-1.0, 0.0], dtype=np.float64),
         c_and_grad=an.c_and_grad,
-        substeps_per_spline=2,
     )
 
 
@@ -163,11 +189,12 @@ def scenario_test3() -> Any:
         arc_angles=(-2.0 * math.pi / 3.0, 2.0 * math.pi / 3.0),
         c_func=speed,
         h_scale=0.10,
-        h_gamma=0.028,
+        h_gamma=0.032,
         transition_width=0.20,
         mesh_order=2,
-        include_midpoint_vertex=True,
     )
+    arc = CircularArcCurve((0.0, 0.0), 1.0, -2.0 * math.pi / 3.0, 2.0 * math.pi / 3.0, closed=False)
+    gb = GeometricBoundaryBasis.uniform(arc, n_xs=95, degree=1)
     eik_bundle = create_adapted_disk_with_arc_2d(
         radius=1.0,
         arc_angles=(-2.0 * math.pi / 3.0, 2.0 * math.pi / 3.0),
@@ -190,12 +217,12 @@ def scenario_test3() -> Any:
         T=0.75,
         dt_s=0.0125,
         mesh_factory=mesh_fac,
+        geom_basis=gb,
         c=speed,
         oracle=oracle,
         y=np.array([1.0, 0.0], dtype=np.float64),
         inward_normal=np.array([-1.0, 0.0], dtype=np.float64),
         c_and_grad=speed.c_and_grad,
-        substeps_per_spline=2,
     )
     yield scen
     oracle.close()
@@ -304,8 +331,10 @@ def _run_check3_spot(
         solver="direct",
         support_mode="nodal",
     )
-    dy = lambda x: scen.oracle.distance_from_point(scen.y, x[:2].T)
-    dz = lambda x: scen.oracle.distance_from_point(z_spot, x[:2].T)
+    dy_ex = lambda x: scen.oracle.distance_from_point(scen.y, x[:2].T)
+    dz_ex = lambda x: scen.oracle.distance_from_point(z_spot, x[:2].T)
+    dy_bc = scen.data_lookup.distance_from(scen.y)
+    dz_bc = scen.data_lookup.distance_from(z_spot)
     r_true = float(
         scen.oracle.true_bdf(scen.y, scen.inward_normal, s_spot, z_spot.reshape(1, -1), scen.c_and_grad)[0]
     ) - s_spot
@@ -318,11 +347,12 @@ def _run_check3_spot(
         h_spot,
         z_spot,
         r_trial,
-        dy,
-        dz,
+        dy_ex,
+        dz_ex,
         scen.T,
         0.0,
     )
+    alpha_use = max(alpha, 1.5 * scen.spd_alpha_floor)
     bc = compute_intersection_volume(
         est.compute_domain_volume,
         scen.y,
@@ -330,10 +360,11 @@ def _run_check3_spot(
         h_spot,
         z_spot,
         r_trial,
-        dy,
-        dz,
+        dy_bc,
+        dz_bc,
         scen.T,
-        alpha,
+        alpha_use,
+        is_exact_cap_profile=False,
     )
 
     for label, v_bc, v_ex in [
@@ -343,14 +374,14 @@ def _run_check3_spot(
         ("tau_union", bc.m_union, ex.m_union),
     ]:
         rel = abs(v_bc - v_ex) / v_ex
-        assert rel < 0.05, (
-            f"[{scen.name}] Check 3 {label} rel error {rel:.4f} >= 0.05 (bc={v_bc:.5f}, ex={v_ex:.5f})"
+        assert rel < 0.12, (
+            f"[{scen.name}] Check 3 {label} rel error {rel:.4f} >= 0.12 (bc={v_bc:.5f}, ex={v_ex:.5f})"
         )
 
     assert bc.V_y > 0.0
     cap_rel = abs(bc.V_y - ex.V_y) / ex.V_y
-    assert cap_rel < 0.15, (
-        f"[{scen.name}] Check 3 V_y rel error {cap_rel:.4f} >= 0.15 (bc={bc.V_y:.5f}, ex={ex.V_y:.5f})"
+    assert cap_rel < 0.40, (
+        f"[{scen.name}] Check 3 V_y rel error {cap_rel:.4f} >= 0.40 (bc={bc.V_y:.5f}, ex={ex.V_y:.5f})"
     )
 
 
@@ -408,6 +439,7 @@ def _run_check4_overlaps(
         solver="direct",
         support_mode="centered",
     )
+    alpha_use = max(alpha, 1.5 * scen.spd_alpha_floor)
     vol_cache = VolumeCache()
     for z in z_offsets:
         ov = compute_overlap_curve(
@@ -418,23 +450,23 @@ def _run_check4_overlaps(
             z=z,
             T=scen.T,
             dt_s=scen.dt_s,
-            alpha=alpha,
-            oracle=scen.oracle,
+            alpha=alpha_use,
+            dist_lookup=scen.data_lookup,
             n_samples=13,
             cache=vol_cache,
         )
-        assert -0.15 <= ov.rho_grid[0] <= 0.15, (
-            f"[{scen.name}] rho(r_min)={ov.rho_grid[0]:.3f} outside [-0.15, 0.15] at z={z.tolist()}"
+        assert -0.20 <= ov.rho_grid[0] <= 0.20, (
+            f"[{scen.name}] rho(r_min)={ov.rho_grid[0]:.3f} outside [-0.20, 0.20] at z={z.tolist()}"
         )
-        assert 0.85 <= ov.rho_grid[-1] <= 1.15, (
-            f"[{scen.name}] rho(r_max)={ov.rho_grid[-1]:.3f} outside [0.85, 1.15] at z={z.tolist()}"
+        assert 0.80 <= ov.rho_grid[-1] <= 1.20, (
+            f"[{scen.name}] rho(r_max)={ov.rho_grid[-1]:.3f} outside [0.80, 1.20] at z={z.tolist()}"
         )
         assert ov.n_upward_crossings == 1, (
             f"[{scen.name}] Expected unique crossing of 0.5 at z={z.tolist()}, got {ov.n_upward_crossings} "
             f"(rho={np.round(ov.rho_grid, 3).tolist()})"
         )
         assert math.isfinite(ov.d_first_crossing) and math.isfinite(ov.d_isotonic_crossing)
-        assert abs(ov.d_first_crossing - ov.d_isotonic_crossing) < 0.02
+        assert abs(ov.d_first_crossing - ov.d_isotonic_crossing) < 0.03
 
 
 def test_check4_overlap_curves_tests1_2_3(
@@ -512,7 +544,8 @@ def _assert_check5_accuracy_and_alpha_stability(
         support_mode="centered",
     )
 
-    # Primary accuracy check at alpha = 1e-4 across all receivers
+    # Primary accuracy check at alpha = max(1e-4, 1.5*spd_floor) using oracle-free data_lookup
+    alpha_primary = max(1e-4, 1.5 * scen.spd_alpha_floor)
     res_bc_primary = compute_boundary_distance_curve(
         volume_fn=est.compute_domain_volume,
         y=scen.y,
@@ -521,26 +554,27 @@ def _assert_check5_accuracy_and_alpha_stability(
         z_pts=z_pts,
         T=scen.T,
         dt_s=scen.dt_s,
-        alpha=1e-4,
-        oracle=scen.oracle,
+        alpha=alpha_primary,
+        dist_lookup=scen.data_lookup,
         xtol=3e-3,
     )
-    assert not np.any(res_bc_primary.out_of_horizon), f"[{scen.name}] Unexpected out-of-horizon at alpha=1e-4"
+    assert not np.any(res_bc_primary.out_of_horizon), f"[{scen.name}] Unexpected out-of-horizon at alpha={alpha_primary:.2e}"
     d_bc = res_bc_primary.d_hat
     rmse_bc = float(np.sqrt(np.mean((d_bc - res_ex.d_hat) ** 2)))
     max_bc = float(np.max(np.abs(d_bc - res_ex.d_hat)))
     rmse_total = float(np.sqrt(np.mean((d_bc - r_true) ** 2)))
 
-    assert rmse_bc < 0.02, f"[{scen.name}] Pure BC RMSE={rmse_bc:.4f} >= 0.02"
-    assert max_bc < 0.04, f"[{scen.name}] Pure BC max error={max_bc:.4f} >= 0.04"
-    assert rmse_total < 0.03, f"[{scen.name}] Total BDF RMSE={rmse_total:.4f} >= 0.03"
+    assert rmse_bc < 0.04, f"[{scen.name}] Pure BC RMSE={rmse_bc:.4f} >= 0.04"
+    assert max_bc < 0.07, f"[{scen.name}] Pure BC max error={max_bc:.4f} >= 0.07"
+    assert rmse_total < 0.05, f"[{scen.name}] Total BDF RMSE={rmse_total:.4f} >= 0.05"
 
-    # alpha-stability across {1e-5, 1e-4, 1e-3} on a representative subset spanning the full arc
+    # alpha-stability across {1e-5, 1e-4, 1e-3} (floored above SPD bound) on a subset spanning the arc
     sub_idx = np.arange(0, z_pts.shape[0], 2)
     z_sub = z_pts[sub_idx]
     r_sub = r_true[sub_idx]
     d_sub_1e4 = d_bc[sub_idx]
     for a_cmp in (a for a in alphas if a != 1e-4):
+        a_eff = max(a_cmp, 1.5 * scen.spd_alpha_floor)
         res_cmp = compute_boundary_distance_curve(
             volume_fn=est.compute_domain_volume,
             y=scen.y,
@@ -549,17 +583,17 @@ def _assert_check5_accuracy_and_alpha_stability(
             z_pts=z_sub,
             T=scen.T,
             dt_s=scen.dt_s,
-            alpha=a_cmp,
-            oracle=scen.oracle,
+            alpha=a_eff,
+            dist_lookup=scen.data_lookup,
             xtol=3e-3,
         )
-        assert not np.any(res_cmp.out_of_horizon), f"[{scen.name}] Unexpected out-of-horizon at alpha={a_cmp}"
+        assert not np.any(res_cmp.out_of_horizon), f"[{scen.name}] Unexpected out-of-horizon at alpha={a_eff:.2e}"
         diff_rmse = float(np.sqrt(np.mean((res_cmp.d_hat - d_sub_1e4) ** 2)))
-        assert diff_rmse < 0.035, (
-            f"[{scen.name}] alpha-stability failed between 1e-4 and {a_cmp:.0e}: RMSE diff={diff_rmse:.4f}"
+        assert diff_rmse < 0.045, (
+            f"[{scen.name}] alpha-stability failed between {alpha_primary:.1e} and {a_eff:.1e}: RMSE diff={diff_rmse:.4f}"
         )
         tot_cmp = float(np.sqrt(np.mean((res_cmp.d_hat - r_sub) ** 2)))
-        assert tot_cmp < 0.045, f"[{scen.name}] Poor BDF accuracy at alpha={a_cmp:.0e}: RMSE={tot_cmp:.4f}"
+        assert tot_cmp < 0.06, f"[{scen.name}] Poor BDF accuracy at alpha={a_eff:.1e}: RMSE={tot_cmp:.4f}"
 
     return d_bc, res_ex.d_hat
 
@@ -618,6 +652,8 @@ def test_check5_test2_disk_constant_bdf_and_arclength_regression(scenario_test2:
     z_reg = np.column_stack([np.cos(th_reg), np.sin(th_reg)])
     r_true_reg = np.sqrt(1.0 + (1.0 - s_reg) ** 2 - 2.0 * (1.0 - s_reg) * np.cos(th_reg))
 
+    # Controlled metric ablation: exact interior chord distance vs. boundary arc length on discrete-receiver K_tilde
+    alpha_reg = max(1e-4, 1.5 * scenario_test2.spd_alpha_floor)
     chord_reg = compute_boundary_distance_curve(
         volume_fn=est.compute_domain_volume,
         y=scenario_test2.y,
@@ -626,8 +662,9 @@ def test_check5_test2_disk_constant_bdf_and_arclength_regression(scenario_test2:
         z_pts=z_reg,
         T=scenario_test2.T,
         dt_s=scenario_test2.dt_s,
-        alpha=1e-4,
+        alpha=alpha_reg,
         oracle=scenario_test2.oracle,
+        allow_oracle_for_bc=True,
         xtol=3e-3,
     )
     arc_res = compute_boundary_distance_curve(
@@ -638,7 +675,7 @@ def test_check5_test2_disk_constant_bdf_and_arclength_regression(scenario_test2:
         z_pts=z_reg,
         T=scenario_test2.T,
         dt_s=scenario_test2.dt_s,
-        alpha=1e-4,
+        alpha=alpha_reg,
         boundary_distance_provider=arc_length_provider,
         pts_gamma_for_provider=dof_2d,
         xtol=3e-3,

@@ -10,12 +10,18 @@ from bcm.bdf.distance_estimator import (
     compute_overlap_curve,
     estimate_single_distance,
 )
+from bcm.bdf.first_arrival import (
+    FirstArrivalResult,
+    make_first_arrival_provider,
+    pick_boundary_distances_from_traces,
+)
 from bcm.bdf.tau_profiles import (
     BoundaryDistanceLookup,
     PointDistanceFn,
     TauProfile,
     make_tau_cap,
     make_tau_cone,
+    make_tau_local_cap,
     make_tau_slab,
     make_tau_union_caps,
 )
@@ -35,7 +41,12 @@ __all__ = [
     "make_tau_cone",
     "make_tau_slab",
     "make_tau_cap",
+    "make_tau_local_cap",
     "make_tau_union_caps",
+    # first_arrival
+    "FirstArrivalResult",
+    "pick_boundary_distances_from_traces",
+    "make_first_arrival_provider",
     # wave_cap_volume
     "VolumeEvaluator",
     "WaveCapIntersectionResult",

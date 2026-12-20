@@ -35,16 +35,22 @@ from PIL import Image
 from bcm import (
     AlphaSelectionResult,
     BoundaryControlSpace,
+    CircularArcCurve,
     CubicBSplineBasis,
     GaussianLensSpeed,
+    GeometricBoundaryBasis,
     TraceDataset,
     WaveSolverWorkerFactory,
     assemble_connecting_matrix,
+    assemble_geometric_source_matrix,
     build_spacetime_gram,
     build_volume_rhs,
     check_discrete_reciprocity,
+    check_generalized_spectrum,
     compute_support_mask,
     create_adapted_disk_with_arc_2d,
+    estimate_operator_noise_norm,
+    inject_trace_noise,
     record_response_tensor,
     select_regularization_parameter,
     solve_control_problem,
@@ -405,6 +411,21 @@ def main() -> None:
     parser.add_argument("--h-min", type=float, default=None, help="Variable-c mesh minimum element size")
     parser.add_argument("--h-max", type=float, default=None, help="Variable-c mesh maximum element size")
     parser.add_argument("--control-degree", type=int, default=None, help="Spatial boundary control degree")
+    parser.add_argument("--n-xs", type=int, default=None, help="Spatial control DOFs for geometric basis")
+    parser.add_argument(
+        "--acquisition-mode",
+        choices=("discrete_receivers", "exact_galerkin"),
+        default="discrete_receivers",
+        help="Boundary acquisition mode (default: discrete_receivers; exact_galerkin for verification)",
+    )
+    parser.add_argument("--receiver-oversampling", type=float, default=2.0, help="Discrete receiver oversampling ratio")
+    parser.add_argument(
+        "--trace-noise-rel",
+        type=float,
+        default=0.0,
+        help="Relative Gaussian noise injected into D before inversion (0.0 = noise-free)",
+    )
+    parser.add_argument("--noise-seed", type=int, default=0, help="PRNG seed for trace noise")
     parser.add_argument(
         "--alpha",
         type=float,
@@ -413,9 +434,9 @@ def main() -> None:
     )
     parser.add_argument(
         "--alpha-method",
-        choices=("morozov", "l_curve", "quasi_optimality", "fixed"),
+        choices=("operator_floor", "generalized_discrepancy", "morozov", "l_curve", "quasi_optimality", "fixed"),
         default=None,
-        help="Regularization selection rule (default: 'morozov', or 'fixed' if --alpha is passed)",
+        help="Regularization selection rule (default: 'l_curve' floored by operator noise, or 'fixed' if --alpha is passed)",
     )
     parser.add_argument("--alpha-min", type=float, default=1e-9, help="Lower search bound for principled alpha selection")
     parser.add_argument("--alpha-max", type=float, default=1e-2, help="Upper search bound for principled alpha selection")
@@ -460,16 +481,29 @@ def main() -> None:
     elif args.alpha is not None:
         alpha_method = "fixed"
     else:
-        alpha_method = "morozov"
+        alpha_method = "l_curve"
     solver_name = str(args.solver) if args.solver is not None else str(preset["solver"])
     eikonal_grid = (
         int(args.eikonal_grid) if args.eikonal_grid is not None else int(preset["eikonal_grid"])  # type: ignore[arg-type]
     )
-    h5_path: Path = args.h5 if args.h5 is not None else preset["h5"]  # type: ignore[assignment]
+    is_disc = args.acquisition_mode == "discrete_receivers"
+    if args.h5 is not None:
+        h5_path = args.h5
+    else:
+        base_h5: Path = preset["h5"]  # type: ignore[assignment]
+        h5_path = (
+            base_h5.with_name(base_h5.stem.replace("_traces", "_discrete_traces") + base_h5.suffix)
+            if is_disc
+            else base_h5
+        )
     output_gif: Path = args.output_gif if args.output_gif is not None else preset["output_gif"]  # type: ignore[assignment]
     output_strip: Path = args.output_strip if args.output_strip is not None else preset["output_strip"]  # type: ignore[assignment]
     output_mesh: Path = args.output_mesh if args.output_mesh is not None else preset["output_mesh"]  # type: ignore[assignment]
     tier_label = "Tier 3" if args.tier == "tier3" else None
+    default_n_xs = 81 if args.tier == "tier3" else 59
+    n_xs_cfg = int(args.n_xs) if args.n_xs is not None else default_n_xs
+    q1_arc = CircularArcCurve((0.0, 0.0), 1.0, 0.0, 0.5 * math.pi, closed=False)
+    geom_basis_cfg = GeometricBoundaryBasis.uniform(q1_arc, n_xs=n_xs_cfg, degree=control_degree_cfg)
 
     c_func = TWO_LENS_SPEED
 
@@ -511,9 +545,9 @@ def main() -> None:
         control_degree = int(ds.metadata.get("control_degree", control_degree_cfg))
     else:
         print(
-            f"Recording variable-c two-lens disk traces (tier={args.tier}, h_scale={h_scale_cfg}, "
-            f"h=[{h_min_cfg}, {h_max_cfg}], ctrl_deg={control_degree_cfg}, T={args.T}, n_ts={n_ts}, "
-            f"substeps={substeps}, workers={args.workers}) ...",
+            f"Recording variable-c two-lens disk traces (tier={args.tier}, mode={args.acquisition_mode}, "
+            f"h_scale={h_scale_cfg}, h=[{h_min_cfg}, {h_max_cfg}], ctrl_deg={control_degree_cfg}, "
+            f"T={args.T}, n_ts={n_ts}, substeps={substeps}, workers={args.workers}) ...",
             flush=True,
         )
         h_scale = h_scale_cfg
@@ -522,26 +556,48 @@ def main() -> None:
         control_degree = control_degree_cfg
         basis_rec = CubicBSplineBasis(T=args.T, n_ts=n_ts)
         grid_rec = basis_rec.recording_grid(substeps_per_spline=substeps)
-        factory = WaveSolverWorkerFactory(
-            mesh_factory=partial(
-                create_adapted_disk_with_arc_2d,
-                c_func=c_func,
-                h_scale=h_scale,
-                h_min=h_min,
-                h_max=h_max,
-                mesh_order=2,
-            ),
-            time_config=TimeStepperConfig.suzuki4(dt=grid_rec.dt_r, t_end=2.0 * args.T, n_steps=grid_rec.n_tr - 1),
-            solver_config=SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0),
-            c=c_func,
-            gamma_tags=1,
-            control_degree=control_degree,
-        )
+        if is_disc:
+            dt_fem_rec = grid_rec.dt_r * 0.83  # non-commensurate
+            factory = WaveSolverWorkerFactory(
+                mesh_factory=partial(
+                    create_adapted_disk_with_arc_2d,
+                    c_func=c_func,
+                    h_scale=h_scale,
+                    h_min=h_min,
+                    h_max=h_max,
+                    mesh_order=2,
+                ),
+                time_config=TimeStepperConfig.suzuki4(dt=dt_fem_rec, t_end=2.0 * args.T + 2.0 * dt_fem_rec),
+                solver_config=SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0),
+                c=c_func,
+                gamma_tags=1,
+                acquisition_mode="discrete_receivers",
+                geom_basis=geom_basis_cfg,
+                receiver_oversampling=float(args.receiver_oversampling),
+            )
+        else:
+            factory = WaveSolverWorkerFactory(
+                mesh_factory=partial(
+                    create_adapted_disk_with_arc_2d,
+                    c_func=c_func,
+                    h_scale=h_scale,
+                    h_min=h_min,
+                    h_max=h_max,
+                    mesh_order=2,
+                ),
+                time_config=TimeStepperConfig.suzuki4(dt=grid_rec.dt_r, t_end=2.0 * args.T, n_steps=grid_rec.n_tr - 1),
+                solver_config=SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0),
+                c=c_func,
+                gamma_tags=1,
+                acquisition_mode="exact_galerkin",
+                control_degree=control_degree,
+            )
         ds = record_response_tensor(
             basis_rec,
             grid_rec,
             worker_factory=factory,
             n_workers=args.workers,
+            store_receiver_traces=is_disc,
             archive_path=h5_path,
             metadata={
                 "geometry": "unit_disk_p2_quarter_arc_two_lenses",
@@ -559,14 +615,19 @@ def main() -> None:
             flush=True,
         )
 
-    recip = check_discrete_reciprocity(ds.D)
-    print(f"Discrete reciprocity max rel err: {recip.max_rel_error:.3e}", flush=True)
+    D_use = inject_trace_noise(ds.D, args.trace_noise_rel, seed=args.noise_seed).D_noisy
+    recip = check_discrete_reciprocity(D_use)
+    print(
+        f"Trace diagnostics (mode={ds.metadata.get('acquisition_mode', args.acquisition_mode)}, "
+        f"trace_noise={args.trace_noise_rel:.1e}): reciprocity max rel err = {recip.max_rel_error:.3e}",
+        flush=True,
+    )
 
     basis = ds.basis
     grid = ds.grid
     T = basis.T
 
-    # 2. Compute exact eikonal travel-time field d_c(x, Gamma)
+    # 2. Compute exact eikonal travel-time field d_c(x, Gamma) (evaluation only)
     print(
         f"Solving 2D eikonal equation ({eikonal_grid}x{eikonal_grid}) for exact geodesic domain of influence M_c(T) ...",
         flush=True,
@@ -574,12 +635,130 @@ def main() -> None:
     GX, GY, C_grid, U_eik, inside_grid = solve_eikonal_disk_quarter_arc(c_func, radius=1.0, n_grid=eikonal_grid)
     h_grid = float(GX[0, 1] - GX[0, 0])
 
-    # 3. Rebuild matching adapted curved P2 mesh & WaveSolver
+    # 3. Perform BC inversion purely from archived control basis (zero c(x) mesh rebuild in discrete_receivers mode!)
+    inv_basis: Any
+    if ds.control_basis is not None:
+        inv_basis = ds.control_basis
+    else:
+        bundle_leg = create_adapted_disk_with_arc_2d(
+            c_func=c_func, h_scale=h_scale, h_min=h_min, h_max=h_max, mesh_order=2, comm=MPI.COMM_SELF
+        )
+        from wave_solver.sources import create_lagrange_space
+
+        V_leg = create_lagrange_space(bundle_leg.mesh, 2)
+        inv_basis = BoundaryControlSpace.from_domain(
+            bundle_leg.mesh, V_leg, facet_tags=bundle_leg.facet_tags, gamma_tags=1, control_degree=control_degree
+        )
+        assert inv_basis.n_xs == ds.n_xs, f"Mesh DOF mismatch ({inv_basis.n_xs} vs {ds.n_xs})."
+
+    conn = assemble_connecting_matrix(D_use, basis, grid, quadrature="simpson")
+    G = build_spacetime_gram(basis.gram_matrix(), inv_basis.G_x)
+    b = build_volume_rhs(basis, inv_basis.b_x)
+    spec_g = check_generalized_spectrum(conn.K_tilde, G)
+    est_op = estimate_operator_noise_norm(
+        basis, grid, G, method="from_antisymmetric", D=D_use, n_draws=3, seed=5
+    )
+    gen_floor = max(float(args.morozov_tau) * est_op.delta_op, 1.2 * spec_g.spd_alpha_floor)
+    print(
+        f"Assembled K_tilde ({conn.size}x{conn.size}) in {conn.assembly_time:.2f}s, "
+        f"asymmetry={conn.asymmetry_rel:.3e}, gen_lmin={spec_g.lambda_min:.3e}, "
+        f"delta_op={est_op.delta_op:.3e}, alpha_floor={gen_floor:.3e}",
+        flush=True,
+    )
+
+    if args.tau is None:
+        active = np.arange(conn.size, dtype=np.int64)
+        tau_eff = T
+    else:
+        active = compute_support_mask(basis, inv_basis, tau=float(args.tau))
+        tau_eff = float(args.tau)
+
+    if alpha_method == "fixed":
+        ctrl_res = solve_control_problem(
+            conn.K_tilde,
+            G,
+            b,
+            active_indices=active,
+            alpha=alpha,
+            n_ts=basis.n_ts,
+            n_xs=inv_basis.n_xs,
+            solver=solver_name,
+            preconditioner="gram_lu",
+            rtol=1e-12,
+            alpha_floor=spec_g.spd_alpha_floor,
+        )
+        alpha_sel: AlphaSelectionResult | None = None
+    else:
+        morozov_abs = args.noise_level
+        morozov_rel = args.noise_level_rel
+        if alpha_method == "morozov" and morozov_abs is None and morozov_rel is None:
+            morozov_rel = 1e-4
+            print(
+                "Morozov: no --noise-level/--noise-level-rel provided; "
+                "using default relative discrepancy --noise-level-rel=1e-4.",
+                flush=True,
+            )
+        print(
+            f"Selecting alpha via method={alpha_method!r} "
+            f"over [{args.alpha_min:.1e}, {args.alpha_max:.1e}] (floor={gen_floor:.2e}) ...",
+            flush=True,
+        )
+        alpha_sel = select_regularization_parameter(
+            conn.K_tilde,
+            G,
+            b,
+            active_indices=active,
+            method=alpha_method,
+            alpha_range=(args.alpha_min, args.alpha_max),
+            n_grid=args.alpha_grid,
+            refine_steps=args.alpha_refine,
+            noise_level=morozov_abs,
+            noise_level_rel=morozov_rel,
+            operator_noise_norm=est_op.delta_op if alpha_method in ("operator_floor", "generalized_discrepancy") else None,
+            alpha_floor=gen_floor if gen_floor > 0.0 else None,
+            morozov_tau=args.morozov_tau,
+            n_ts=basis.n_ts,
+            n_xs=inv_basis.n_xs,
+            solver=solver_name,
+            preconditioner="gram_lu",
+            rtol=1e-12,
+        )
+        alpha = alpha_sel.alpha
+        ctrl_res = alpha_sel.control_result
+        print(
+            f"Selected alpha={alpha:.3e} via {alpha_method} in {alpha_sel.selection_time:.2f}s "
+            f"({alpha_sel.alphas.size} probes, ||b||_Ginv={alpha_sel.b_gram_inv_norm:.4f})",
+            flush=True,
+        )
+        if alpha_sel.alphas.size >= 3:
+            default_alpha_plot = Path(
+                f"outputs/bcm_two_lenses_{'tier3_' if args.tier == 'tier3' else ''}alpha_{alpha_method}.png"
+            )
+            alpha_plot_path = args.output_alpha_plot if args.output_alpha_plot is not None else default_alpha_plot
+            plot_alpha_selection_diagnostics(alpha_sel, alpha_plot_path, tier_label=tier_label)
+
+    assert ctrl_res.converged, f"Control solve failed to converge (rel_res={ctrl_res.rel_residual:.2e})"
+    exact_area = float(np.sum(inside_grid & (U_eik <= tau_eff)) * h_grid * h_grid)
+    solver_desc = "direct Cholesky" if solver_name == "direct" else f"PCG ({ctrl_res.n_iters} iters)"
+    print(
+        f"Solved control ({solver_desc}, method={alpha_method}): alpha={alpha:.3e}, "
+        f"active={active.size}/{conn.size}, solve={ctrl_res.solve_time:.2f}s, rel_res={ctrl_res.rel_residual:.2e}",
+        flush=True,
+    )
+    print(
+        f"Recovered Euclidean area m_hat = {ctrl_res.volume_estimate:.6f} "
+        f"(exact |M_c({tau_eff:.2f})| = {exact_area:.6f}, "
+        f"rel err = {100*abs(ctrl_res.volume_estimate - exact_area)/exact_area:.3f}%)",
+        flush=True,
+    )
+
+    # 4. Replay recovered control wave on an INDEPENDENT finer curved P2 mesh (IC-1 replay fix!)
+    h_rep = 0.75 * h_scale if ds.control_basis is not None else h_scale
     bundle = create_adapted_disk_with_arc_2d(
         c_func=c_func,
-        h_scale=h_scale,
-        h_min=h_min,
-        h_max=h_max,
+        h_scale=h_rep,
+        h_min=0.75 * h_min if ds.control_basis is not None else h_min,
+        h_max=0.75 * h_max if ds.control_basis is not None else h_max,
         mesh_order=2,
         comm=MPI.COMM_SELF,
     )
@@ -591,14 +770,19 @@ def main() -> None:
         solver.assemble()
         n_cells = bundle.mesh.topology.index_map(2).size_local
         n_fem = solver.V.dofmap.index_map.size_local
-        cs = BoundaryControlSpace.from_domain(
-            bundle.mesh, solver.V, facet_tags=bundle.facet_tags, gamma_tags=1, control_degree=control_degree
-        )
-        assert cs.n_xs == ds.n_xs, f"Mesh DOF mismatch ({cs.n_xs} vs {ds.n_xs})."
+        if ds.control_basis is not None:
+            C_replay = assemble_geometric_source_matrix(
+                bundle.mesh, solver.V, ds.control_basis, facet_tags=bundle.facet_tags, gamma_tags=1
+            )
+            cs = ds.control_basis
+        else:
+            cs = BoundaryControlSpace.from_domain(
+                bundle.mesh, solver.V, facet_tags=bundle.facet_tags, gamma_tags=1, control_degree=control_degree
+            )
+            C_replay = cs.C
         print(
-            f"Discretization: cells={n_cells:,}, N_fem={n_fem:,}, N_xs={cs.n_xs}, "
-            f"N_ts={basis.n_ts} (dt_s={basis.dt_s:.5f}), N_tr={grid.n_tr} (dt_r={grid.dt_r:.6f}), "
-            f"N={cs.n_xs * basis.n_ts:,}",
+            f"Replay mesh: cells={n_cells:,}, N_fem={n_fem:,}, N_xs={cs.n_xs}, "
+            f"N_ts={basis.n_ts} (dt_s={basis.dt_s:.5f}), N={cs.n_xs * basis.n_ts:,}",
             flush=True,
         )
         plot_two_lens_mesh(
@@ -611,100 +795,9 @@ def main() -> None:
             tier_label=tier_label,
         )
 
-        conn = assemble_connecting_matrix(ds.D, basis, grid, quadrature="simpson")
-        print(
-            f"Assembled K_tilde ({conn.size}x{conn.size}) in {conn.assembly_time:.2f}s, "
-            f"asymmetry={conn.asymmetry_rel:.3e}",
-            flush=True,
-        )
-        G = build_spacetime_gram(basis.gram_matrix(), cs.G_x)
-        b = build_volume_rhs(basis, cs.b_x)
-
-        if args.tau is None:
-            active = np.arange(conn.size, dtype=np.int64)
-            tau_eff = T
-        else:
-            active = compute_support_mask(basis, cs, tau=float(args.tau))
-            tau_eff = float(args.tau)
-
-        if alpha_method == "fixed":
-            ctrl_res = solve_control_problem(
-                conn.K_tilde,
-                G,
-                b,
-                active_indices=active,
-                alpha=alpha,
-                n_ts=basis.n_ts,
-                n_xs=cs.n_xs,
-                solver=solver_name,
-                preconditioner="gram_lu",
-                rtol=1e-12,
-            )
-            alpha_sel: AlphaSelectionResult | None = None
-        else:
-            morozov_abs = args.noise_level
-            morozov_rel = args.noise_level_rel
-            if alpha_method == "morozov" and morozov_abs is None and morozov_rel is None:
-                morozov_rel = 1e-4
-                print(
-                    "Morozov: no --noise-level/--noise-level-rel provided; "
-                    "using default relative discrepancy --noise-level-rel=1e-4.",
-                    flush=True,
-                )
-            print(
-                f"Selecting alpha via principled method={alpha_method!r} "
-                f"over [{args.alpha_min:.1e}, {args.alpha_max:.1e}] ...",
-                flush=True,
-            )
-            alpha_sel = select_regularization_parameter(
-                conn.K_tilde,
-                G,
-                b,
-                active_indices=active,
-                method=alpha_method,
-                alpha_range=(args.alpha_min, args.alpha_max),
-                n_grid=args.alpha_grid,
-                refine_steps=args.alpha_refine,
-                noise_level=morozov_abs,
-                noise_level_rel=morozov_rel,
-                morozov_tau=args.morozov_tau,
-                n_ts=basis.n_ts,
-                n_xs=cs.n_xs,
-                solver=solver_name,
-                preconditioner="gram_lu",
-                rtol=1e-12,
-            )
-            alpha = alpha_sel.alpha
-            ctrl_res = alpha_sel.control_result
-            print(
-                f"Selected alpha={alpha:.3e} via {alpha_method} in {alpha_sel.selection_time:.2f}s "
-                f"({alpha_sel.alphas.size} probes, ||b||_Ginv={alpha_sel.b_gram_inv_norm:.4f})",
-                flush=True,
-            )
-            default_alpha_plot = Path(
-                f"outputs/bcm_two_lenses_{'tier3_' if args.tier == 'tier3' else ''}alpha_{alpha_method}.png"
-            )
-            alpha_plot_path = args.output_alpha_plot if args.output_alpha_plot is not None else default_alpha_plot
-            plot_alpha_selection_diagnostics(alpha_sel, alpha_plot_path, tier_label=tier_label)
-
-        assert ctrl_res.converged, f"Control solve failed to converge (rel_res={ctrl_res.rel_residual:.2e})"
-        exact_area = float(np.sum(inside_grid & (U_eik <= tau_eff)) * h_grid * h_grid)
-        solver_desc = "direct Cholesky" if solver_name == "direct" else f"PCG ({ctrl_res.n_iters} iters)"
-        print(
-            f"Solved control ({solver_desc}, method={alpha_method}): alpha={alpha:.3e}, "
-            f"active={active.size}/{conn.size}, solve={ctrl_res.solve_time:.2f}s, rel_res={ctrl_res.rel_residual:.2e}",
-            flush=True,
-        )
-        print(
-            f"Recovered Euclidean area m_hat = {ctrl_res.volume_estimate:.6f} "
-            f"(exact |M_c({tau_eff:.2f})| = {exact_area:.6f}, "
-            f"rel err = {100*abs(ctrl_res.volume_estimate - exact_area)/exact_area:.3f}%)",
-            flush=True,
-        )
-
-        # 4. Run forward wave driven by f_alpha on [0, T]
+        # 5. Run forward wave driven by f_alpha on [0, T]
         F_mat = ctrl_res.f_full
-        CT = cs.C.T.tocsr()
+        CT = C_replay.T.tocsr()
         n_owned = solver.V.dofmap.index_map.size_local
         n_steps_T = grid.n_tr_T - 1
         rec_every = max(1, round(n_steps_T / max(1, args.n_frames)))

@@ -54,9 +54,12 @@ from bcm import (
     AlphaSelectionResult,
     BCVolumeEstimator,
     BoundaryControlSpace,
+    BoundaryDistanceLookup,
+    CircularArcCurve,
     CubicBSplineBasis,
     FEniCSxEikonalOracle,
     GaussianLensSpeed,
+    GeometricBoundaryBasis,
     TraceDataset,
     VolumeCache,
     WaveSolverWorkerFactory,
@@ -64,12 +67,17 @@ from bcm import (
     build_spacetime_gram,
     build_volume_rhs,
     check_discrete_reciprocity,
+    check_generalized_spectrum,
     compute_boundary_distance_curve,
     compute_overlap_curve,
     compute_support_mask,
     create_adapted_disk_with_arc_2d,
+    estimate_operator_noise_norm,
+    inject_trace_noise,
+    make_first_arrival_provider,
     make_tau_cap,
     make_tau_slab,
+    pick_boundary_distances_from_traces,
     record_response_tensor,
     select_regularization_parameter,
 )
@@ -88,6 +96,7 @@ TWO_LENS_SPEED = GaussianLensSpeed(
 TIER_PRESETS: dict[str, dict[str, Any]] = {
     "baseline": {
         "label": "Baseline",
+        "n_xs": 59,
         "n_ts": 102,
         "substeps": 6,
         "h_scale": 0.055,
@@ -95,9 +104,11 @@ TIER_PRESETS: dict[str, dict[str, Any]] = {
         "h_max": 0.095,
         "control_degree": 2,
         "h5": Path("outputs/bcm_disk_two_lenses_traces.h5"),
+        "h5_discrete": Path("outputs/bcm_disk_two_lenses_discrete_traces.h5"),
     },
     "tier3": {
         "label": "Tier 3",
+        "n_xs": 81,
         "n_ts": 137,
         "substeps": 6,
         "h_scale": 0.040,
@@ -105,6 +116,7 @@ TIER_PRESETS: dict[str, dict[str, Any]] = {
         "h_max": 0.075,
         "control_degree": 2,
         "h5": Path("outputs/bcm_disk_two_lenses_tier3_traces.h5"),
+        "h5_discrete": Path("outputs/bcm_disk_two_lenses_tier3_discrete_traces.h5"),
     },
 }
 
@@ -115,20 +127,31 @@ class _TierData:
     label: str
     T: float
     basis: CubicBSplineBasis
-    control_space: BoundaryControlSpace
+    control_space: Any
     K_tilde: np.ndarray
     G: Any
     b: np.ndarray
+    data_lookup: BoundaryDistanceLookup
     reciprocity_err: float
+    asymmetry_rel: float
+    gen_lambda_min: float
+    delta_op: float
+    alpha_floor: float
 
 
 def _load_or_record_tier(
     tier_key: str,
     T_default: float,
     n_workers: int,
+    *,
+    acquisition_mode: str = "discrete_receivers",
+    noise_level_rel: float = 0.0,
+    noise_seed: int = 0,
+    morozov_tau: float = 1.05,
 ) -> _TierData:
     preset = TIER_PRESETS[tier_key]
-    h5_path: Path = preset["h5"]
+    is_disc = acquisition_mode == "discrete_receivers"
+    h5_path: Path = preset["h5_discrete"] if is_disc else preset["h5"]
 
     if h5_path.exists():
         print(f"[{preset['label']}] Loading archived traces from {h5_path} ...", flush=True)
@@ -138,35 +161,62 @@ def _load_or_record_tier(
         h_max = float(ds.metadata.get("h_max", preset["h_max"]))
         control_degree = int(ds.metadata.get("control_degree", preset["control_degree"]))
     else:
-        print(f"[{preset['label']}] Recording traces -> {h5_path} (workers={n_workers}) ...", flush=True)
+        print(
+            f"[{preset['label']}] Recording traces (mode={acquisition_mode}) -> {h5_path} (workers={n_workers}) ...",
+            flush=True,
+        )
         h_scale = float(preset["h_scale"])
         h_min = float(preset["h_min"])
         h_max = float(preset["h_max"])
         control_degree = int(preset["control_degree"])
         basis_rec = CubicBSplineBasis(T=T_default, n_ts=int(preset["n_ts"]))
         grid_rec = basis_rec.recording_grid(substeps_per_spline=int(preset["substeps"]))
-        factory = WaveSolverWorkerFactory(
-            mesh_factory=partial(
-                create_adapted_disk_with_arc_2d,
-                c_func=TWO_LENS_SPEED,
-                h_scale=h_scale,
-                h_min=h_min,
-                h_max=h_max,
-                mesh_order=2,
-            ),
-            time_config=TimeStepperConfig.suzuki4(
-                dt=grid_rec.dt_r, t_end=2.0 * T_default, n_steps=grid_rec.n_tr - 1
-            ),
-            solver_config=SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0),
-            c=TWO_LENS_SPEED,
-            gamma_tags=1,
-            control_degree=control_degree,
-        )
+        if is_disc:
+            q1_arc = CircularArcCurve((0.0, 0.0), 1.0, 0.0, 0.5 * math.pi, closed=False)
+            geom_basis = GeometricBoundaryBasis.uniform(q1_arc, n_xs=int(preset["n_xs"]), degree=control_degree)
+            dt_fem_rec = grid_rec.dt_r * 0.83  # non-commensurate
+            factory = WaveSolverWorkerFactory(
+                mesh_factory=partial(
+                    create_adapted_disk_with_arc_2d,
+                    c_func=TWO_LENS_SPEED,
+                    h_scale=h_scale,
+                    h_min=h_min,
+                    h_max=h_max,
+                    mesh_order=2,
+                ),
+                time_config=TimeStepperConfig.suzuki4(dt=dt_fem_rec, t_end=2.0 * T_default + 2.0 * dt_fem_rec),
+                solver_config=SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0),
+                c=TWO_LENS_SPEED,
+                gamma_tags=1,
+                acquisition_mode="discrete_receivers",
+                geom_basis=geom_basis,
+                receiver_oversampling=2.0,
+            )
+        else:
+            factory = WaveSolverWorkerFactory(
+                mesh_factory=partial(
+                    create_adapted_disk_with_arc_2d,
+                    c_func=TWO_LENS_SPEED,
+                    h_scale=h_scale,
+                    h_min=h_min,
+                    h_max=h_max,
+                    mesh_order=2,
+                ),
+                time_config=TimeStepperConfig.suzuki4(
+                    dt=grid_rec.dt_r, t_end=2.0 * T_default, n_steps=grid_rec.n_tr - 1
+                ),
+                solver_config=SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0),
+                c=TWO_LENS_SPEED,
+                gamma_tags=1,
+                acquisition_mode="exact_galerkin",
+                control_degree=control_degree,
+            )
         ds = record_response_tensor(
             basis_rec,
             grid_rec,
             worker_factory=factory,
             n_workers=n_workers,
+            store_receiver_traces=is_disc,
             archive_path=h5_path,
             metadata={
                 "geometry": "unit_disk_p2_quarter_arc_two_lenses",
@@ -179,38 +229,73 @@ def _load_or_record_tier(
             },
         )
 
-    recip = check_discrete_reciprocity(ds.D)
+    D_use = inject_trace_noise(ds.D, noise_level_rel, seed=noise_seed).D_noisy
+    U_use = (
+        inject_trace_noise(ds.U_rec, noise_level_rel, seed=noise_seed + 101).D_noisy
+        if ds.U_rec is not None
+        else None
+    )
+    recip = check_discrete_reciprocity(D_use)
     basis = ds.basis
     grid = ds.grid
 
-    bundle = create_adapted_disk_with_arc_2d(
-        c_func=TWO_LENS_SPEED,
-        h_scale=h_scale,
-        h_min=h_min,
-        h_max=h_max,
-        mesh_order=2,
-        comm=MPI.COMM_SELF,
-    )
-    V = create_lagrange_space(bundle.mesh, 2)
-    cs = BoundaryControlSpace.from_domain(
-        bundle.mesh,
-        V,
-        facet_tags=bundle.facet_tags,
-        gamma_tags=1,
-        control_degree=control_degree,
-    )
-    if cs.n_xs != ds.n_xs or float(np.max(np.abs(cs.dof_coords - ds.dof_coords))) > 1e-10:
-        raise RuntimeError(
-            f"[{preset['label']}] Rebuilt boundary control space (n_xs={cs.n_xs}) does not match "
-            f"archived dataset {h5_path} (n_xs={ds.n_xs})."
+    cs: Any
+    if ds.control_basis is not None:
+        # Pure geometric basis from archive: zero true-c mesh rebuild (IC-6 fix!)
+        cs = ds.control_basis
+    else:
+        bundle = create_adapted_disk_with_arc_2d(
+            c_func=TWO_LENS_SPEED,
+            h_scale=h_scale,
+            h_min=h_min,
+            h_max=h_max,
+            mesh_order=2,
+            comm=MPI.COMM_SELF,
         )
+        V = create_lagrange_space(bundle.mesh, 2)
+        cs = BoundaryControlSpace.from_domain(
+            bundle.mesh,
+            V,
+            facet_tags=bundle.facet_tags,
+            gamma_tags=1,
+            control_degree=control_degree,
+        )
+        if cs.n_xs != ds.n_xs or float(np.max(np.abs(cs.dof_coords - ds.dof_coords))) > 1e-10:
+            raise RuntimeError(
+                f"[{preset['label']}] Rebuilt boundary control space (n_xs={cs.n_xs}) does not match "
+                f"archived dataset {h5_path} (n_xs={ds.n_xs})."
+            )
 
-    conn = assemble_connecting_matrix(ds.D, basis, grid, quadrature="simpson")
+    conn = assemble_connecting_matrix(D_use, basis, grid, quadrature="simpson")
     G = build_spacetime_gram(basis.gram_matrix(), cs.G_x)
     b = build_volume_rhs(basis, cs.b_x)
+    spec_full = check_generalized_spectrum(conn.K_tilde, G)
+    est_op = estimate_operator_noise_norm(
+        basis, grid, G, method="from_antisymmetric", D=D_use, n_draws=3, seed=5
+    )
+    # Full-mask floor guarantees SPD across every nested cap/union mask via Cauchy interlacing
+    alpha_floor = max(float(morozov_tau) * est_op.delta_op, 1.2 * spec_full.spd_alpha_floor)
+
+    # Data-driven boundary-to-boundary travel times picked purely from traces (IC-3 fix!)
+    fa = pick_boundary_distances_from_traces(
+        D_use,
+        grid.times,
+        cs.dof_coords,
+        basis.dt_s,
+        G_x=cs.G_x,
+        U_rec=U_use,
+        receiver_coords=ds.receiver_coords,
+    )
+    data_lookup = BoundaryDistanceLookup.from_provider(
+        fa.pts_gamma, make_first_arrival_provider(fa), is_exact_metric=False
+    )
+
     print(
-        f"  [{preset['label']}] N_xs={cs.n_xs}, N_ts={basis.n_ts} (dt_s={basis.dt_s:.5f}), "
-        f"N={conn.size:,}, recip={recip.max_rel_error:.2e}, assemble={conn.assembly_time:.2f}s",
+        f"  [{preset['label']}] mode={ds.metadata.get('acquisition_mode', acquisition_mode)}, "
+        f"N_xs={cs.n_xs}, N_ts={basis.n_ts} (dt_s={basis.dt_s:.5f}), N={conn.size:,}, "
+        f"recip={recip.max_rel_error:.2e}, asym={conn.asymmetry_rel:.2e}, "
+        f"gen_lmin={spec_full.lambda_min:.2e}, delta_op={est_op.delta_op:.2e}, "
+        f"floor={alpha_floor:.2e}, assemble={conn.assembly_time:.2f}s",
         flush=True,
     )
     return _TierData(
@@ -222,7 +307,12 @@ def _load_or_record_tier(
         K_tilde=conn.K_tilde,
         G=G,
         b=b,
+        data_lookup=data_lookup,
         reciprocity_err=recip.max_rel_error,
+        asymmetry_rel=conn.asymmetry_rel,
+        gen_lambda_min=spec_full.lambda_min,
+        delta_op=est_op.delta_op,
+        alpha_floor=alpha_floor,
     )
 
 
@@ -244,8 +334,13 @@ def _select_alpha_for_slab(
         support_mode=support_mode,
     )
     extra: dict[str, Any] = {}
+    if tier.alpha_floor > 0.0:
+        extra["alpha_floor"] = tier.alpha_floor
     if alpha_method == "morozov":
         extra["noise_level_rel"] = float(noise_level_rel)
+        extra["morozov_tau"] = float(morozov_tau)
+    elif alpha_method in ("operator_floor", "generalized_discrepancy"):
+        extra["operator_noise_norm"] = tier.delta_op
         extra["morozov_tau"] = float(morozov_tau)
 
     return select_regularization_parameter(
@@ -732,10 +827,23 @@ def main() -> None:
     )
     parser.add_argument(
         "--alpha-method",
-        choices=("morozov", "l_curve", "quasi_optimality"),
-        default="morozov",
-        help="Principled ground-truth-free alpha selection rule (default: morozov)",
+        choices=("operator_floor", "generalized_discrepancy", "l_curve", "quasi_optimality", "morozov"),
+        default="l_curve",
+        help="Principled ground-truth-free alpha selection rule (default: l_curve floored by operator noise)",
     )
+    parser.add_argument(
+        "--acquisition-mode",
+        choices=("discrete_receivers", "exact_galerkin"),
+        default="discrete_receivers",
+        help="Boundary acquisition mode (default: discrete_receivers; exact_galerkin for verification)",
+    )
+    parser.add_argument(
+        "--trace-noise-rel",
+        type=float,
+        default=0.0,
+        help="Relative Gaussian noise injected into D before inversion (0.0 = noise-free)",
+    )
+    parser.add_argument("--noise-seed", type=int, default=0, help="PRNG seed for trace noise")
     parser.add_argument("--alpha-min", type=float, default=1e-8)
     parser.add_argument("--alpha-max", type=float, default=1e-2)
     parser.add_argument("--alpha-grid", type=int, default=13)
@@ -792,17 +900,24 @@ def main() -> None:
 
     # 1. Load both BC tiers (reusing archived HDF5 trace datasets)
     tiers: dict[str, _TierData] = {
-        key: _load_or_record_tier(key, T_default=1.05, n_workers=args.workers)
+        key: _load_or_record_tier(
+            key,
+            T_default=1.05,
+            n_workers=args.workers,
+            acquisition_mode=args.acquisition_mode,
+            noise_level_rel=args.trace_noise_rel,
+            noise_seed=args.noise_seed,
+            morozov_tau=args.morozov_tau,
+        )
         for key in ("baseline", "tier3")
     }
 
-    # 2. Build shared high-resolution FEniCSx Eikonal Oracle on the Tier 3 adapted curved mesh
-    t3_preset = TIER_PRESETS["tier3"]
+    # 2. Build evaluation-only FEniCSx Eikonal Oracle on an INDEPENDENT finer curved mesh (IC-5 fix!)
     eik_bundle = create_adapted_disk_with_arc_2d(
         c_func=TWO_LENS_SPEED,
-        h_scale=float(t3_preset["h_scale"]),
-        h_min=float(t3_preset["h_min"]),
-        h_max=float(t3_preset["h_max"]),
+        h_scale=0.028,
+        h_min=0.014,
+        h_max=0.055,
         mesh_order=2,
         comm=MPI.COMM_SELF,
     )
@@ -901,6 +1016,7 @@ def main() -> None:
                     tier.control_space,
                     solver="direct",
                     support_mode=args.support_mode,
+                    alpha_floor=max(0.0, -tier.gen_lambda_min),
                 )
                 vol_cache = VolumeCache()
                 res_bc = compute_boundary_distance_curve(
@@ -912,7 +1028,7 @@ def main() -> None:
                     T=tier.T,
                     dt_s=tier.basis.dt_s,
                     alpha=alpha_star,
-                    oracle=oracle,
+                    dist_lookup=tier.data_lookup,
                     cache=vol_cache,
                     xtol=float(args.xtol),
                 )
@@ -925,7 +1041,7 @@ def main() -> None:
                     T=tier.T,
                     dt_s=tier.basis.dt_s,
                     alpha=alpha_star,
-                    oracle=oracle,
+                    dist_lookup=tier.data_lookup,
                     n_samples=15,
                     cache=vol_cache,
                 )
