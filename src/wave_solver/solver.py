@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 import itertools
 import math
 import time
 from typing import Any
 import warnings
 
-from dolfinx import fem
+from dolfinx import fem, mesh as dmesh
 from dolfinx.fem import petsc as fem_petsc
 import numpy as np
 from petsc4py import PETSc
+import scipy.sparse as sp
 import ufl
 from ufl.algorithms import expand_derivatives
 
@@ -84,6 +86,39 @@ def _as_petsc_vec(vec_or_fn: PETSc.Vec | fem.Function | None, default: PETSc.Vec
     return vec_or_fn
 
 
+def _petsc_mat_to_csr(mat: PETSc.Mat) -> sp.csr_matrix:
+    """Convert a serial PETSc AIJ matrix to a ``float64`` SciPy CSR matrix."""
+    indptr, indices, data = mat.getValuesCSR()
+    nrows, ncols = mat.getSize()
+    return sp.csr_matrix(
+        (
+            np.asarray(data, dtype=np.float64).copy(),
+            np.asarray(indices, dtype=np.int32).copy(),
+            np.asarray(indptr, dtype=np.int32).copy(),
+        ),
+        shape=(int(nrows), int(ncols)),
+        dtype=np.float64,
+    )
+
+
+@dataclass(frozen=True)
+class DirichletBoundaryBlocks:
+    """Symmetrized boundary coupling blocks extracted for semi-discrete Dirichlet lifting.
+
+    ``boundary_dofs`` (``B``) and ``interior_dofs`` (``I``) partition owned FEM DOFs.
+    ``M_IB`` and ``M_BI`` are ``None`` when ``mass_lumping=True`` (diagonal mass).
+    """
+
+    boundary_dofs: np.ndarray
+    interior_dofs: np.ndarray
+    K_IB: sp.csr_matrix
+    K_BI: sp.csr_matrix
+    K_BB: sp.csr_matrix
+    M_IB: sp.csr_matrix | None
+    M_BI: sp.csr_matrix | None
+    M_BB: sp.csr_matrix
+
+
 class WaveSolver:
     """Dimension-agnostic CG-FEM solver for the variable-speed Neumann wave equation.
 
@@ -147,6 +182,8 @@ class WaveSolver:
 
         self._m_lumped: PETSc.Vec | None = None
         self._inv_m_lumped: PETSc.Vec | None = None
+        self._dirichlet_bc: fem.DirichletBC | None = None
+        self._dirichlet_blocks: DirichletBoundaryBlocks | None = None
 
         self._b: PETSc.Vec | None = None
         self._r: PETSc.Vec | None = None
@@ -163,6 +200,11 @@ class WaveSolver:
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self.destroy()
+
+    @property
+    def dirichlet_blocks(self) -> DirichletBoundaryBlocks | None:
+        """Symmetrized boundary lifting/flux blocks when ``problem.bc_type == 'dirichlet'``."""
+        return self._dirichlet_blocks
 
     def _create_direct_ksp(self, mat: PETSc.Mat, role: str) -> PETSc.KSP:
         """Create and set up a pre-factorized direct Cholesky (or LU fallback) PETSc KSP."""
@@ -384,12 +426,50 @@ class WaveSolver:
             mass_weight = 1.0 / (c_expr * c_expr)
             stiff_weight = 1.0
 
+        is_dirichlet = self.problem.bc_type == "dirichlet"
+        bcs: list[fem.DirichletBC] = []
+        B_dofs: np.ndarray | None = None
+        I_dofs: np.ndarray | None = None
+        if is_dirichlet:
+            if mesh.comm.size > 1:
+                raise RuntimeError(
+                    "bc_type='dirichlet' semi-discrete lifting currently requires a single-rank communicator."
+                )
+            tdim = mesh.topology.dim
+            fdim = tdim - 1
+            mesh.topology.create_connectivity(fdim, tdim)
+            ext_facets = dmesh.exterior_facet_indices(mesh.topology)
+            B_dofs = np.sort(
+                fem.locate_dofs_topological(self.V, fdim, ext_facets)
+            ).astype(np.int32)
+            n_owned = int(self.V.dofmap.index_map.size_local * self.V.dofmap.index_map_bs)
+            I_dofs = np.setdiff1d(np.arange(n_owned, dtype=np.int32), B_dofs)
+            self._dirichlet_bc = fem.dirichletbc(PETSc.ScalarType(0.0), B_dofs, self.V)
+            bcs = [self._dirichlet_bc]
+
         # Stiffness matrix K
         K_form = fem.form(stiff_weight * ufl.dot(ufl.grad(u_trial), ufl.grad(w_test)) * dx)
-        self._K = fem_petsc.assemble_matrix(K_form)
-        self._K.assemble()
+        K_IB = K_BI = K_BB = None
+        if is_dirichlet:
+            assert B_dofs is not None and I_dofs is not None
+            K_full_petsc = fem_petsc.assemble_matrix(K_form)
+            K_full_petsc.assemble()
+            try:
+                K_csr = _petsc_mat_to_csr(K_full_petsc)
+            finally:
+                K_full_petsc.destroy()
+            K_sym = 0.5 * (K_csr + K_csr.T)
+            K_IB = K_sym[I_dofs, :][:, B_dofs].tocsr()
+            K_BI = K_IB.T.tocsr()
+            K_BB = K_sym[B_dofs, :][:, B_dofs].tocsr()
+            self._K = fem_petsc.assemble_matrix(K_form, bcs=bcs, diag=0.0)
+            self._K.assemble()
+        else:
+            self._K = fem_petsc.assemble_matrix(K_form)
+            self._K.assemble()
 
         # Mass matrix M or row-sum lumped mass vector m_L
+        M_IB = M_BI = M_BB = None
         if cfg.mass_lumping:
             self._m_lumped = fem_petsc.create_vector(self.V)
             m_form = fem.form(mass_weight * w_test * dx)
@@ -408,6 +488,17 @@ class WaveSolver:
                 raise ValueError(
                     f"Lumped mass diagonal contains non-positive entry (min={min_diag:.3e})."
                 )
+            if is_dirichlet:
+                assert B_dofs is not None
+                with self._m_lumped.localForm() as loc:
+                    m_full_B = np.asarray(loc.array[B_dofs], dtype=np.float64).copy()
+                    loc.array[B_dofs] = 1.0
+                self._m_lumped.ghostUpdate(
+                    addv=PETSc.InsertMode.INSERT, mode=PETSc.ScatterMode.FORWARD
+                )
+                M_IB = None
+                M_BI = None
+                M_BB = sp.diags(m_full_B, format="csr", dtype=np.float64)
             self._inv_m_lumped = self._m_lumped.copy()
             self._inv_m_lumped.reciprocal()
             self._inv_m_lumped.ghostUpdate(
@@ -415,9 +506,44 @@ class WaveSolver:
             )
         else:
             M_form = fem.form(mass_weight * u_trial * w_test * dx)
-            self._M = fem_petsc.assemble_matrix(M_form)
-            self._M.assemble()
+            if is_dirichlet:
+                assert B_dofs is not None and I_dofs is not None
+                M_full_petsc = fem_petsc.assemble_matrix(M_form)
+                M_full_petsc.assemble()
+                try:
+                    M_csr = _petsc_mat_to_csr(M_full_petsc)
+                finally:
+                    M_full_petsc.destroy()
+                M_sym = 0.5 * (M_csr + M_csr.T)
+                M_IB = M_sym[I_dofs, :][:, B_dofs].tocsr()
+                M_BI = M_IB.T.tocsr()
+                M_BB = M_sym[B_dofs, :][:, B_dofs].tocsr()
+                self._M = fem_petsc.assemble_matrix(M_form, bcs=bcs, diag=1.0)
+                self._M.assemble()
+            else:
+                self._M = fem_petsc.assemble_matrix(M_form)
+                self._M.assemble()
             self._M_ksp = self._create_mass_ksp(self._M)
+
+        if is_dirichlet:
+            assert (
+                B_dofs is not None
+                and I_dofs is not None
+                and K_IB is not None
+                and K_BI is not None
+                and K_BB is not None
+                and M_BB is not None
+            )
+            self._dirichlet_blocks = DirichletBoundaryBlocks(
+                boundary_dofs=B_dofs,
+                interior_dofs=I_dofs,
+                K_IB=K_IB,
+                K_BI=K_BI,
+                K_BB=K_BB,
+                M_IB=M_IB,
+                M_BI=M_BI,
+                M_BB=M_BB,
+            )
 
         # RHS linear form L(w) = int F(t, x) w dx + int f(t, x) w ds
         self._t_const = fem.Constant(mesh, PETSc.ScalarType(0.0))
@@ -519,7 +645,11 @@ class WaveSolver:
             def _assemble_implicit_mat(alpha_val: float) -> PETSc.Mat:
                 assert self._alpha_const is not None
                 self._alpha_const.value = PETSc.ScalarType(alpha_val)
-                mat = fem_petsc.assemble_matrix(A_form)
+                if is_dirichlet:
+                    diag_val = 0.0 if cfg.mass_lumping else 1.0
+                    mat = fem_petsc.assemble_matrix(A_form, bcs=bcs, diag=diag_val)
+                else:
+                    mat = fem_petsc.assemble_matrix(A_form)
                 mat.assemble()
                 if cfg.mass_lumping:
                     assert self._m_lumped is not None
@@ -639,7 +769,20 @@ class WaveSolver:
         self._v_tilde.ghostUpdate(addv=PETSc.InsertMode.INSERT, mode=PETSc.ScatterMode.FORWARD)
 
         self._apply_M(self._v_tilde, self._work)
-        return float(self._u_tilde.dot(self._work).real)
+        val = float(self._u_tilde.dot(self._work).real)
+        if self._dirichlet_blocks is not None:
+            blk = self._dirichlet_blocks
+            u1_B = arr1[blk.boundary_dofs]
+            u2_B = arr2[blk.boundary_dofs]
+            if np.any(u1_B != 0.0) or np.any(u2_B != 0.0):
+                val -= float(np.dot(u1_B, u2_B))
+                val += float(np.dot(u1_B, blk.M_BB @ u2_B))
+                if blk.M_IB is not None and blk.M_BI is not None:
+                    u1_I = arr1[blk.interior_dofs]
+                    u2_I = arr2[blk.interior_dofs]
+                    val += float(np.dot(u1_I, blk.M_IB @ u2_B))
+                    val += float(np.dot(u1_B, blk.M_BI @ u2_I))
+        return val
 
     def _run_time_loop(
         self,
@@ -649,6 +792,7 @@ class WaveSolver:
         on_record: Callable[[int, float, np.ndarray], None] | None = None,
         callback: Callable[[int, float, fem.Function, fem.Function], None] | None = None,
         record_final: bool = True,
+        on_record_with_accel: Callable[[int, float, np.ndarray, np.ndarray | None], None] | None = None,
     ) -> None:
         """Execute time stepping from ``t = 0`` for ``n_steps`` steps using ``rhs_setter``."""
         assert self._K is not None
@@ -682,6 +826,10 @@ class WaveSolver:
         rec_idx = 0
         if on_record is not None:
             on_record(rec_idx, 0.0, self.u.x.array[:n_owned])
+            rec_idx += 1
+        elif on_record_with_accel is not None:
+            a0 = None if cfg.mass_lumping else self.a.x.array[:n_owned]
+            on_record_with_accel(rec_idx, 0.0, self.u.x.array[:n_owned], a0)
             rec_idx += 1
 
         method = tc.method
@@ -861,9 +1009,26 @@ class WaveSolver:
             should_record = (record_every > 0 and step % record_every == 0) or (
                 record_final and step == n_steps
             )
-            if should_record and on_record is not None:
-                on_record(rec_idx, t_next, self.u.x.array[:n_owned])
-                rec_idx += 1
+            if should_record:
+                if on_record is not None:
+                    on_record(rec_idx, t_next, self.u.x.array[:n_owned])
+                    rec_idx += 1
+                elif on_record_with_accel is not None:
+                    if cfg.mass_lumping:
+                        a_rec = None
+                    else:
+                        if method == "rk4":
+                            # Stage 4 already evaluated rhs_setter(t_next) into self._b
+                            self._K.mult(u_vec, self._Ku)
+                            self._b.copy(result=self._r)
+                            self._r.axpy(-1.0, self._Ku)
+                            if float(self._r.norm()) == 0.0:
+                                a_vec.set(0.0)
+                            else:
+                                self._apply_M_inv(self._r, a_vec)
+                        a_rec = self.a.x.array[:n_owned]
+                    on_record_with_accel(rec_idx, t_next, self.u.x.array[:n_owned], a_rec)
+                    rec_idx += 1
 
             if callback is not None:
                 self.u.x.scatter_forward()
@@ -893,6 +1058,7 @@ class WaveSolver:
         on_record: Callable[[int, float, np.ndarray], None] | None = None,
         return_final_u: bool = False,
         zero_initial_conditions: bool = True,
+        on_record_with_accel: Callable[[int, float, np.ndarray, np.ndarray | None], None] | None = None,
     ) -> np.ndarray | None:
         """Run time stepping using a pre-assembled RHS vector callable without UFL reassembly.
 
@@ -947,6 +1113,7 @@ class WaveSolver:
             on_record=on_record,
             callback=None,
             record_final=False,
+            on_record_with_accel=on_record_with_accel,
         )
 
         if return_final_u:
@@ -1012,6 +1179,7 @@ class WaveSolver:
             metadata={
                 "method": tc.method,
                 "pde_form": self.problem.pde_form,
+                "bc_type": self.problem.bc_type,
                 "order": tc.order,
                 "beta": tc.beta,
                 "gamma": tc.gamma,
@@ -1059,6 +1227,8 @@ class WaveSolver:
         self._K = None
         self._m_lumped = None
         self._inv_m_lumped = None
+        self._dirichlet_bc = None
+        self._dirichlet_blocks = None
         self._b = None
         self._r = None
         self._Ku = None

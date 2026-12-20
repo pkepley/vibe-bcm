@@ -60,6 +60,55 @@ def eval_cubic_bspline(xi: float | np.ndarray) -> float | np.ndarray:
     return out
 
 
+def eval_cubic_bspline_d2(xi: float | np.ndarray) -> float | np.ndarray:
+    """Evaluate exact second derivative ``B_3''(xi)`` (continuous piecewise linear on ``[0, 4]``)."""
+    is_scalar = np.isscalar(xi)
+    if is_scalar:
+        x = float(xi)
+        if x <= 0.0 or x >= 4.0:
+            return 0.0
+        if x < 1.0:
+            return x
+        if x < 2.0:
+            return 4.0 - 3.0 * x
+        if x < 3.0:
+            return 3.0 * x - 8.0
+        return 4.0 - x
+
+    arr = np.asarray(xi, dtype=np.float64)
+    out = np.zeros_like(arr, dtype=np.float64)
+
+    m0 = (arr > 0.0) & (arr < 1.0)
+    if np.any(m0):
+        out[m0] = arr[m0]
+
+    m1 = (arr >= 1.0) & (arr < 2.0)
+    if np.any(m1):
+        out[m1] = 4.0 - 3.0 * arr[m1]
+
+    m2 = (arr >= 2.0) & (arr < 3.0)
+    if np.any(m2):
+        out[m2] = 3.0 * arr[m2] - 8.0
+
+    m3 = (arr >= 3.0) & (arr < 4.0)
+    if np.any(m3):
+        out[m3] = 4.0 - arr[m3]
+
+    return out
+
+
+def bspline_d2(t: float | np.ndarray, dt_s: float) -> float | np.ndarray:
+    """Evaluate exact ``psi_0''(t) = (1 / dt_s^2) * B_3''(t / dt_s)`` in ``float64``."""
+    dt = float(dt_s)
+    if dt <= 0.0:
+        raise ValueError(f"dt_s must be positive, got {dt_s}")
+    inv_dt2 = 1.0 / (dt * dt)
+    if np.isscalar(t):
+        return float(eval_cubic_bspline_d2(float(t) / dt)) * inv_dt2
+    arr = np.asarray(t, dtype=np.float64)
+    return np.asarray(eval_cubic_bspline_d2(arr / dt), dtype=np.float64) * inv_dt2
+
+
 def eval_cubic_bspline_antiderivative(xi: float | np.ndarray) -> float | np.ndarray:
     """Evaluate exact ``I_3(xi) = int_0^xi B_3(u) du`` (piecewise degree-4, ``0`` for ``xi<=0``, ``1`` for ``xi>=4``)."""
     is_scalar = np.isscalar(xi)
@@ -166,6 +215,10 @@ class CubicBSplineBasis:
         """Evaluate the reference spline ``psi_0(t) = B_3(t / dt_s)``."""
         return eval_cubic_bspline(t / self.dt_s)
 
+    def eval_psi0_d2(self, t: float | np.ndarray) -> float | np.ndarray:
+        """Evaluate the analytical second derivative ``psi_0''(t)`` of the reference spline."""
+        return bspline_d2(t, self.dt_s)
+
     def eval_active(self, t: float) -> tuple[np.ndarray, np.ndarray]:
         """Return ``(indices, values)`` of the at most 4 splines nonzero at scalar time ``t``."""
         xi = float(t) / self.dt_s
@@ -178,6 +231,21 @@ class CubicBSplineBasis:
             return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64)
         idx = np.arange(i_min, i_max + 1, dtype=np.int64)
         vals = np.asarray(eval_cubic_bspline(xi - idx), dtype=np.float64)
+        mask = vals != 0.0
+        return idx[mask], vals[mask]
+
+    def eval_active_d2(self, t: float) -> tuple[np.ndarray, np.ndarray]:
+        """Return ``(indices, d2_values)`` of the at most 4 splines with nonzero ``psi_i''(t)``."""
+        xi = float(t) / self.dt_s
+        if xi <= 0.0 or xi >= float(self.n_ts + 3):
+            return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64)
+        i_min = max(0, int(math.floor(xi)) - 3)
+        i_max = min(self.n_ts - 1, int(math.floor(xi)))
+        if i_min > i_max:
+            return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64)
+        idx = np.arange(i_min, i_max + 1, dtype=np.int64)
+        inv_dt2 = 1.0 / (self.dt_s * self.dt_s)
+        vals = np.asarray(eval_cubic_bspline_d2(xi - idx), dtype=np.float64) * inv_dt2
         mask = vals != 0.0
         return idx[mask], vals[mask]
 
