@@ -290,6 +290,8 @@ def plot_alpha_selection_diagnostics(
     sel: AlphaSelectionResult,
     out_path: Path,
     tier_label: str | None = None,
+    acquisition_mode: str = "discrete_receivers",
+    trace_noise_rel: float = 0.0,
 ) -> None:
     """Plot 3-panel ground-truth-free diagnostics for principled Tikhonov alpha selection."""
     valid = np.isfinite(sel.solution_norms) & np.isfinite(sel.residual_norms)
@@ -381,12 +383,16 @@ def plot_alpha_selection_diagnostics(
         "l_curve": "L-Curve",
         "quasi_optimality": "Quasi-Optimality",
         "morozov": "Morozov Discrepancy",
+        "operator_floor": "Operator-Noise Floor",
+        "generalized_discrepancy": "Generalized Discrepancy",
     }.get(sel.method, sel.method)
     tier_suffix = f" [{tier_label}]" if tier_label else ""
+    mode_desc = "discrete receivers" if acquisition_mode == "discrete_receivers" else "exact Galerkin"
+    noise_desc = "noise-free" if trace_noise_rel == 0.0 else rf"noise $\sigma_{{\mathrm{{rel}}}}={trace_noise_rel:.1e}$"
     fig.suptitle(
-        rf"Principled $\alpha$-Selection{tier_suffix}: {method_pretty} "
-        rf"($\alpha^* = {sel.alpha:.3e}$, $\eta^* = {etas[idx_star]:.1f}$, $\hat{{m}}^* = {vols[idx_star]:.4f}$)",
-        fontsize=11.5,
+        rf"Principled $\alpha$-Selection{tier_suffix}: {method_pretty} ({mode_desc}, {noise_desc}, "
+        rf"$\alpha^* = {sel.alpha:.3e}$, $\eta^* = {etas[idx_star]:.1f}$, $\hat{{m}}^* = {vols[idx_star]:.4f}$)",
+        fontsize=11.0,
     )
     fig.tight_layout()
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -735,7 +741,13 @@ def main() -> None:
                 f"outputs/bcm_two_lenses_{'tier3_' if args.tier == 'tier3' else ''}alpha_{alpha_method}.png"
             )
             alpha_plot_path = args.output_alpha_plot if args.output_alpha_plot is not None else default_alpha_plot
-            plot_alpha_selection_diagnostics(alpha_sel, alpha_plot_path, tier_label=tier_label)
+            plot_alpha_selection_diagnostics(
+                alpha_sel,
+                alpha_plot_path,
+                tier_label=tier_label,
+                acquisition_mode=str(ds.metadata.get("acquisition_mode", args.acquisition_mode)),
+                trace_noise_rel=float(args.trace_noise_rel),
+            )
 
     assert ctrl_res.converged, f"Control solve failed to converge (rel_res={ctrl_res.rel_residual:.2e})"
     exact_area = float(np.sum(inside_grid & (U_eik <= tau_eff)) * h_grid * h_grid)
@@ -934,10 +946,12 @@ def main() -> None:
         cbar_s.set_label(r"$u^{f_\alpha}(t, x)$")
         tier_tag = f" [{tier_label}]" if tier_label else ""
         method_tag = f"{alpha_method}, " if alpha_method != "fixed" else ""
+        mode_desc = "discrete receivers" if ds.control_basis is not None else "exact Galerkin"
+        noise_desc = "noise-free" if args.trace_noise_rel == 0.0 else rf"noise $\sigma_{{\mathrm{{rel}}}}={args.trace_noise_rel:.1e}$"
         fig_s.suptitle(
-            rf"Two-Lens Variable-Speed BC Wave{tier_tag} Solving $(\tilde{{K}} + \alpha G)f_\alpha = b$ "
+            rf"Two-Lens Variable-Speed BC Wave{tier_tag} ({mode_desc}, {noise_desc}) "
             rf"({method_tag}$\alpha={alpha:.2e}$, $\hat{{m}}={ctrl_res.volume_estimate:.4f}$ vs. exact $|M_c|={exact_area:.4f}$)",
-            fontsize=11.5,
+            fontsize=11.0,
         )
         output_strip.parent.mkdir(parents=True, exist_ok=True)
         fig_s.savefig(output_strip, dpi=150, bbox_inches="tight")
@@ -999,8 +1013,8 @@ def main() -> None:
         ax_ctrl.set_xlabel("Time $t$")
         ax_ctrl.set_ylabel(r"$\bar{f}_\alpha(t)$")
         ax_ctrl.set_title(
-            rf"Boundary Control ($\hat{{m}}={ctrl_res.volume_estimate:.4f}$, exact ${exact_area:.4f}$)",
-            fontsize=9.5,
+            rf"Boundary Control ({mode_desc}, {noise_desc}, $\hat{{m}}={ctrl_res.volume_estimate:.4f}$, exact ${exact_area:.4f}$)",
+            fontsize=8.8,
         )
         ax_ctrl.grid(True, alpha=0.3)
         ax_ctrl.legend(loc="upper right", fontsize=8)

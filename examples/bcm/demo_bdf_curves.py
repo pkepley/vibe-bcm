@@ -453,8 +453,9 @@ def _run_test_scenario(
             rmse_arc = float(np.sqrt(np.mean((arc_curve[valid] - r_true[valid]) ** 2)))
             print(f"  [Check 5 Regression] Arc-length RMSE={rmse_arc:.4f} vs data-picked RMSE={rmse_tot:.4f}")
 
-        # Plot BDF curve & errors for this test
-        fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.4))
+        mode_desc = "discrete receivers" if acquisition_mode == "discrete_receivers" else "exact Galerkin"
+        noise_desc = "noise-free" if noise_level_rel == 0.0 else rf"noise $\sigma_{{\mathrm{{rel}}}}={noise_level_rel:.1e}$"
+        fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.7))
         axes[0].plot(coords_keep, r_true, "k-", lw=2.2, label="True $r_{x(y,s)}(z)$")
         axes[0].plot(coords_keep, d_ex_keep, "k--", lw=1.6, label="$d_h^{\\mathrm{exact}}$")
         styles = {1e-5: ("tab:blue", "o-"), 1e-4: ("tab:red", "s-"), 1e-3: ("tab:green", "^-")}
@@ -466,7 +467,7 @@ def _run_test_scenario(
             axes[0].plot(coords_keep, arc_curve, "x:", color="tab:purple", lw=1.5, label="Arc-length (regression)")
         axes[0].set_xlabel(xlabel)
         axes[0].set_ylabel("Boundary distance")
-        axes[0].set_title(f"{name}: Oracle-Free BDF ($s={s}, h={h}$)")
+        axes[0].set_title(f"Oracle-Free BDF ($s={s}, h={h}$)")
         axes[0].legend(fontsize=8)
         axes[0].grid(True, alpha=0.3)
 
@@ -475,10 +476,11 @@ def _run_test_scenario(
         axes[1].axhline(0.0, color="k", lw=0.8, alpha=0.5)
         axes[1].set_xlabel(xlabel)
         axes[1].set_ylabel("Error")
-        axes[1].set_title(f"{name}: Reconstruction Errors ($\\alpha=10^{{-4}}$)")
+        axes[1].set_title(rf"Reconstruction Errors ($\alpha={max(1e-4, alpha_floor):.1e}$)")
         axes[1].legend(fontsize=8)
         axes[1].grid(True, alpha=0.3)
 
+        fig.suptitle(f"{name} ({mode_desc}, {noise_desc})", fontsize=11.5)
         fig.tight_layout()
         fig_path = out_dir / f"bdf_curves_test{test_id}.png"
         fig.savefig(fig_path, dpi=150)
@@ -498,11 +500,19 @@ def _run_test_scenario(
             oracle.close()
 
 
-def _plot_overlap_diagnostics(results: list[dict[str, Any]], out_dir: Path) -> None:
+def _plot_overlap_diagnostics(
+    results: list[dict[str, Any]],
+    out_dir: Path,
+    *,
+    acquisition_mode: str = "discrete_receivers",
+    noise_level_rel: float = 0.0,
+) -> None:
     n_rows = len(results)
     if n_rows == 0:
         return
-    fig, axes = plt.subplots(n_rows, 3, figsize=(13, 3.4 * n_rows), squeeze=False)
+    mode_desc = "discrete receivers" if acquisition_mode == "discrete_receivers" else "exact Galerkin"
+    noise_desc = "noise-free" if noise_level_rel == 0.0 else rf"noise $\sigma_{{\mathrm{{rel}}}}={noise_level_rel:.1e}$"
+    fig, axes = plt.subplots(n_rows, 3, figsize=(13, 3.5 * n_rows), squeeze=False)
     for row, res in enumerate(results):
         for col in range(3):
             ax = axes[row, col]
@@ -519,6 +529,7 @@ def _plot_overlap_diagnostics(results: list[dict[str, Any]], out_dir: Path) -> N
             ax.grid(True, alpha=0.3)
             if row == 0 and col == 0:
                 ax.legend(fontsize=7.5)
+    fig.suptitle(f"Check 4: Normalized Overlap Diagnostics ({mode_desc}, {noise_desc})", fontsize=11.5)
     fig.tight_layout()
     out_path = out_dir / "bdf_overlap_diagnostics.png"
     fig.savefig(out_path, dpi=150)
@@ -567,7 +578,9 @@ def main() -> None:
         )
         for tid in args.tests
     ]
-    _plot_overlap_diagnostics(results, out_dir)
+    _plot_overlap_diagnostics(
+        results, out_dir, acquisition_mode=args.acquisition_mode, noise_level_rel=args.noise_level_rel
+    )
 
 
 if __name__ == "__main__":

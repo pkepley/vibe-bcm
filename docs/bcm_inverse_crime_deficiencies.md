@@ -1,6 +1,13 @@
 # Deficiency Finding: Idealizations, Inverse Crime, and Data Leaks in the BC / BDF Pipeline
 
-**Status:** Open · **Raised:** 2026-12-19 · **Remediation plan:** [plans/bcm/inverse_crime_todo.md](../plans/bcm/inverse_crime_todo.md)
+**Status:** Resolved (2026-12-19) · **Raised:** 2026-12-19 · **Remediation plan:** [plans/bcm/inverse_crime_todo.md](../plans/bcm/inverse_crime_todo.md)
+
+> [!NOTE]
+> **Resolution summary:** All six deficiencies (IC-1 through IC-6) have been remediated across four
+> incremental commits (`de461b2`, `aceaed9`, `54e26a5`, and the Phase 4 re-validation commit), verified
+> by **45/45 passing BC/BDF tests** (`test_bcm_*.py`, `test_bdf_oracle_free.py`, `test_bdf_validation.py`)
+> and full re-validation of Examples 1–8. Side-by-side idealized vs. realistic metrics are recorded in
+> [bcm_examples_summary.md](bcm_examples_summary.md) and [bdf_curves_implementation_note.md](bdf_curves_implementation_note.md).
 
 ## Summary
 
@@ -225,22 +232,12 @@ idealization in IC-1 together.
 - Analytic references ($\pi\tau(2-\tau)$, flat/disk BDF formulas) and the independent Fast Sweeping
   grid eikonal area reference used for evaluation only.
 
-## Required for credible results
+## Resolution Verification (2026-12-19)
 
-Treat existing metrics as idealized upper bounds until the remediation plan in
-[plans/bcm/inverse_crime_todo.md](../plans/bcm/inverse_crime_todo.md) is completed:
-
-1. **Noise & operator-aware regularization (IC-2):** Inject independent (non-symmetrized) noise on
-   $D$, report generalized spectral diagnostics on the pencil $(\tilde K_\tau, G_\tau)$, and replace
-   assumed-$\delta$ RHS Morozov with operator-noise-aware parameter selection (handling SPD across
-   nested BDF masks).
-2. **Decoupled geometric control basis & discrete receiver acquisition (IC-6, IC-1, IC-4):** Build a
-   $c$-independent geometric control basis on $\Gamma$ (serialized in `TraceDataset`), sample
-   Dirichlet traces on a discrete receiver array with boundary quadrature ($C_{\text{rec}} \ne C_{\text{src}}$),
-   and drop exact integer time substeps via causal cubic interpolation.
-3. **Oracle-free BDF & independent references (IC-3, IC-5, IC-1 replay):** Recover
-   $\hat d|_{\Gamma \times \Gamma}$ from recorded traces for BDF profiles and brackets, remove all
-   oracle access from the BC path (enforced by test), and compute exact BDF ceilings and Examples 2–6
-   wave-steering replays $u^{f_\alpha}(T)$ on an independent finer mesh.
-4. **Re-validation & docs:** Re-run Examples 1–8 on noisy, independently acquired data and tabulate
-   idealized vs. realistic metrics side by side.
+| ID | Remediation Implemented | Verified By |
+| :--- | :--- | :--- |
+| **IC-1** | Default `acquisition_mode="discrete_receivers"` (`C_rec = Q @ E != C_src`), causal cubic resampling for non-commensurate `dt_fem`, independent finer meshes for Examples 2–6 wave replays; `exact_galerkin` kept as explicit code-verification option | `tests/test_bcm_geometric_acquisition.py`, Examples 1–6 re-runs |
+| **IC-2** | Non-symmetrized `inject_trace_noise` (including `0.0` noise-free mode), generalized pencil $(\tilde K_\tau, G_\tau)$ diagnostics, ground-truth-free antisymmetric $\delta_{\text{op}}$, `operator_floor` / `generalized_discrepancy` / floored L-curve & quasi-optimality, Cauchy-interlacing-safe full-mask SPD floors | `tests/test_bcm_noise_and_alpha.py`, noise sweeps in Examples 1, 2, 3, 5, 6, 7, 8 |
+| **IC-3** | Self-calibrated first-arrival picker (`src/bcm/bdf/first_arrival.py`), hard `ValueError` guard blocking `TravelTimeOracle` in `BCVolumeEstimator` BDF paths, conservative data-driven bracketing, removal of `oracle=` and `oracle.true_bdf` pre-filtering from all BC-data BDF paths | `tests/test_bdf_oracle_free.py` (3/3), `tests/test_bdf_validation.py` (8/8), Examples 7–8 |
+| **IC-4 / IC-6** | Pure NumPy/SciPy `GeometricBoundaryBasis` on analytical `BoundaryCurve`s serialized in `TraceDataset` (split `data_provenance` / `inversion_discretization` metadata); inversion scripts no longer rebuild a $c$-dependent DOLFINx mesh | `test_c_invariance_of_control_basis_ic6` in `tests/test_bcm_geometric_acquisition.py` |
+| **IC-5** | Independent finer `h_scale=0.028` curved P2 mesh for the two-lens `FEniCSxEikonalOracle` reference ceiling (and `h_scale=0.06` for Test 3) | `demo_bdf_two_lenses.py`, `tests/test_bdf_oracle_free.py` |

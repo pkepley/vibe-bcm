@@ -463,6 +463,9 @@ def _plot_alpha_selection_comparison(
     s_ref: float,
     alpha_method: str,
     out_path: Path,
+    *,
+    acquisition_mode: str = "discrete_receivers",
+    trace_noise_rel: float = 0.0,
 ) -> None:
     """Plot side-by-side auto alpha-selection diagnostics for Baseline vs. Tier 3."""
     fig, axes = plt.subplots(1, 3, figsize=(16.0, 4.6), dpi=150)
@@ -526,9 +529,11 @@ def _plot_alpha_selection_comparison(
     axes[2].grid(True, which="both", alpha=0.28)
     axes[2].legend(fontsize=8.5)
 
+    mode_desc = "discrete receivers" if acquisition_mode == "discrete_receivers" else "exact Galerkin"
+    noise_desc = "noise-free" if trace_noise_rel == 0.0 else rf"noise $\sigma_{{\mathrm{{rel}}}}={trace_noise_rel:.1e}$"
     fig.suptitle(
-        rf"Two-Lens Disk Automatic $\alpha$-Selection Comparison (method={alpha_method!r}, slab depth $s={s_ref:.2f}$)",
-        fontsize=12,
+        rf"Two-Lens Disk Automatic $\alpha$-Selection ({mode_desc}, {noise_desc}, method={alpha_method!r}, slab $s={s_ref:.2f}$)",
+        fontsize=11.5,
     )
     fig.tight_layout()
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -543,6 +548,9 @@ def _plot_tier_bdf_comparison(
     h_cap: float,
     alpha_method: str,
     out_path: Path,
+    *,
+    acquisition_mode: str = "discrete_receivers",
+    trace_noise_rel: float = 0.0,
 ) -> None:
     """Plot Baseline vs. Tier 3 BDF curves, errors, and overlap curves across target depths."""
     n_rows = len(depth_records)
@@ -650,9 +658,11 @@ def _plot_tier_bdf_comparison(
         ax.grid(True, alpha=0.3)
         ax.legend(fontsize=8.0)
 
+    mode_desc = "discrete receivers" if acquisition_mode == "discrete_receivers" else "exact Galerkin"
+    noise_desc = "noise-free" if trace_noise_rel == 0.0 else rf"noise $\sigma_{{\mathrm{{rel}}}}={trace_noise_rel:.1e}$"
     fig.suptitle(
-        rf"Two-Lens Curved Disk BDF: Baseline vs. Tier 3 with Automatic $\alpha$-Selection ({alpha_method})",
-        fontsize=12.5,
+        rf"Two-Lens Curved Disk Oracle-Free BDF: Baseline vs. Tier 3 ({mode_desc}, {noise_desc}, auto $\alpha$: {alpha_method})",
+        fontsize=12.0,
     )
     fig.tight_layout()
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -667,6 +677,9 @@ def _plot_polar_bdf_comparison(
     h_cap: float,
     alpha_method: str,
     out_path: Path,
+    *,
+    acquisition_mode: str = "discrete_receivers",
+    trace_noise_rel: float = 0.0,
 ) -> None:
     """Plot Baseline vs. Tier 3 BDF curves in polar coordinates (angle theta_z, radius d(theta_z))."""
     n_cols = len(depth_records)
@@ -727,9 +740,11 @@ def _plot_polar_bdf_comparison(
         )
         ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.06), ncol=2, fontsize=8.0, framealpha=0.92)
 
+    mode_desc = "discrete receivers" if acquisition_mode == "discrete_receivers" else "exact Galerkin"
+    noise_desc = "noise-free" if trace_noise_rel == 0.0 else rf"noise $\sigma_{{\mathrm{{rel}}}}={trace_noise_rel:.1e}$"
     fig.suptitle(
-        rf"Two-Lens Curved Disk BDF in Polar Coordinates (Auto $\alpha$: {alpha_method})",
-        fontsize=12.5,
+        rf"Two-Lens Curved Disk Oracle-Free BDF in Polar Coordinates ({mode_desc}, {noise_desc}, auto $\alpha$: {alpha_method})",
+        fontsize=12.0,
         y=1.02,
     )
     fig.tight_layout()
@@ -745,12 +760,17 @@ def _save_depth_records_npz(
     h_cap: float,
     alpha_method: str,
     path: Path,
+    *,
+    acquisition_mode: str = "discrete_receivers",
+    trace_noise_rel: float = 0.0,
 ) -> None:
     payload: dict[str, Any] = {
         "n_depths": np.int64(len(depth_records)),
         "theta_y": np.float64(theta_y),
         "h_cap": np.float64(h_cap),
         "alpha_method": np.array(alpha_method),
+        "acquisition_mode": np.array(acquisition_mode),
+        "trace_noise_rel": np.float64(trace_noise_rel),
     }
     for i, rec in enumerate(depth_records):
         p = f"d{i}_"
@@ -777,7 +797,7 @@ def _save_depth_records_npz(
     print(f"Saved cached BDF results: {path}", flush=True)
 
 
-def _load_depth_records_npz(path: Path) -> tuple[list[dict[str, Any]], float, float, str]:
+def _load_depth_records_npz(path: Path) -> tuple[list[dict[str, Any]], float, float, str, str, float]:
     from types import SimpleNamespace
 
     with np.load(path, allow_pickle=False) as d:
@@ -785,6 +805,8 @@ def _load_depth_records_npz(path: Path) -> tuple[list[dict[str, Any]], float, fl
         theta_y = float(d["theta_y"])
         h_cap = float(d["h_cap"])
         alpha_method = str(d["alpha_method"])
+        acquisition_mode = str(d["acquisition_mode"]) if "acquisition_mode" in d else "exact_galerkin"
+        trace_noise_rel = float(d["trace_noise_rel"]) if "trace_noise_rel" in d else 0.0
         records: list[dict[str, Any]] = []
         for i in range(n_depths):
             p = f"d{i}_"
@@ -817,7 +839,7 @@ def _load_depth_records_npz(path: Path) -> tuple[list[dict[str, Any]], float, fl
                     "tiers": tiers_dict,
                 }
             )
-    return records, theta_y, h_cap, alpha_method
+    return records, theta_y, h_cap, alpha_method, acquisition_mode, trace_noise_rel
 
 
 def main() -> None:
@@ -877,13 +899,15 @@ def main() -> None:
     )
 
     if args.plot_only:
-        depth_records, theta_y, h_cap, alpha_method = _load_depth_records_npz(results_npz)
+        depth_records, theta_y, h_cap, alpha_method, acq_mode_saved, noise_saved = _load_depth_records_npz(results_npz)
         _plot_tier_bdf_comparison(
             depth_records,
             theta_y=theta_y,
             h_cap=h_cap,
             alpha_method=alpha_method,
             out_path=out_dir / "bdf_two_lenses_tier_comparison.png",
+            acquisition_mode=acq_mode_saved,
+            trace_noise_rel=noise_saved,
         )
         _plot_polar_bdf_comparison(
             depth_records,
@@ -891,6 +915,8 @@ def main() -> None:
             h_cap=h_cap,
             alpha_method=alpha_method,
             out_path=out_dir / "bdf_two_lenses_polar.png",
+            acquisition_mode=acq_mode_saved,
+            trace_noise_rel=noise_saved,
         )
         return
 
@@ -1079,6 +1105,8 @@ def main() -> None:
                     s_ref=s_val,
                     alpha_method=args.alpha_method,
                     out_path=out_dir / "bdf_two_lenses_alpha_selection.png",
+                    acquisition_mode=args.acquisition_mode,
+                    trace_noise_rel=args.trace_noise_rel,
                 )
 
             depth_records.append(
@@ -1100,6 +1128,8 @@ def main() -> None:
         h_cap=float(args.h),
         alpha_method=args.alpha_method,
         path=results_npz,
+        acquisition_mode=args.acquisition_mode,
+        trace_noise_rel=args.trace_noise_rel,
     )
     _plot_tier_bdf_comparison(
         depth_records,
@@ -1107,6 +1137,8 @@ def main() -> None:
         h_cap=float(args.h),
         alpha_method=args.alpha_method,
         out_path=out_dir / "bdf_two_lenses_tier_comparison.png",
+        acquisition_mode=args.acquisition_mode,
+        trace_noise_rel=args.trace_noise_rel,
     )
     _plot_polar_bdf_comparison(
         depth_records,
@@ -1114,6 +1146,8 @@ def main() -> None:
         h_cap=float(args.h),
         alpha_method=args.alpha_method,
         out_path=out_dir / "bdf_two_lenses_polar.png",
+        acquisition_mode=args.acquisition_mode,
+        trace_noise_rel=args.trace_noise_rel,
     )
 
     print("\n" + "=" * 78)

@@ -509,10 +509,12 @@ def main() -> None:
         cbar_s = fig_s.colorbar(tpc, ax=axes_s, fraction=0.018, pad=0.02)
         cbar_s.set_label(r"$u^{f_\alpha}(t, x)$")
         gamma_desc = r"$\Gamma$ = quarter-circle arc" if is_arc else r"$\Gamma = \partial\Omega$"
+        mode_desc = "discrete receivers" if ds.control_basis is not None else "exact Galerkin"
+        noise_desc = "noise-free" if args.noise_level_rel == 0.0 else rf"noise $\sigma_{{\mathrm{{rel}}}}={args.noise_level_rel:.1e}$"
         fig_s.suptitle(
             rf"Boundary Control Wave Solving $(\tilde{{K}} + \alpha G)f_\alpha = b$ "
-            rf"({gamma_desc}, $\alpha={args.alpha:.0e}$, $\hat{{m}}={ctrl_res.volume_estimate:.4f}$ vs. exact ${exact_area:.4f}$)",
-            fontsize=11.5,
+            rf"({gamma_desc}, {mode_desc}, {noise_desc}, $\alpha={alpha_use:.2e}$, $\hat{{m}}={ctrl_res.volume_estimate:.4f}$ vs. exact ${exact_area:.4f}$)",
+            fontsize=11.0,
         )
         args.output_strip.parent.mkdir(parents=True, exist_ok=True)
         fig_s.savefig(args.output_strip, dpi=150, bbox_inches="tight")
@@ -569,8 +571,8 @@ def main() -> None:
         ax_ctrl.set_xlabel("Time $t$")
         ax_ctrl.set_ylabel(r"$\bar{f}_\alpha(t)$")
         ax_ctrl.set_title(
-            rf"Boundary Control ($\alpha={args.alpha:.0e}$, $\hat{{m}}={ctrl_res.volume_estimate:.4f}$)",
-            fontsize=10,
+            rf"Boundary Control ({mode_desc}, {noise_desc}, $\alpha={alpha_use:.2e}$, $\hat{{m}}={ctrl_res.volume_estimate:.4f}$)",
+            fontsize=9.2,
         )
         ax_ctrl.grid(True, alpha=0.3)
         ax_ctrl.legend(loc="upper right", fontsize=8)

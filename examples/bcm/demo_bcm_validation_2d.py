@@ -337,6 +337,7 @@ def main() -> None:
     ax.grid(True, alpha=0.3)
     ax.legend(fontsize=8)
 
+    fig.suptitle("Code Verification Diagnostics (exact Galerkin, noise-free)", fontsize=11.5)
     fig.tight_layout()
     diag_path = out_dir / "bcm_validation_diagnostics.png"
     fig.savefig(diag_path, dpi=150)
@@ -368,6 +369,7 @@ def main() -> None:
     ax.grid(True, alpha=0.3)
     ax.legend(fontsize=8)
 
+    fig.suptitle("Curved Unit Disk Volume Recovery (exact Galerkin, noise-free)", fontsize=11.5)
     fig.tight_layout()
     vol_path = out_dir / "bcm_disk_volume_recovery.png"
     fig.savefig(vol_path, dpi=150)
@@ -401,6 +403,7 @@ def main() -> None:
     assert ds_disc.control_basis is not None
     G_disc = build_spacetime_gram(basis.gram_matrix(), ds_disc.control_basis.G_x)
     b_disc = build_volume_rhs(basis, ds_disc.control_basis.b_x)
+    disc_vols: dict[float, tuple[np.ndarray, float]] = {}
     for noise_lvl in (0.0, 1e-3, 1e-2):
         D_use = inject_trace_noise(ds_disc.D, noise_lvl, seed=0).D_noisy
         rec_n = check_discrete_reciprocity(D_use)
@@ -420,6 +423,7 @@ def main() -> None:
             alpha=alpha_use,
             solver="direct",
         )
+        disc_vols[noise_lvl] = (vols_d, alpha_use)
         rel_full = abs(vols_d[-1] - math.pi) / math.pi
         max_rel_d = float(np.max(np.abs(vols_d - exact_vols) / exact_vols))
         print(
@@ -427,6 +431,31 @@ def main() -> None:
             f"gen_lmin={spec_g.lambda_min:.2e}, delta_op={est_op.delta_op:.2e} | "
             f"alpha={alpha_use:.2e} -> full_err={100*rel_full:.2f}%, max_curve_err={100*max_rel_d:.2f}%"
         )
+
+    # --- Plot 3: Discrete-Receiver Noise Sweep Volume Recovery ---
+    fig_n, axes_n = plt.subplots(1, 2, figsize=(12.0, 4.7))
+    axes_n[0].plot(tau_grid, exact_vols, "k-", linewidth=2.2, label=r"Exact $\pi\tau(2-\tau)$")
+    for noise_lvl, (vols_d, alpha_use) in disc_vols.items():
+        n_lbl = "noise-free" if noise_lvl == 0.0 else rf"$\sigma_{{\mathrm{{rel}}}}={noise_lvl:.0e}$"
+        axes_n[0].plot(tau_grid, vols_d, "o-", markersize=4, label=rf"{n_lbl} ($\alpha={alpha_use:.1e}$)")
+        rel_d = np.abs(vols_d - exact_vols) / exact_vols
+        axes_n[1].semilogy(tau_grid, rel_d, "o-", markersize=4, label=rf"{n_lbl} ($\alpha={alpha_use:.1e}$)")
+    axes_n[0].set_xlabel(r"Travel time $\tau$")
+    axes_n[0].set_ylabel(r"Euclidean Area $m(\tau)$")
+    axes_n[0].set_title("Volume Recovery Across Noise Levels")
+    axes_n[0].grid(True, alpha=0.3)
+    axes_n[0].legend(fontsize=8)
+    axes_n[1].set_xlabel(r"Travel time $\tau$")
+    axes_n[1].set_ylabel("Relative Volume Error")
+    axes_n[1].set_title("Relative Volume Error Across Noise Levels")
+    axes_n[1].grid(True, alpha=0.3)
+    axes_n[1].legend(fontsize=8)
+    fig_n.suptitle("Discrete-Receiver Volume Recovery & Noise Sweep (non-commensurate $\\Delta t_{\\mathrm{fem}}$)", fontsize=11.5)
+    fig_n.tight_layout()
+    noise_plot_path = out_dir / "bcm_disk_discrete_noise_sweep.png"
+    fig_n.savefig(noise_plot_path, dpi=150)
+    plt.close(fig_n)
+    print(f"  Saved discrete-receiver noise-sweep plot: {noise_plot_path}")
 
 
 if __name__ == "__main__":

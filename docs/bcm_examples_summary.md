@@ -2,8 +2,16 @@
 
 A quantitative summary of the Boundary Control (BC) validation benchmarks and wave-steering animations run with [`src/bcm/`](../src/bcm/) and [`src/wave_solver/`](../src/wave_solver/) on curved isoparametric 2D P2 domains.
 
-> [!WARNING]
-> **Open deficiency (inverse crime).** These results use noise-free synthetic data generated on the same discretization as the inversion. They should be read as same-discretization upper bounds. See [bcm_inverse_crime_deficiencies.md](bcm_inverse_crime_deficiencies.md) and the remediation plan [plans/bcm/inverse_crime_todo.md](../plans/bcm/inverse_crime_todo.md).
+> [!NOTE]
+> **Inverse-crime remediation completed (2026-12-19).** The original tables below document the
+> initial **exact-Galerkin, noise-free** baseline (now retained as an explicit
+> `--acquisition-mode exact_galerkin` code-verification option). All demos now default to
+> mesh-independent **discrete receiver acquisition** (`--acquisition-mode discrete_receivers`)
+> with a $c$-independent `GeometricBoundaryBasis`, non-commensurate $\Delta t_{\text{fem}}$,
+> configurable noise (`--noise-level-rel` / `--trace-noise-rel`, including `0.0` noise-free),
+> oracle-free first-arrival BDF estimation, and independent finer meshes for wave replays and
+> eikonal ceilings. See the side-by-side comparison below and
+> [bcm_inverse_crime_deficiencies.md](bcm_inverse_crime_deficiencies.md).
 
 All experiments were executed in `float64` precision on an **AMD Ryzen 9 3950X (16 physical cores / 32 threads, 62 GiB RAM)** using single-core subprocess workers (`OMP_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`) for trace recording and the 4th-order energy-conserving `suzuki4` time integrator (except where explicitly comparing integrators).
 
@@ -29,7 +37,9 @@ All experiments were executed in `float64` precision on an **AMD Ryzen 9 3950X (
 - **Script**: [`examples/bcm/demo_bcm_validation_2d.py`](../examples/bcm/demo_bcm_validation_2d.py) (`pixi run demo-bcm`)
 - **Purpose**: Execute all three mandatory validation checks from Section 7 of [boundary_control_solver_specification_fenicsx.md](../plans/bcm/boundary_control_solver_specification_fenicsx.md), verify independent coarser curved boundary mesh projection and matrix-free FFT equivalence, benchmark time integrators on the Blagoveshchenskii identity, and recover the Euclidean area curve $m(\tau) = \pi\tau(2 - \tau)$ on the unit disk.
 
-### Validation Metrics
+### Validation Metrics (Code Verification Only — Exact Galerkin Mode)
+
+> These checks verify the discrete forward recording and $\tilde K$ assembly (`--acquisition-mode exact_galerkin`); they are **code verification**, not validation of inversion accuracy on independent or noisy data.
 
 | Configuration | $N_{x,s} \times N_{t,s} = N$ | Discrete Reciprocity | Blagoveshchenskii Rel. Err | $\|M - M^T\|_F / \|M\|_F$ | $\lambda_{\min}(\tilde{K})$ |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -175,12 +185,33 @@ Full technical derivation and numerical design notes are documented in [bdf_curv
 
 ---
 
+## Re-Validation: Idealized Upper Bounds vs. Discrete-Receiver, Noisy, Oracle-Free Pipeline
+
+All demos were re-run under the new default pipeline (`--acquisition-mode discrete_receivers`, $c$-independent `GeometricBoundaryBasis`, $2\times$ uniform discrete receiver array with composite trapezoidal quadrature, irrational/non-commensurate $\Delta t_{\text{fem}} = 0.83\,\Delta t_r$ with causal cubic spline resampling, generalized $(\tilde K_\tau, G_\tau)$ diagnostics, operator-noise-aware $\alpha$-selection, oracle-free first-arrival BDF, and independent finer reference meshes for wave replays and eikonal ceilings). Every generated plot now displays the acquisition mode and noise level (`noise-free` or $\sigma_{\mathrm{rel}}$) in its title.
+
+| Example | Old: Exact Galerkin, Noiseless, Oracle BDF | New: Discrete Receivers, Noise-Free / `1e-3` Noise, Oracle-Free BDF | Diagnostics (`asym`, `gen λ_min`, `δ_op`, `α*`) |
+| :--- | :--- | :--- | :--- |
+| **1** Disk volume curve & noise sweep | Exact Galerkin verification (`recip 7.56e-14`, `Blag 6.00e-8`) | Full-disk err **`0.07%`** (`0`, `1e-3` noise) / **`0.10%`** (`1e-2` noise); curve max err `28.7%–30.5%` | `asym 9.49e-4→1.97e-3`, `gen λ_min -1.50e-4→-5.67e-4`, `α = 5.60e-4→8.51e-4` |
+| **2** Full-disk control wave | $\hat m=3.1416$ (`0.0011%`), $u(T)\in[0.999,1.001]$ (same mesh) | $\hat m=3.1398$ (**`0.057%`** err, `0` & `1e-3` noise); independent finer replay $u(T)\in[0.979,1.020]$ | `asym 9.64e-4`, `gen λ_min -1.46e-4`, `δ_op 4.67e-4`, `α = 5.60e-4` |
+| **3** Quarter-arc Baseline | $\hat m=2.2591$ (`6.24%` err, $\alpha=10^{-5}$) | $\hat m=2.0958$ (`13.02%` err at `1e-3` noise; `13.03%` noise-free); independent replay $u(T)\in[-0.25,1.58]$ | `asym 4.35e-3`, `gen λ_min -1.40e-4`, `δ_op 1.71e-3`, `α = 2.05e-3` |
+| **5** Two-lens Baseline (P2, `2x` trap.) | $\hat m=2.2359$ (`3.52%` err, $\alpha=10^{-6}$) | `operator_floor`: $\hat m=1.9998$ (`13.70%` at `1e-3` noise; `13.74%` at `1e-2`); floored L-curve (`0` noise): `16.49%`; independent finer replay ($N_{\text{fem}}=8{,}838$) $u(T)\in[-0.08,1.59]$ | `asym 6.39e-2`, `gen λ_min -2.00e-3`, `δ_op 5.54e-3`, `α* = 5.82e-3` |
+| **6** Two-lens Tier 3 (P2, `2x` trap.) | $\hat m=2.2633$ (`2.42%` err, $\alpha=10^{-7}$) | `operator_floor` (`1e-3` noise): $\hat m=2.0800$ (**`10.33%`** err); independent finer replay ($N_{\text{fem}}=16{,}526$) $u(T)\in[-0.09,1.74]$ | `asym 6.52e-2`, `gen λ_min -2.11e-3`, `δ_op 4.51e-3`, `α* = 4.73e-3` |
+| **7** BDF suite (Tests 1–3, P1, `2x` trap.) | Oracle-assisted Test 1: pure BC `0.0172`, total `0.0252` | **Oracle-free (`1e-3` noise)**: Test 1 `0.0170` / **`0.0271`**, Test 2 `0.0156` / **`0.0268`**, Test 3 `0.0178` / **`0.0281`** (nearly identical at `0` noise) | `asym 1.7–2.3e-3`, `gen λ_min -7.4e-5 to -1.4e-4`, `α = 1.1–2.0e-4` |
+| **8** Two-lens BDF (P2, `2x` trap., `1e-3` noise) | Oracle-assisted (`α ~ 1e-8–2e-7`): Baseline `0.0160`/`0.0171`, Tier 3 `0.0087`/`0.0131` | **Oracle-free + independent finer eikonal (`h=0.028`)**: Baseline `0.0668`/`0.0953` (total `0.0783`/`0.1096`), Tier 3 `0.0698`/`0.1020` (total `0.0812`/`0.1161`) | P2 `2x`-trapezoidal quadrature floor `asym 6.4–6.5e-2`, `α* = 5.82e-3` / `4.73e-3` |
+
+### Key Remediation Insights
+- **P1 vs. P2 boundary quadrature floor:** On P1 geometric controls with $2\times$ uniform discrete receivers (Examples 1, 2, 7), boundary quadrature asymmetry stays at `~1–2e-3`, giving generalized SPD floors $\alpha \sim 1\text{–}5\times 10^{-4}$ and oracle-free BDF RMSEs (`0.027–0.028`) right alongside the original oracle-assisted ceiling. On P2 quadratic controls with $2\times$ unaligned trapezoidal receivers (Examples 5, 6, 8), trapezoidal error on the quadratic midpoint bubble creates a `~6.4%` asymmetry floor ($\alpha \sim 5\times 10^{-3}$), demonstrating directly why higher-order controls benefit from denser receiver arrays (`--receiver-oversampling 4.0`) or P1 controls when resolving thin ($h = 0.04$) wave caps.
+- **Noise-free option preserved:** Every demo supports `--noise-level-rel 0.0` / `--trace-noise-rel 0.0` (noise-free discrete receivers) alongside arbitrary positive noise levels, and `--acquisition-mode exact_galerkin` remains available for code verification.
+
+---
+
 ## Generated Artifacts Reference (`outputs/`)
 
 | File | Description | Source Example |
 | :--- | :--- | :--- |
 | `outputs/bcm_validation_diagnostics.png` | 3-panel plot: discrete reciprocity, integrator Blagoveshchenskii errors, $\tilde{K}$ spectrum | Example 1 (`demo-bcm`) |
-| `outputs/bcm_disk_volume_recovery.png` | Recovered Euclidean area $\hat{m}(\tau)$ vs. exact $\pi\tau(2-\tau)$ (direct & 2× coarse) | Example 1 (`demo-bcm`) |
+| `outputs/bcm_disk_volume_recovery.png` | Recovered Euclidean area $\hat{m}(\tau)$ vs. exact $\pi\tau(2-\tau)$ (exact Galerkin verification) | Example 1 (`demo-bcm`) |
+| `outputs/bcm_disk_discrete_noise_sweep.png` | Discrete-receiver volume recovery & relative error across noise levels $\{0, 10^{-3}, 10^{-2}\}$ | Example 1 (`demo-bcm`) |
 | `outputs/bcm_disk_traces.h5` | Archived full-circle curved P2 disk traces (`45×45×577`, `9.44 MB`) | Examples 1 & 2 |
 | `outputs/bcm_control_wave_disk.gif` | Animated wave $u^{f_\alpha}(t, x)$ steering the full disk to $u \equiv 1$ (`115` frames) | Example 2 (`demo-bcm-gif`) |
 | `outputs/bcm_control_wave_snapshots.png` | 6-frame static strip of the full-disk control wave | Example 2 (`demo-bcm-gif`) |

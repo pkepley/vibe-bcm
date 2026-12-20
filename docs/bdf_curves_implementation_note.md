@@ -2,8 +2,14 @@
 
 This note summarizes what was implemented for [plans/bcm/bdf_curves.md](../plans/bcm/bdf_curves.md), how each component integrates with the existing Boundary Control (BC) solver in `src/bcm/`, and the key mathematical and numerical findings that shaped the final design.
 
-> [!WARNING]
-> **Open deficiency (inverse crime, critical).** The BC-data BDF path currently gets its cap profiles and root-finding brackets from a travel-time oracle built from the true $c$ (IC-3). The reported BDF accuracies are therefore not data-driven. See [bcm_inverse_crime_deficiencies.md](bcm_inverse_crime_deficiencies.md) and [plans/bcm/inverse_crime_todo.md](../plans/bcm/inverse_crime_todo.md).
+> [!NOTE]
+> **Inverse-crime remediation completed (2026-12-19).** The BC-data BDF pipeline now defaults to
+> mesh-independent discrete receiver acquisition (`GeometricBoundaryBasis`, non-commensurate
+> $\Delta t_{\text{fem}}$), recovers $\hat d|_{\Gamma \times \Gamma}$ directly from recorded traces
+> via [first_arrival.py](../src/bcm/bdf/first_arrival.py), enforces a hard guard rejecting
+> `TravelTimeOracle` in BC-data calls (IC-3), and uses independent finer meshes for eikonal
+> evaluation ceilings (IC-5). See the oracle-free re-validation results in Section 3.3 and
+> [bcm_inverse_crime_deficiencies.md](bcm_inverse_crime_deficiencies.md).
 
 ---
 
@@ -34,7 +40,8 @@ This note summarizes what was implemented for [plans/bcm/bdf_curves.md](../plans
 ### 1.3 BDF Reconstruction Pipeline (`src/bcm/bdf/`)
 - **[tau_profiles.py](../src/bcm/bdf/tau_profiles.py)**: `TauProfile` (clamped to $[0, T]$, compatible with FEniCSx `(3, M)` coordinates and carrying Lemma 7 slab/peak metadata), `BoundaryDistanceLookup` (unifying continuous oracles and injectable discrete `BoundaryDistanceProvider` matrices via piecewise-linear interpolation along $\Gamma$), and `make_tau_cone`, `make_tau_slab`, `make_tau_cap`, `make_tau_union_caps`.
 - **[wave_cap_volume.py](../src/bcm/bdf/wave_cap_volume.py)**: `VolumeCache` (keyed by `(s, alpha)` for slabs and `(y, s, h, alpha)` for source caps, asserting $V_y > 0$), `compute_cap_volume`, and `compute_intersection_volume` (Lemma 7 inclusion-exclusion requiring only 2 volume solves per trial $r$).
-- **[distance_estimator.py](../src/bcm/bdf/distance_estimator.py)**: `estimate_single_distance` (triangle-inequality bracketing, out-of-horizon detection, bisection and `coarse_then_bisect` modes), `compute_boundary_distance_curve`, and `compute_overlap_curve` with Pool Adjacent Violators Algorithm (PAVA) isotonic regression for Check 4 diagnostics.
+- **[first_arrival.py](../src/bcm/bdf/first_arrival.py)**: Self-calibrated first-positive-peak arrival picker (`pick_boundary_distances_from_traces`, `make_first_arrival_provider`) extracting symmetric boundary-to-boundary travel times $\hat d|_{\Gamma \times \Gamma}$ directly from recorded traces (preferring point-sampled `U_rec`), excluding overlapping spatial basis supports ($G_x[k,j] \ne 0$) and enforcing Floyd–Warshall triangle-inequality closure.
+- **[distance_estimator.py](../src/bcm/bdf/distance_estimator.py)**: `estimate_single_distance` (with hard IC-3 guard rejecting `TravelTimeOracle` on `BCVolumeEstimator` unless explicitly overridden for metric ablations, conservative data-driven bracketing with symmetric upper/lower widening, out-of-horizon detection, bisection and `coarse_then_bisect` modes), `compute_boundary_distance_curve`, and `compute_overlap_curve` with Pool Adjacent Violators Algorithm (PAVA) isotonic regression for Check 4 diagnostics.
 
 ### 1.4 Tests, Demo & Tasks
 - **[tests/test_fenicsx_eikonal.py](../tests/test_fenicsx_eikonal.py)**: Check 0 (SNES convergence & $\varepsilon$-stability, $D_\Gamma$ symmetry/caching/parallelism, analytical & disk wave-cap volume agreement, backend swappability) and Check 1 (Tests 1–2 analytical BDF, Test 3 cut-locus agreement, mesh convergence, symmetry breaking, and ray-exit error).
@@ -106,5 +113,18 @@ This note summarizes what was implemented for [plans/bcm/bdf_curves.md](../plans
      - The curve pinches closest to the origin at $\theta_z = 45^\circ$ (minimum distance $d(45^\circ) = s$ directly along the normal geodesic to $y$) and sweeps outward toward larger radii near $0^\circ$ and $90^\circ$.
      - Comparing against the dotted gray **homogeneous $c \equiv 1$** reference (which is symmetric about $45^\circ$), the heterogeneous two-lens BDF visibly **pulls inward** near $90^\circ$ (shorter travel times accelerated through the fast lens) while staying pushed outward near $0^\circ$ (slower propagation near the slow lens).
      - Both Baseline (blue circles) and Tier 3 (red squares) track the exact-volume ceiling $d_h^{\text{exact}}$ (dashed black) and true geodesic curve $r_{x(y,s)}$ (solid black), with Tier 3 hugging $d_h^{\text{exact}}$ markedly more tightly across the full $90^\circ$ sector.
-5. `outputs/bdf_two_lenses_results.npz`: Cached arrays (`thetas`, `r_true`, `r_homog`, `d_exact`, Baseline & Tier 3 `d_hat`, `alpha*`, RMSEs, and overlap curves) so `--plot-only` regenerates both Cartesian and polar plots in `< 1s`.
+5. `outputs/bdf_two_lenses_results.npz`: Cached arrays (`thetas`, `r_true`, `r_homog`, `d_exact`, Baseline & Tier 3 `d_hat`, `alpha*`, RMSEs, overlap curves, `acquisition_mode`, and `trace_noise_rel`) so `--plot-only` regenerates both Cartesian and polar plots with accurate mode/noise labels in `< 1s`.
+
+### 3.3 Oracle-Free Discrete-Receiver Re-Validation Results (2026-12-19)
+
+All BDF tests (`tests/test_bdf_oracle_free.py` 3/3, `tests/test_bdf_validation.py` 8/8) and demos were re-validated under default `--acquisition-mode discrete_receivers` (non-commensurate $\Delta t_{\text{fem}} = 0.83\,\Delta t_r$, $c$-independent `GeometricBoundaryBasis`, data-picked $\hat d|_{\Gamma \times \Gamma}$, and independent finer eikonal meshes for evaluation only):
+
+- **Example 7 (`demo_bdf_curves.py`, P1 geometric basis, $2\times$ discrete receivers, `1e-3` trace noise):**
+  - Test 1 (flat, $N_{x,s}=95$, $\alpha=1.1\times 10^{-4}$): pure BC RMSE `0.0170` (`max=0.0377`), total RMSE **`0.0271`** (`0.0270` noise-free).
+  - Test 2 (curved disk $c\equiv 1$, $N_{x,s}=121$, $\alpha=2.0\times 10^{-4}$): pure BC RMSE `0.0156` (`max=0.0312`), total RMSE **`0.0268`** (`0.0266` noise-free).
+  - Test 3 (heterogeneous disk, $N_{x,s}=121$, $\alpha=2.0\times 10^{-4}$): pure BC RMSE `0.0178` (`max=0.0364`), total RMSE **`0.0281`** (`0.0281` noise-free).
+- **Example 8 (`demo_bdf_two_lenses.py`, P2 geometric basis, $2\times$ trapezoidal receivers, `1e-3` trace noise, `operator_floor`, independent `h_scale=0.028` eikonal ceiling):**
+  - $s=0.30$: Baseline ($\alpha^*=5.82\times 10^{-3}$) pure BC RMSE `0.0668` / total `0.0783`; Tier 3 ($\alpha^*=4.73\times 10^{-3}$) pure BC RMSE `0.0698` / total `0.0812`.
+  - $s=0.50$: Baseline pure BC RMSE `0.0953` / total `0.1096`; Tier 3 pure BC RMSE `0.1020` / total `0.1161`.
+  - The higher error compared to Example 7 is driven by the `~6.4%` trapezoidal quadrature floor on P2 quadratic midpoint bubbles at $2\times$ oversampling (forcing $\alpha \sim 5\times 10^{-3}$ and attenuating thin $h=0.04$ caps), confirming why higher-order boundary controls need denser receiver sampling (`--receiver-oversampling 4.0`) or P1 controls for thin wave caps.
 
