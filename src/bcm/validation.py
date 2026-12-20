@@ -76,6 +76,16 @@ class HarmonicFunctionalReport:
     boundary_values: np.ndarray  # shape (n_trials, 3) for (1, x1, x2)
 
 
+@dataclass(frozen=True)
+class VolumeFunctionalReport:
+    """Result of the Stage 0 divergence-form volume functional identity check ``q_1 @ f == int u^f(T) dx``."""
+
+    max_rel_error: float
+    trial_rel_errors: np.ndarray
+    exact_values: np.ndarray
+    boundary_values: np.ndarray
+
+
 def check_discrete_reciprocity(D: np.ndarray, norm_floor: float = 1e-15) -> ReciprocityReport:
     """Verify discrete reciprocity ``||D[:, :, n] - D[:, :, n]^T||_F / ||D[:, :, n]||_F`` across time."""
     D_arr = np.asarray(D, dtype=np.float64)
@@ -107,7 +117,7 @@ def check_discrete_reciprocity(D: np.ndarray, norm_floor: float = 1e-15) -> Reci
 
 def check_blagoveshchenskii_identity(
     adapter: WaveSolverForwardAdapter,
-    control_space: BoundaryControlSpace,
+    control_space: BoundaryControlSpace | GeometricAcquisitionSpace,
     basis: CubicBSplineBasis,
     K_tilde: np.ndarray | ConnectingLinearOperator,
     *,
@@ -115,13 +125,24 @@ def check_blagoveshchenskii_identity(
     n_trials: int = 3,
     seed: int = 0,
 ) -> BlagoveshchenskiiReport:
-    """Check ``|u^f(T)^T M_Omega u^h(T) - f^T K_tilde h| / |u^f(T)^T M_Omega u^h(T)|`` on random controls."""
+    """Check ``|u^f(T)^T M_Omega u^h(T) - f^T K_tilde h| / |u^f(T)^T M_Omega u^h(T)|`` on random controls.
+
+    Supports both ``bc_type='neumann'`` (using ``control_space.C``) and ``bc_type='dirichlet'``
+    (using ``adapter.P_dirichlet``).
+    """
     if n_trials < 1:
         raise ValueError(f"n_trials must be >= 1, got {n_trials}")
 
     rng = np.random.default_rng(seed)
     n_total = basis.n_ts * control_space.n_xs
-    C_csr = control_space.C.tocsr()
+    if adapter.bc_type == "dirichlet":
+        if adapter.P_dirichlet is None:
+            raise ValueError(
+                "check_blagoveshchenskii_identity with bc_type='dirichlet' requires adapter.P_dirichlet."
+            )
+        op_src = adapter.P_dirichlet.tocsr()
+    else:
+        op_src = control_space.C.tocsr()
 
     direct_vals = np.empty(n_trials, dtype=np.float64)
     bc_vals = np.empty(n_trials, dtype=np.float64)
@@ -131,8 +152,8 @@ def check_blagoveshchenskii_identity(
         f_vec = rng.standard_normal(n_total).astype(np.float64)
         h_vec = rng.standard_normal(n_total).astype(np.float64)
 
-        u_f = adapter.run_control_to_T(f_vec, basis, C_csr, grid=grid)
-        u_h = adapter.run_control_to_T(h_vec, basis, C_csr, grid=grid)
+        u_f = adapter.run_control_to_T(f_vec, basis, op_src, grid=grid)
+        u_h = adapter.run_control_to_T(h_vec, basis, op_src, grid=grid)
 
         direct_ip = adapter.mass_inner_product(u_f, u_h)
         Kh = K_tilde @ h_vec if isinstance(K_tilde, np.ndarray) else K_tilde.matvec(h_vec)
@@ -298,7 +319,19 @@ def check_harmonic_functional_identity(
     grid = dataset.grid
     n_ts = basis.n_ts
     n_xs = space.n_xs
-    C_src = space.C.tocsr()
+    if forward_solver.bc_type != getattr(dataset, "bc_type", "neumann"):
+        raise ValueError(
+            f"bc_type mismatch: forward_solver has {forward_solver.bc_type!r} "
+            f"but dataset has {getattr(dataset, 'bc_type', 'neumann')!r}."
+        )
+    if forward_solver.bc_type == "dirichlet":
+        if forward_solver.P_dirichlet is None:
+            raise ValueError(
+                "check_harmonic_functional_identity with bc_type='dirichlet' requires forward_solver.P_dirichlet."
+            )
+        op_src = forward_solver.P_dirichlet.tocsr()
+    else:
+        op_src = space.C.tocsr()
 
     # Build smooth spatial modes on Gamma (constant, linear, low-order Fourier) so random
     # combinations remain smooth and strongly excite all three functionals {1, x1, x2}
@@ -347,6 +380,14 @@ def check_harmonic_functional_identity(
     bc_vals = np.empty((n_trials, 3), dtype=np.float64)
     rel_errs = np.empty((n_trials, 3), dtype=np.float64)
 
+    use_lumped_ip = bool(solver.solver_config.mass_lumping)
+    fem_coords = np.asarray(V.tabulate_dof_coordinates()[:n_owned], dtype=np.float64)
+    phi_nodal = (
+        np.ones(n_owned, dtype=np.float64),
+        fem_coords[:, 0].copy(),
+        fem_coords[:, 1].copy(),
+    )
+
     for trial in range(n_trials):
         # Smooth temporal weights (low-order cosine basis + smooth spline modulation)
         tau_norm = np.linspace(0.0, 1.0, n_ts, dtype=np.float64)
@@ -365,12 +406,17 @@ def check_harmonic_functional_identity(
         F_mat = t_modes @ W_rand @ spatial_modes.T  # (n_ts, n_xs)
         f_vec = F_mat.reshape(-1)
 
-        u_T = forward_solver.run_control_to_T(f_vec, basis, C_src, grid=grid)
-        u_fn.x.array[:n_owned] = u_T
-        u_fn.x.scatter_forward()
+        u_T = forward_solver.run_control_to_T(f_vec, basis, op_src, grid=grid)
+        if not use_lumped_ip:
+            u_fn.x.array[:n_owned] = u_T
+            u_fn.x.scatter_forward()
 
         for m in range(3):
-            ex_m = float(fem.assemble_scalar(forms[m]))
+            ex_m = (
+                forward_solver.mass_inner_product(u_T, phi_nodal[m])
+                if use_lumped_ip
+                else float(fem.assemble_scalar(forms[m]))
+            )
             bc_m = float(np.dot(q_vecs[m], f_vec))
             exact_vals[trial, m] = ex_m
             bc_vals[trial, m] = bc_m
@@ -382,6 +428,120 @@ def check_harmonic_functional_identity(
         rel_errors_one=rel_errs[:, 0].copy(),
         rel_errors_x1=rel_errs[:, 1].copy(),
         rel_errors_x2=rel_errs[:, 2].copy(),
+        exact_values=exact_vals,
+        boundary_values=bc_vals,
+    )
+
+
+def check_volume_functional_identity(
+    forward_solver: WaveSolverForwardAdapter,
+    space: BoundaryControlSpace | GeometricAcquisitionSpace,
+    dataset: TraceDataset,
+    q_one: np.ndarray,
+    rng: np.random.Generator | int | None = None,
+    *,
+    n_trials: int = 3,
+) -> VolumeFunctionalReport:
+    """Verify volume identity ``q_1 @ f == int_Omega u^f(T, x) dV`` for both N-to-D and D-to-N.
+
+    Uses Euclidean ``dV = dx`` for ``pde_form == 'divergence'`` and Riemannian ``dV = c^{-2} dx``
+    for ``pde_form == 'non_divergence'``.
+    """
+    from dolfinx import fem
+    import ufl
+
+    if n_trials < 1:
+        raise ValueError(f"n_trials must be >= 1, got {n_trials}.")
+    if forward_solver.bc_type != getattr(dataset, "bc_type", "neumann"):
+        raise ValueError(
+            f"bc_type mismatch: forward_solver has {forward_solver.bc_type!r} "
+            f"but dataset has {getattr(dataset, 'bc_type', 'neumann')!r}."
+        )
+
+    solver = forward_solver.solver
+    if forward_solver.bc_type == "dirichlet":
+        if forward_solver.P_dirichlet is None:
+            raise ValueError(
+                "check_volume_functional_identity with bc_type='dirichlet' requires forward_solver.P_dirichlet."
+            )
+        op_src = forward_solver.P_dirichlet.tocsr()
+    else:
+        op_src = space.C.tocsr()
+
+    gen = rng if isinstance(rng, np.random.Generator) else np.random.default_rng(0 if rng is None else int(rng))
+    basis = dataset.basis
+    grid = dataset.grid
+    n_ts = basis.n_ts
+    n_xs = space.n_xs
+    q_vec = np.asarray(q_one, dtype=np.float64).reshape(-1)
+
+    coords = np.asarray(space.dof_coords[:n_xs, :2], dtype=np.float64)
+    c_mean = np.mean(coords, axis=0)
+    dx_c = coords[:, 0] - c_mean[0]
+    dy_c = coords[:, 1] - c_mean[1]
+    scale = max(float(np.max(np.hypot(dx_c, dy_c))), 1.0)
+    ang = np.arctan2(dy_c, dx_c)
+    spatial_modes = np.column_stack(
+        [
+            np.ones(n_xs, dtype=np.float64),
+            dx_c / scale,
+            dy_c / scale,
+            np.cos(ang),
+            np.sin(ang),
+        ]
+    )
+
+    mesh = solver.problem.mesh
+    V = solver.V
+    n_owned = int(V.dofmap.index_map.size_local * V.dofmap.index_map_bs)
+    quad_deg = solver.solver_config.quadrature_degree
+    quad_meta = {"quadrature_degree": quad_deg} if quad_deg is not None else None
+    dx_m = ufl.Measure("dx", domain=mesh, metadata=quad_meta)
+    u_fn = fem.Function(V, name="volume_check_u")
+    if solver.problem.pde_form == "divergence":
+        vol_form = fem.form(u_fn * dx_m)
+    else:
+        c_expr = solver._c_expr
+        assert c_expr is not None
+        vol_form = fem.form((1.0 / (c_expr * c_expr)) * u_fn * dx_m)
+
+    exact_vals = np.empty(n_trials, dtype=np.float64)
+    bc_vals = np.empty(n_trials, dtype=np.float64)
+    rel_errs = np.empty(n_trials, dtype=np.float64)
+
+    tau_norm = np.linspace(0.0, 1.0, n_ts, dtype=np.float64)
+    t_modes = np.column_stack(
+        [
+            np.ones(n_ts, dtype=np.float64),
+            np.cos(np.pi * tau_norm),
+            np.sin(np.pi * tau_norm),
+        ]
+    )
+
+    use_lumped_ip = bool(solver.solver_config.mass_lumping)
+    ones_fem = np.ones(n_owned, dtype=np.float64)
+
+    for trial in range(n_trials):
+        W_rand = gen.standard_normal((t_modes.shape[1], spatial_modes.shape[1]))
+        W_rand[0, 0] += 1.5 * (1.0 if trial % 2 == 0 else -1.0)
+        f_vec = (t_modes @ W_rand @ spatial_modes.T).reshape(-1)
+
+        u_T = forward_solver.run_control_to_T(f_vec, basis, op_src, grid=grid)
+        if use_lumped_ip:
+            ex_v = forward_solver.mass_inner_product(u_T, ones_fem)
+        else:
+            u_fn.x.array[:n_owned] = u_T
+            u_fn.x.scatter_forward()
+            ex_v = float(fem.assemble_scalar(vol_form))
+        bc_v = float(np.dot(q_vec, f_vec))
+        exact_vals[trial] = ex_v
+        bc_vals[trial] = bc_v
+        denom = abs(ex_v)
+        rel_errs[trial] = abs(bc_v - ex_v) / denom if denom > 1e-15 else abs(bc_v - ex_v)
+
+    return VolumeFunctionalReport(
+        max_rel_error=float(np.max(rel_errs)),
+        trial_rel_errors=rel_errs,
         exact_values=exact_vals,
         boundary_values=bc_vals,
     )

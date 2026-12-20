@@ -125,11 +125,13 @@ from bcm.validation import (
     HarmonicFunctionalReport,
     ReciprocityReport,
     SpectrumReport,
+    VolumeFunctionalReport,
     check_blagoveshchenskii_identity,
     check_connecting_matrix_spectrum,
     check_discrete_reciprocity,
     check_generalized_spectrum,
     check_harmonic_functional_identity,
+    check_volume_functional_identity,
 )
 
 __version__ = "0.1.0"
@@ -248,9 +250,11 @@ __all__ = [
     "SpectrumReport",
     "GeneralizedSpectrumReport",
     "HarmonicFunctionalReport",
+    "VolumeFunctionalReport",
     "check_discrete_reciprocity",
     "check_blagoveshchenskii_identity",
     "check_connecting_matrix_spectrum",
     "check_generalized_spectrum",
     "check_harmonic_functional_identity",
+    "check_volume_functional_identity",
 ]

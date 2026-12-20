@@ -156,8 +156,23 @@ def pick_boundary_distances_from_traces(
 
     if bc_type not in ("neumann", "dirichlet"):
         raise ValueError(f"Unsupported bc_type {bc_type!r}; expected 'neumann' or 'dirichlet'.")
+
+    # For D-to-N (order +1), causal time integration I_1[D](t) = int_0^t D(tau) dtau
+    # suppresses zero-mean high-frequency dispersion precursors while preserving exact causality
+    # and yielding a clean dominant single-lobe arrival (negative on diagonal, positive off-diagonal).
+    if bc_type == "dirichlet":
+        dt_r_val = float(t_arr[1] - t_arr[0])
+        I1 = np.empty_like(traces_kj, dtype=np.float64)
+        I1[:, :, 0] = 0.0
+        I1[:, :, 1:] = np.cumsum(0.5 * (traces_kj[:, :, :-1] + traces_kj[:, :, 1:]), axis=2) * dt_r_val
+        traces_kj = I1
+        if sigma_est > 0.0:
+            sig_pick = estimate_trace_noise_from_reciprocity(traces_kj)
+        else:
+            sig_pick = 0.0
+
     if self_peak_offset_dt_s is None:
-        offset_dt_s = 1.5 if bc_type == "neumann" else 0.25
+        offset_dt_s = 1.5
     else:
         offset_dt_s = float(self_peak_offset_dt_s)
 
