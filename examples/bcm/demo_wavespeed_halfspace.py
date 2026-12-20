@@ -237,11 +237,17 @@ def _plot_halfspace_results(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Stage 3: Half-space Eq. (26) Proposition 6 wave speed recovery.")
     parser.add_argument("--workers", type=int, default=8, help="Number of single-core worker processes.")
-    parser.add_argument("--alpha", type=float, default=8e-5, help="Tikhonov regularization parameter.")
+    parser.add_argument("--alpha", type=float, default=None, help="Tikhonov regularization parameter (default 8e-5 N-to-D / 5e-3 D-to-N).")
     parser.add_argument("--lam", type=float, default=None, help="Spline smoothing lam (None = GCV).")
     parser.add_argument("--h-mult", type=int, default=4, help="Wave-cap height in multiples of dt_s.")
-    parser.add_argument("--noise-rel", type=float, default=0.0, help="Relative Gaussian noise on D and S_normal.")
+    parser.add_argument("--noise-rel", type=float, default=0.0, help="Relative Gaussian noise on D and S_*.")
     parser.add_argument("--noise-seed", type=int, default=0, help="Noise RNG seed.")
+    parser.add_argument(
+        "--bc-type",
+        choices=("neumann", "dirichlet"),
+        default="neumann",
+        help="Boundary data type: 'neumann' (N-to-D, default) or 'dirichlet' (D-to-N).",
+    )
     parser.add_argument(
         "--acquisition-mode",
         choices=("discrete_receivers", "exact_galerkin"),
@@ -257,10 +263,13 @@ def main() -> None:
     args = parser.parse_args()
 
     t_start = time.perf_counter()
+    bc_type: str = args.bc_type
+    bc_suffix = "_dton" if bc_type == "dirichlet" else ""
+    alpha_cfg = float(args.alpha) if args.alpha is not None else (5e-3 if bc_type == "dirichlet" else 8e-5)
     c_fn = make_halfspace_paper_speed()
     T = 1.0
     n_ts = 77  # dt_s = 1.0 / 80 = 0.0125 -> 4*dt_s = 0.05 = s_min
-    substeps = 4
+    substeps = 10 if bc_type == "dirichlet" else 4
     basis = CubicBSplineBasis(T=T, n_ts=n_ts)
     grid = basis.recording_grid(substeps_per_spline=substeps)
 
@@ -272,12 +281,14 @@ def main() -> None:
 
     is_disc = args.acquisition_mode == "discrete_receivers"
     archive_name = (
-        "wavespeed_halfspace_nondiv_discrete.h5" if is_disc else "wavespeed_halfspace_nondiv_galerkin.h5"
+        f"wavespeed_halfspace_nondiv_discrete{bc_suffix}.h5"
+        if is_disc
+        else f"wavespeed_halfspace_nondiv_galerkin{bc_suffix}.h5"
     )
     archive_path = args.output_dir / archive_name
 
     gamma_curve = LineSegmentCurve(start=(gamma_x[0], 0.0), end=(gamma_x[1], 0.0), outward_normal_vec=(0.0, 1.0))
-    gb = GeometricBoundaryBasis(gamma_curve, n_panels=72, degree=1)  # h_x = 6/72 = 0.0833, n_xs = 73
+    gb = GeometricBoundaryBasis(gamma_curve, n_panels=72, degree=1)  # h_x = 6/72 = 0.0833, n_xs = 73 (71 H01)
 
     mesh_fn = partial(
         create_adapted_rectangle_with_active_top_2d,
@@ -295,10 +306,10 @@ def main() -> None:
     sc = SolverConfig(degree=2)
 
     if archive_path.exists() and not args.force_record:
-        print(f"[Stage 3] Loading archived non-divergence traces from {archive_path} ...", flush=True)
+        print(f"[Stage 3] Loading archived non-divergence traces ({bc_type}) from {archive_path} ...", flush=True)
         ds = TraceDataset.load(archive_path)
         if is_disc:
-            space = ds.control_basis if ds.control_basis is not None else gb
+            space = ds.control_basis if ds.control_basis is not None else (gb.with_zero_endpoints() if bc_type == "dirichlet" else gb)
         else:
             fac = WaveSolverWorkerFactory(
                 mesh_factory=mesh_fn,
@@ -309,7 +320,8 @@ def main() -> None:
                 acquisition_mode="exact_galerkin",
                 control_degree=1,
                 pde_form="non_divergence",
-                record_normal_flux=True,
+                bc_type=bc_type,  # type: ignore[arg-type]
+                record_normal_flux=(bc_type == "neumann"),
                 receiver_aperture_tags=(1, 3),
                 normal_flux_mode="galerkin",
             )
@@ -317,7 +329,7 @@ def main() -> None:
             ad.close()
     else:
         print(
-            f"[Stage 3] Recording non-divergence half-space traces ({args.acquisition_mode}, "
+            f"[Stage 3] Recording non-divergence half-space traces (bc={bc_type}, {args.acquisition_mode}, "
             f"R={receiver_x}, n_workers={args.workers}) -> {archive_path} ...",
             flush=True,
         )
@@ -333,7 +345,8 @@ def main() -> None:
             receiver_quadrature="gauss_panel",
             control_degree=1,
             pde_form="non_divergence",
-            record_normal_flux=True,
+            bc_type=bc_type,  # type: ignore[arg-type]
+            record_normal_flux=(bc_type == "neumann"),
             receiver_aperture_tags=(1, 3),
             normal_flux_mode="galerkin",
         )
@@ -342,12 +355,12 @@ def main() -> None:
             grid,
             worker_factory=fac,
             n_workers=args.workers,
-            store_receiver_traces=is_disc,
+            store_receiver_traces=(is_disc and bc_type == "neumann"),
             archive_path=archive_path,
         )
         ad_chk, sp_chk = fac()
         try:
-            funcs_chk = build_harmonic_functionals(sp_chk, ds, quadrature="simpson", prefer_path="S_normal")
+            funcs_chk = build_harmonic_functionals(sp_chk, ds, quadrature="simpson", prefer_path="auto")
             rep0 = check_harmonic_functional_identity(ad_chk, sp_chk, ds, funcs_chk, rng=0, n_trials=3)
             print(
                 f"[Stage 0 Check] max_rel_error={rep0.max_rel_error:.3e} "
@@ -368,7 +381,7 @@ def main() -> None:
     G = build_spacetime_gram(ds.basis.gram_matrix(), space.G_x)
     gs = check_generalized_spectrum(conn.K_tilde, G)
     op_noise = estimate_operator_noise_norm(ds.basis, ds.grid, G, D=ds.D, method="from_antisymmetric")
-    alpha_eff = max(float(args.alpha), 2.5 * gs.spd_alpha_floor)
+    alpha_eff = max(alpha_cfg, 2.5 * gs.spd_alpha_floor)
     print(
         f"[Diagnostics] N_xs={space.n_xs}, N_ts={ds.n_ts}, N={conn.size:,}, "
         f"rec={rec_rep.max_rel_error:.3e}, asym={conn.asymmetry_rel:.3e}, "
@@ -376,7 +389,7 @@ def main() -> None:
         flush=True,
     )
 
-    funcs = build_harmonic_functionals(space, ds, quadrature="simpson", prefer_path="S_normal")
+    funcs = build_harmonic_functionals(space, ds, quadrature="simpson", prefer_path="auto")
 
     # Independent finer eikonal oracle on [-3.5, 3.5] x [-1.2, 0.0] for exact geodesic reference
     ref_bundle = create_adapted_rectangle_with_active_top_2d(
@@ -408,6 +421,7 @@ def main() -> None:
                 G_x=ds.G_x,
                 U_rec=ds.U_rec,
                 receiver_coords=ds.receiver_coords,
+                bc_type=ds.bc_type,
             )
             dist_provider = make_first_arrival_provider(fa)
             print(
@@ -472,8 +486,13 @@ def main() -> None:
             flush=True,
         )
 
-        suffix = "" if args.noise_rel == 0.0 else f"_noise{args.noise_rel:.0e}".replace("-", "m")
-        title_tag = f"{args.distance_mode}, noise={args.noise_rel:.0e}" if args.noise_rel > 0 else f"{args.distance_mode}, clean"
+        noise_sfx = "" if args.noise_rel == 0.0 else f"_noise{args.noise_rel:.0e}".replace("-", "m")
+        suffix = f"{bc_suffix}{noise_sfx}"
+        title_tag = (
+            f"{bc_type}, {args.distance_mode}, noise={args.noise_rel:.0e}"
+            if args.noise_rel > 0
+            else f"{bc_type}, {args.distance_mode}, clean"
+        )
         _plot_halfspace_results(args.output_dir, suffix, ct, ws, phi_exact, before_cut, c_fn, title_tag)
         print(f"[Saved] Plots written to {args.output_dir}/wavespeed_halfspace_*{suffix}.png", flush=True)
     finally:
