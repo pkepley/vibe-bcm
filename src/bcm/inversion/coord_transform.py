@@ -142,7 +142,7 @@ def reconstruct_coordinate_transform(
     *,
     solver: str = "direct",
     preconditioner: str = "gram_lu",
-    support_mode: str = "strict",
+    support_mode: str = "nodal",
     rtol: float = 1e-10,
     maxiter: int = 2000,
     vol_tol: float | None = None,
