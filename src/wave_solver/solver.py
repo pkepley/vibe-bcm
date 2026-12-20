@@ -641,6 +641,32 @@ class WaveSolver:
         self._apply_M(self._v_tilde, self._work)
         return float(self._u_tilde.dot(self._work).real)
 
+    def stiffness_inner_product(self, u1: np.ndarray, u2: np.ndarray) -> float:
+        """Compute the discrete stiffness inner product ``u1^T K u2`` for owned DOF arrays."""
+        if not self._assembled:
+            raise RuntimeError("WaveSolver must be assembled before calling stiffness_inner_product().")
+
+        assert self._K is not None and self._work is not None
+        assert self._u_tilde is not None and self._v_tilde is not None
+        n_owned = self.V.dofmap.index_map.size_local * self.V.dofmap.index_map_bs
+        arr1 = np.asarray(u1, dtype=np.float64).reshape(-1)
+        arr2 = np.asarray(u2, dtype=np.float64).reshape(-1)
+        if arr1.shape[0] != n_owned or arr2.shape[0] != n_owned:
+            raise ValueError(
+                f"Expected owned DOF vectors of length {n_owned}, got {arr1.shape[0]} and {arr2.shape[0]}."
+            )
+
+        with self._u_tilde.localForm() as loc:
+            loc.array[:n_owned] = arr1
+        self._u_tilde.ghostUpdate(addv=PETSc.InsertMode.INSERT, mode=PETSc.ScatterMode.FORWARD)
+
+        with self._v_tilde.localForm() as loc:
+            loc.array[:n_owned] = arr2
+        self._v_tilde.ghostUpdate(addv=PETSc.InsertMode.INSERT, mode=PETSc.ScatterMode.FORWARD)
+
+        self._K.mult(self._v_tilde, self._work)
+        return float(self._u_tilde.dot(self._work).real)
+
     def _run_time_loop(
         self,
         rhs_setter: Callable[[float], None],

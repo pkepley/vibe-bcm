@@ -49,6 +49,20 @@ from bcm.control import (
     select_regularization_parameter,
     solve_control_problem,
 )
+from bcm.focusing import (
+    FocusingResult,
+    FocusingTemporalSpace,
+    apply_cross_connecting_rhs,
+    assemble_cross_connecting_matrix,
+    assemble_energy_matrix,
+    assemble_focusing_gram,
+    build_focusing_temporal_space,
+    build_metric_free_cap_indices,
+    build_wave_cap_indices,
+    solve_focusing_source,
+    synthesize_boundary_response,
+    synthesize_galerkin_trace,
+)
 from bcm.forward import (
     ForwardRunnerProtocol,
     TraceDataset,
@@ -100,6 +114,7 @@ from bcm.temporal import (
     build_blagoveshchenskii_kernels,
     eval_cubic_bspline,
     eval_cubic_bspline_antiderivative,
+    eval_cubic_bspline_derivative,
     quadrature_weights,
 )
 from bcm.travel_time import (
@@ -132,6 +147,7 @@ __all__ = [
     "CubicBSplineBasis",
     "RecordingGrid",
     "eval_cubic_bspline",
+    "eval_cubic_bspline_derivative",
     "eval_cubic_bspline_antiderivative",
     "quadrature_weights",
     "build_blagoveshchenskii_kernels",
@@ -168,6 +184,19 @@ __all__ = [
     "WaveSpeedResult",
     "recover_wave_speed",
     "interpolate_to_cartesian",
+    # focusing
+    "FocusingTemporalSpace",
+    "build_focusing_temporal_space",
+    "assemble_focusing_gram",
+    "assemble_energy_matrix",
+    "assemble_cross_connecting_matrix",
+    "synthesize_galerkin_trace",
+    "apply_cross_connecting_rhs",
+    "synthesize_boundary_response",
+    "FocusingResult",
+    "build_metric_free_cap_indices",
+    "build_wave_cap_indices",
+    "solve_focusing_source",
     # forward
     "ForwardRunnerProtocol",
     "WaveSolverForwardAdapter",

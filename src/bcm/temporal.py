@@ -17,6 +17,14 @@ _BSPLINE3_GRAM_DIAG = (
     1.0 / 5040.0,
 )
 
+# Exact derivative inner products int_R B'_3(xi) B'_3(xi - d) dxi for d = 0, 1, 2, 3
+_BSPLINE3_STIFF_DIAG = (
+    2.0 / 3.0,
+    -1.0 / 8.0,
+    -1.0 / 5.0,
+    -1.0 / 120.0,
+)
+
 
 def eval_cubic_bspline(xi: float | np.ndarray) -> float | np.ndarray:
     """Evaluate the reference cubic B-spline ``B_3(xi)`` supported on ``[0, 4]`` in ``float64``."""
@@ -56,6 +64,48 @@ def eval_cubic_bspline(xi: float | np.ndarray) -> float | np.ndarray:
     if np.any(m3):
         u = 4.0 - arr[m3]
         out[m3] = (u * u * u) / 6.0
+
+    return out
+
+
+def eval_cubic_bspline_derivative(xi: float | np.ndarray) -> float | np.ndarray:
+    """Evaluate exact first derivative ``B'_3(xi)`` (piecewise quadratic on ``[0, 4]``) in ``float64``."""
+    is_scalar = np.isscalar(xi)
+    if is_scalar:
+        x = float(xi)
+        if x <= 0.0 or x >= 4.0:
+            return 0.0
+        if x < 1.0:
+            return 0.5 * x * x
+        if x < 2.0:
+            return ((-3.0 * x + 8.0) * x - 4.0) * 0.5
+        if x < 3.0:
+            return ((3.0 * x - 16.0) * x + 20.0) * 0.5
+        u = 4.0 - x
+        return -0.5 * u * u
+
+    arr = np.asarray(xi, dtype=np.float64)
+    out = np.zeros_like(arr, dtype=np.float64)
+
+    m0 = (arr > 0.0) & (arr < 1.0)
+    if np.any(m0):
+        x = arr[m0]
+        out[m0] = 0.5 * x * x
+
+    m1 = (arr >= 1.0) & (arr < 2.0)
+    if np.any(m1):
+        x = arr[m1]
+        out[m1] = ((-3.0 * x + 8.0) * x - 4.0) * 0.5
+
+    m2 = (arr >= 2.0) & (arr < 3.0)
+    if np.any(m2):
+        x = arr[m2]
+        out[m2] = ((3.0 * x - 16.0) * x + 20.0) * 0.5
+
+    m3 = (arr >= 3.0) & (arr < 4.0)
+    if np.any(m3):
+        u = 4.0 - arr[m3]
+        out[m3] = -0.5 * u * u
 
     return out
 
@@ -187,6 +237,14 @@ class CubicBSplineBasis:
         t_i = self.knots.reshape(-1, 1)
         return np.asarray(eval_cubic_bspline((t_arr - t_i) / self.dt_s), dtype=np.float64)
 
+    def eval_derivative_matrix(self, times: np.ndarray) -> np.ndarray:
+        """Evaluate all ``n_ts`` basis derivatives ``psi'_i(t)`` at ``times``, shape ``(n_ts, len(times))``."""
+        t_arr = np.asarray(times, dtype=np.float64).reshape(1, -1)
+        t_i = self.knots.reshape(-1, 1)
+        return np.asarray(
+            eval_cubic_bspline_derivative((t_arr - t_i) / self.dt_s), dtype=np.float64
+        ) / self.dt_s
+
     def gram_matrix(self) -> sp.csc_matrix:
         """Assemble the exact sparse 7-diagonal symmetric temporal Gram matrix ``G_t``."""
         n = self.n_ts
@@ -203,6 +261,27 @@ class CubicBSplineBasis:
                 diags.append(entry)
                 offsets.append(-d)
         return sp.diags(diags, offsets=offsets, shape=(n, n), format="csc", dtype=np.float64)
+
+    def stiffness_matrix(self) -> sp.csc_matrix:
+        """Assemble the exact sparse 7-diagonal symmetric temporal ``H^1`` semi-norm matrix ``S_t``."""
+        n = self.n_ts
+        inv_dt_s = 1.0 / self.dt_s
+        diags: list[np.ndarray] = []
+        offsets: list[int] = []
+        for d, val in enumerate(_BSPLINE3_STIFF_DIAG):
+            if d >= n:
+                break
+            entry = np.full(n - d, val * inv_dt_s, dtype=np.float64)
+            diags.append(entry)
+            offsets.append(d)
+            if d > 0:
+                diags.append(entry)
+                offsets.append(-d)
+        return sp.diags(diags, offsets=offsets, shape=(n, n), format="csc", dtype=np.float64)
+
+    def integral_vector(self) -> np.ndarray:
+        """Exact temporal integrals ``int_0^T psi_i(t) dt = dt_s`` for all ``i = 0, ..., n_ts - 1``."""
+        return np.full(self.n_ts, self.dt_s, dtype=np.float64)
 
     def volume_rhs(self) -> np.ndarray:
         """Exact temporal RHS vector ``int_0^T (T - t) psi_i(t) dt = dt_s * (T - t_i - 2 * dt_s)``."""

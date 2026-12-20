@@ -269,11 +269,14 @@ class WaveSolverForwardAdapter:
         basis: CubicBSplineBasis,
         C: sp.csr_matrix,
         grid: RecordingGrid | None = None,
-    ) -> np.ndarray:
+        *,
+        return_velocity: bool = False,
+    ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
         """Run the forward solver on ``[0, T]`` for a general control ``f = sum f_{i,j} psi_i phi_j``.
 
-        Returns the final interior FEM DOF vector ``u^f(T)`` in ``float64`` for direct
-        verification of the Blagoveshchenskii identity or independent wave-steering replay.
+        Returns the final interior FEM DOF vector ``u^f(T)`` in ``float64`` (or ``(u^f(T), d_t u^f(T))``
+        when ``return_velocity=True``) for direct verification of Blagoveshchenskii / energy identities
+        or independent wave-steering replay.
         """
         from petsc4py import PETSc
 
@@ -319,11 +322,125 @@ class WaveSolverForwardAdapter:
             zero_initial_conditions=True,
         )
         assert u_T is not None
+        if return_velocity:
+            v_T = self.solver.v.x.array[:n_owned].astype(np.float64, copy=True)
+            return u_T, v_T
         return u_T
+
+    def run_control_trajectory(
+        self,
+        f_coeffs: np.ndarray,
+        basis: CubicBSplineBasis,
+        C: sp.csr_matrix,
+        *,
+        t_end: float | None = None,
+        grid: RecordingGrid | None = None,
+        record_every: int = 1,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Run the forward solver on ``[0, t_end]`` recording both ``u`` and ``v = d_t u``.
+
+        For ``t > basis.T``, ``basis.eval_active(t)`` returns empty (zero Neumann forcing),
+        allowing continuous replay through focusing (``[0, T]``) and free radiation (``(T, t_end]``).
+        Returns ``(times, u_snapshots, v_snapshots)`` with snapshot shapes ``(n_frames, n_owned)``.
+        """
+        from petsc4py import PETSc
+
+        n_xs = C.shape[0]
+        F_mat = np.asarray(f_coeffs, dtype=np.float64).reshape(basis.n_ts, n_xs)
+        CT = C.T.tocsr()
+        dt_fem = float(self.solver.time_config.dt)
+        t_final = float(basis.T if t_end is None else t_end)
+        if t_final <= 0.0:
+            raise ValueError(f"t_end must be positive, got {t_final}")
+
+        if (
+            grid is not None
+            and abs(t_final - basis.T) <= 1e-12 * max(1.0, basis.T)
+            and self._exact_substeps_if_commensurate(grid) is not None
+        ):
+            substeps = self._substeps_per_record(grid)
+            n_steps = (grid.n_tr_T - 1) * substeps
+        elif (
+            grid is not None
+            and abs(t_final - 2.0 * basis.T) <= 1e-12 * max(1.0, basis.T)
+            and self._exact_substeps_if_commensurate(grid) is not None
+        ):
+            substeps = self._substeps_per_record(grid)
+            n_steps = (grid.n_tr - 1) * substeps
+        else:
+            ratio = t_final / dt_fem
+            n_steps = round(ratio)
+            if abs(n_steps * dt_fem - t_final) > 1e-9 * max(1.0, t_final):
+                raise ValueError(
+                    f"t_end={t_final} must be an integer multiple of solver dt_fem={dt_fem}."
+                )
+
+        n_owned = self.solver.V.dofmap.index_map.size_local * self.solver.V.dofmap.index_map_bs
+        is_mpi = self._is_parallel_comm
+        stride = max(1, int(record_every))
+
+        def _rhs_fn(t_val: float, out_vec: Any) -> bool:
+            idx, vals = basis.eval_active(t_val)
+            if idx.size == 0:
+                return False
+            spatial_w = vals @ F_mat[idx, :]
+            rhs_arr = CT @ spatial_w
+            with out_vec.localForm() as loc:
+                loc.array[:n_owned] = rhs_arr
+            if is_mpi:
+                out_vec.ghostUpdate(
+                    addv=PETSc.InsertMode.INSERT, mode=PETSc.ScatterMode.FORWARD
+                )
+            return True
+
+        times_list: list[float] = []
+        u_list: list[np.ndarray] = []
+        v_list: list[np.ndarray] = []
+
+        def _on_record(_rec_idx: int, t_val: float, u_owned: np.ndarray) -> None:
+            times_list.append(float(t_val))
+            u_list.append(u_owned.astype(np.float64, copy=True))
+            v_list.append(self.solver.v.x.array[:n_owned].astype(np.float64, copy=True))
+
+        u_final = self.solver.solve_with_rhs_callable(
+            rhs_fn=_rhs_fn,
+            n_steps=n_steps,
+            record_every=stride,
+            on_record=_on_record,
+            return_final_u=True,
+            zero_initial_conditions=True,
+        )
+        assert u_final is not None
+        if not times_list or abs(times_list[-1] - n_steps * dt_fem) > 1e-12:
+            times_list.append(float(n_steps * dt_fem))
+            u_list.append(u_final)
+            v_list.append(self.solver.v.x.array[:n_owned].astype(np.float64, copy=True))
+
+        return (
+            np.asarray(times_list, dtype=np.float64),
+            np.vstack(u_list),
+            np.vstack(v_list),
+        )
 
     def mass_inner_product(self, u1: np.ndarray, u2: np.ndarray) -> float:
         """Compute ``u1^T M_Omega u2`` using the underlying ``WaveSolver`` mass matrix."""
         return float(self.solver.mass_inner_product(u1, u2))
+
+    def stiffness_inner_product(self, u1: np.ndarray, u2: np.ndarray) -> float:
+        """Compute ``u1^T K_Omega u2`` using the underlying ``WaveSolver`` stiffness matrix."""
+        return float(self.solver.stiffness_inner_product(u1, u2))
+
+    def energy_inner_product(
+        self,
+        u1: np.ndarray,
+        v1: np.ndarray,
+        u2: np.ndarray | None = None,
+        v2: np.ndarray | None = None,
+    ) -> float:
+        """Compute ``v1^T M v2 + u1^T K u2`` (equals ``2 * E_mech`` when ``u2 is None``)."""
+        u_b = u1 if u2 is None else u2
+        v_b = v1 if v2 is None else v2
+        return self.mass_inner_product(v1, v_b) + self.stiffness_inner_product(u1, u_b)
 
 
 def _json_default(obj: Any) -> Any:
