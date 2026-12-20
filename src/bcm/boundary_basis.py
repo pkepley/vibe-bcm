@@ -266,6 +266,7 @@ class GeometricBoundaryBasis:
         degree: int = 1,
         *,
         n_support_samples_per_panel: int = 7,
+        zero_endpoints: bool = False,
     ) -> None:
         if degree not in (1, 2):
             raise ValueError(f"GeometricBoundaryBasis supports degree 1 or 2, got {degree}.")
@@ -277,26 +278,37 @@ class GeometricBoundaryBasis:
         self.n_panels: int = int(n_panels)
         self.degree: int = int(degree)
         self._n_samp = max(3, int(n_support_samples_per_panel))
+        self.zero_endpoints: bool = bool(zero_endpoints) and (not self.curve.closed)
 
         if self.curve.closed:
-            self._n_xs = self.degree * self.n_panels
-            self._u_nodes = np.arange(self._n_xs, dtype=np.float64) / float(self._n_xs)
+            n_full = self.degree * self.n_panels
+            u_nodes_full = np.arange(n_full, dtype=np.float64) / float(n_full)
         else:
-            self._n_xs = self.degree * self.n_panels + 1
-            self._u_nodes = np.linspace(0.0, 1.0, self._n_xs, dtype=np.float64)
+            n_full = self.degree * self.n_panels + 1
+            u_nodes_full = np.linspace(0.0, 1.0, n_full, dtype=np.float64)
 
+        if self.zero_endpoints and n_full < 3:
+            raise ValueError(
+                f"zero_endpoints=True on an open curve requires at least 3 full DOFs "
+                f"(got n_full={n_full} from n_panels={self.n_panels}, degree={self.degree})."
+            )
+
+        self._n_full: int = n_full
+        self._n_xs: int = n_full - 2 if self.zero_endpoints else n_full
+        self._u_nodes = u_nodes_full[1:-1].copy() if self.zero_endpoints else u_nodes_full
         self._dof_coords = self.curve.eval_points(self._u_nodes)
         self._h_panel = self.curve.length / float(self.n_panels)
 
-        # Panel-to-DOF connectivity and incident panel map per DOF
+        # Panel-to-DOF connectivity on the full basis (0..n_full-1) and incident panel map per active DOF
         self._panel_dofs = np.empty((self.n_panels, self.degree + 1), dtype=np.int64)
-        dof_panels: list[list[int]] = [[] for _ in range(self._n_xs)]
+        dof_panels_full: list[list[int]] = [[] for _ in range(n_full)]
         for e in range(self.n_panels):
             for a in range(self.degree + 1):
-                d = (self.degree * e + a) % self._n_xs if self.curve.closed else (self.degree * e + a)
+                d = (self.degree * e + a) % n_full if self.curve.closed else (self.degree * e + a)
                 self._panel_dofs[e, a] = d
-                dof_panels[d].append(e)
-        self._dof_panels: list[np.ndarray] = [np.asarray(ps, dtype=np.int32) for ps in dof_panels]
+                dof_panels_full[d].append(e)
+        active_dof_panels = dof_panels_full[1:-1] if self.zero_endpoints else dof_panels_full
+        self._dof_panels: list[np.ndarray] = [np.asarray(ps, dtype=np.int32) for ps in active_dof_panels]
 
         # Exact spatial Gram matrix G_x via Gauss-Legendre quadrature on uniform arc-length panels
         gp_ref, gw_ref = np.polynomial.legendre.leggauss(self.degree + 2)
@@ -316,37 +328,65 @@ class GeometricBoundaryBasis:
                     cols.append(int(dofs[b]))
                     vals.append(float(M_loc[a, b]))
 
-        G_raw = sp.coo_matrix(
+        G_full_raw = sp.coo_matrix(
             (np.asarray(vals, dtype=np.float64), (np.asarray(rows, dtype=np.int32), np.asarray(cols, dtype=np.int32))),
-            shape=(self._n_xs, self._n_xs),
+            shape=(n_full, n_full),
             dtype=np.float64,
         ).tocsr()
-        self._G_x = (0.5 * (G_raw + G_raw.T)).tocsc()
-        self._b_x = np.asarray(self._G_x @ np.ones(self._n_xs, dtype=np.float64), dtype=np.float64)
+        G_full = (0.5 * (G_full_raw + G_full_raw.T)).tocsc()
+        # Compute exact b_x = int_Gamma phi_j dS BEFORE dropping endpoint DOFs (since H01 basis does not sum to 1 on end panels)
+        b_x_full = np.asarray(G_full @ np.ones(n_full, dtype=np.float64), dtype=np.float64)
+        if self.zero_endpoints:
+            self._G_x = G_full[1:-1, 1:-1].tocsc()
+            self._b_x = b_x_full[1:-1].copy()
+        else:
+            self._G_x = G_full
+            self._b_x = b_x_full
 
         # Precompute panel sample points (n_panels, n_samp, 3) for strict support masking
         xi_s = np.linspace(0.0, 1.0, self._n_samp, dtype=np.float64)
         u_grid = (np.arange(self.n_panels, dtype=np.float64)[:, None] + xi_s[None, :]) / float(self.n_panels)
         self._panel_samples = self.curve.eval_points(u_grid.reshape(-1)).reshape(self.n_panels, self._n_samp, 3)
 
+    def with_zero_endpoints(self) -> GeometricBoundaryBasis:
+        """Return an ``H_0^1(Gamma)`` copy dropping endpoint DOFs on open curves (no-op if closed)."""
+        if self.curve.closed or self.zero_endpoints:
+            return self
+        return GeometricBoundaryBasis(
+            curve=self.curve,
+            n_panels=self.n_panels,
+            degree=self.degree,
+            n_support_samples_per_panel=self._n_samp,
+            zero_endpoints=True,
+        )
+
     @classmethod
-    def uniform(cls, curve: BoundaryCurve, n_xs: int, degree: int = 1) -> GeometricBoundaryBasis:
-        """Construct from desired control DOF count ``n_xs`` and polynomial degree ``1`` or ``2``."""
+    def uniform(
+        cls,
+        curve: BoundaryCurve,
+        n_xs: int,
+        degree: int = 1,
+        *,
+        zero_endpoints: bool = False,
+    ) -> GeometricBoundaryBasis:
+        """Construct from desired active control DOF count ``n_xs`` and polynomial degree ``1`` or ``2``."""
         n = int(n_xs)
+        use_zero = bool(zero_endpoints) and (not curve.closed)
+        n_full = n + 2 if use_zero else n
         if degree == 1:
-            n_panels = n if curve.closed else n - 1
+            n_panels = n_full if curve.closed else n_full - 1
         elif degree == 2:
             if curve.closed:
-                if n % 2 != 0:
+                if n_full % 2 != 0:
                     raise ValueError(f"Closed degree-2 basis requires even n_xs, got {n}.")
-                n_panels = n // 2
+                n_panels = n_full // 2
             else:
-                if (n - 1) % 2 != 0:
-                    raise ValueError(f"Open degree-2 basis requires odd n_xs, got {n}.")
-                n_panels = (n - 1) // 2
+                if (n_full - 1) % 2 != 0:
+                    raise ValueError(f"Open degree-2 basis requires odd full DOF count, got n_xs={n}.")
+                n_panels = (n_full - 1) // 2
         else:
             raise ValueError(f"Unsupported degree {degree}; expected 1 or 2.")
-        return cls(curve=curve, n_panels=n_panels, degree=degree)
+        return cls(curve=curve, n_panels=n_panels, degree=degree, zero_endpoints=use_zero)
 
     @property
     def n_xs(self) -> int:
@@ -408,11 +448,11 @@ class GeometricBoundaryBasis:
         pts_all = self.curve.eval_points(u_all.reshape(-1))  # (n_panels * nq, 3)
         f_vals = np.asarray(fn(pts_all), dtype=np.float64).reshape(self.n_panels, q_ord)
 
-        out = np.zeros(self._n_xs, dtype=np.float64)
+        out_full = np.zeros(self._n_full, dtype=np.float64)
         loc_contrib = (f_vals * w_q[None, :]) @ phi_q  # (n_panels, d+1)
         for e in range(self.n_panels):
-            out[self._panel_dofs[e]] += loc_contrib[e]
-        return out
+            out_full[self._panel_dofs[e]] += loc_contrib[e]
+        return out_full[1:-1].copy() if self.zero_endpoints else out_full
 
     def coordinate_rhs(self) -> tuple[np.ndarray, np.ndarray]:
         """Return ``(b_x1, b_x2)`` with ``b_xm[j] = int_Gamma x^m * phi_j(x) dS_e``."""
@@ -443,13 +483,13 @@ class GeometricBoundaryBasis:
             pts_all = self.curve.eval_points(u_flat)
             nu_all = np.asarray(normals_fn(pts_all), dtype=np.float64).reshape(u_flat.size, 2)
 
-        d_out = np.zeros((2, self._n_xs), dtype=np.float64)
+        d_out_full = np.zeros((2, self._n_full), dtype=np.float64)
         for m in range(2):
             nu_m = nu_all[:, m].reshape(self.n_panels, q_ord)
             loc_contrib = (nu_m * w_q[None, :]) @ phi_q
             for e in range(self.n_panels):
-                d_out[m, self._panel_dofs[e]] += loc_contrib[e]
-        return d_out
+                d_out_full[m, self._panel_dofs[e]] += loc_contrib[e]
+        return d_out_full[:, 1:-1].copy() if self.zero_endpoints else d_out_full
 
     def eval_basis(self, u: np.ndarray) -> sp.csr_matrix:
         """Evaluate all basis functions ``phi_j(u)`` at curve parameters ``u in [0, 1]`` -> ``(M, n_xs)``."""
@@ -468,6 +508,11 @@ class GeometricBoundaryBasis:
         rows = np.repeat(np.arange(m, dtype=np.int32), d_plus_1)
         cols = self._panel_dofs[e_idx].reshape(-1).astype(np.int32)
         data = vals.reshape(-1)
+        if self.zero_endpoints:
+            keep = (cols > 0) & (cols < self._n_full - 1)
+            rows = rows[keep]
+            cols = cols[keep] - 1
+            data = data[keep]
         return sp.csr_matrix((data, (rows, cols)), shape=(m, self._n_xs), dtype=np.float64)
 
     def min_tau_on_supports(
@@ -506,13 +551,16 @@ class GeometricBoundaryBasis:
         return vals
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "kind": "geometric_lagrange_1d",
             "curve": self.curve.to_dict(),
             "n_panels": int(self.n_panels),
             "degree": int(self.degree),
             "n_support_samples_per_panel": int(self._n_samp),
         }
+        if self.zero_endpoints:
+            payload["zero_endpoints"] = True
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> GeometricBoundaryBasis:
@@ -523,6 +571,7 @@ class GeometricBoundaryBasis:
             n_panels=int(data["n_panels"]),
             degree=int(data["degree"]),
             n_support_samples_per_panel=int(data.get("n_support_samples_per_panel", 7)),
+            zero_endpoints=bool(data.get("zero_endpoints", False)),
         )
 
 

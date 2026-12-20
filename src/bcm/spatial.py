@@ -578,6 +578,27 @@ def _build_dof_support_cells(V: fem.FunctionSpace) -> list[np.ndarray]:
     return [np.unique(np.asarray(cs, dtype=np.int32)) for cs in dof_cells]
 
 
+def _drop_open_boundary_endpoints(
+    control_mesh: dmesh.Mesh,
+    V_ctrl: fem.FunctionSpace,
+) -> np.ndarray | None:
+    """Return sorted interior DOF indices of ``V_ctrl`` dropping ``dGamma``, or ``None`` if closed."""
+    ctrl_tdim = control_mesh.topology.dim
+    ctrl_fdim = ctrl_tdim - 1
+    control_mesh.topology.create_connectivity(ctrl_fdim, ctrl_tdim)
+    bd_entities = dmesh.exterior_facet_indices(control_mesh.topology)
+    if bd_entities.size == 0:
+        return None
+    endpoint_dofs = np.unique(
+        fem.locate_dofs_topological(V_ctrl, ctrl_fdim, bd_entities)
+    ).astype(np.int64)
+    n_full = int(V_ctrl.dofmap.index_map.size_local * V_ctrl.dofmap.index_map_bs)
+    keep = np.setdiff1d(np.arange(n_full, dtype=np.int64), endpoint_dofs)
+    if keep.size == 0:
+        raise ValueError("Dropping partial-boundary endpoints left zero active H_0^1(Gamma) DOFs.")
+    return keep
+
+
 @dataclass
 class BoundaryControlSpace:
     """Spatial control basis on the active curved boundary ``Gamma subset dOmega``.
@@ -599,6 +620,7 @@ class BoundaryControlSpace:
     max_projection_distance: float = 0.0
     b_x_coords: np.ndarray | None = None
     d_normal: np.ndarray | None = None
+    active_ctrl_dofs: np.ndarray | None = None
     _ctrl_cell_samples: np.ndarray | None = None
     _ctrl_dof_cells: list[np.ndarray] | None = None
     _fine_cell_samples: np.ndarray | None = None
@@ -628,6 +650,7 @@ class BoundaryControlSpace:
         control_degree: int = 1,
         lagrange_variant: str = "auto",
         quadrature_degree: int | None = None,
+        zero_endpoints: bool = False,
     ) -> BoundaryControlSpace:
         """Construct ``V_Gamma`` directly on the codimension-1 curved boundary submesh of ``domain``."""
         active_facets = _select_active_facets(domain, facet_tags, gamma_tags, marker)
@@ -641,9 +664,23 @@ class BoundaryControlSpace:
         b_x_coords, d_normal = _assemble_native_harmonic_vectors(
             domain, entity_map, active_facets, V_ctrl, quadrature_degree
         )
-        n_xs = C.shape[0]
-        b_x = np.asarray(G_x @ np.ones(n_xs, dtype=np.float64), dtype=np.float64)
-        dof_coords = np.asarray(V_ctrl.tabulate_dof_coordinates()[:n_xs], dtype=np.float64)
+        n_full = C.shape[0]
+        b_x = np.asarray(G_x @ np.ones(n_full, dtype=np.float64), dtype=np.float64)
+        dof_coords = np.asarray(V_ctrl.tabulate_dof_coordinates()[:n_full], dtype=np.float64)
+        ctrl_dof_cells = _build_dof_support_cells(V_ctrl)
+
+        active_ctrl_dofs: np.ndarray | None = None
+        if zero_endpoints:
+            keep = _drop_open_boundary_endpoints(submesh, V_ctrl)
+            if keep is not None:
+                active_ctrl_dofs = keep
+                C = C[keep, :].tocsr()
+                G_x = G_x[keep, :][:, keep].tocsc()
+                b_x = b_x[keep].copy()
+                dof_coords = dof_coords[keep].copy()
+                b_x_coords = b_x_coords[:, keep].copy()
+                d_normal = d_normal[:, keep].copy()
+                ctrl_dof_cells = [ctrl_dof_cells[int(j)] for j in keep]
 
         return cls(
             submesh=submesh,
@@ -657,8 +694,9 @@ class BoundaryControlSpace:
             max_projection_distance=0.0,
             b_x_coords=b_x_coords,
             d_normal=d_normal,
+            active_ctrl_dofs=active_ctrl_dofs,
             _ctrl_cell_samples=_cell_sample_points(submesh),
-            _ctrl_dof_cells=_build_dof_support_cells(V_ctrl),
+            _ctrl_dof_cells=ctrl_dof_cells,
         )
 
     @classmethod
@@ -674,6 +712,7 @@ class BoundaryControlSpace:
         lagrange_variant: str = "auto",
         fine_trace_degree: int | None = None,
         quadrature_degree: int | None = None,
+        zero_endpoints: bool = False,
     ) -> BoundaryControlSpace:
         """Construct ``V_Gamma`` on an independent coarser boundary mesh projected onto ``Gamma_h``.
 
@@ -704,15 +743,16 @@ class BoundaryControlSpace:
         b_x_coords = np.ascontiguousarray((P.T @ b_x_coords_fine.T).T, dtype=np.float64)
         d_normal = np.ascontiguousarray((P.T @ d_normal_fine.T).T, dtype=np.float64)
 
-        n_xs = C.shape[0]
-        b_x = np.asarray(G_x @ np.ones(n_xs, dtype=np.float64), dtype=np.float64)
-        dof_coords = np.asarray(V_coarse.tabulate_dof_coordinates()[:n_xs], dtype=np.float64)
+        n_full = C.shape[0]
+        b_x = np.asarray(G_x @ np.ones(n_full, dtype=np.float64), dtype=np.float64)
+        dof_coords = np.asarray(V_coarse.tabulate_dof_coordinates()[:n_full], dtype=np.float64)
+        ctrl_dof_cells = _build_dof_support_cells(V_coarse)
 
         # Track both coarse support cells and fine cells touched by P[:, k] for strict support masking
         fine_dof_cells = _build_dof_support_cells(V_fine)
         P_csc = P.tocsc()
         ctrl_to_fine: list[np.ndarray] = []
-        for k in range(n_xs):
+        for k in range(n_full):
             start, end = P_csc.indptr[k], P_csc.indptr[k + 1]
             fine_dofs = P_csc.indices[start:end]
             fine_vals = P_csc.data[start:end]
@@ -721,6 +761,21 @@ class BoundaryControlSpace:
                 ctrl_to_fine.append(np.unique(np.concatenate(touched)))
             else:
                 ctrl_to_fine.append(np.empty(0, dtype=np.int32))
+
+        active_ctrl_dofs: np.ndarray | None = None
+        if zero_endpoints:
+            keep = _drop_open_boundary_endpoints(coarse_mesh, V_coarse)
+            if keep is not None:
+                active_ctrl_dofs = keep
+                P = P[:, keep].tocsr()
+                C = C[keep, :].tocsr()
+                G_x = G_x[keep, :][:, keep].tocsc()
+                b_x = b_x[keep].copy()
+                dof_coords = dof_coords[keep].copy()
+                b_x_coords = b_x_coords[:, keep].copy()
+                d_normal = d_normal[:, keep].copy()
+                ctrl_dof_cells = [ctrl_dof_cells[int(j)] for j in keep]
+                ctrl_to_fine = [ctrl_to_fine[int(j)] for j in keep]
 
         return cls(
             submesh=fine_submesh,
@@ -734,8 +789,9 @@ class BoundaryControlSpace:
             max_projection_distance=max_dist,
             b_x_coords=b_x_coords,
             d_normal=d_normal,
+            active_ctrl_dofs=active_ctrl_dofs,
             _ctrl_cell_samples=_cell_sample_points(coarse_mesh),
-            _ctrl_dof_cells=_build_dof_support_cells(V_coarse),
+            _ctrl_dof_cells=ctrl_dof_cells,
             _fine_cell_samples=_cell_sample_points(fine_submesh),
             _ctrl_to_fine_cells=ctrl_to_fine,
         )
@@ -758,7 +814,8 @@ class BoundaryControlSpace:
         if isinstance(tau, fem.Function):
             if tau.function_space is not self.V_ctrl and tau.function_space.mesh is not self.control_mesh:
                 raise ValueError("fem.Function tau must be defined on control_space.control_mesh.")
-            dof_vals = np.asarray(tau.x.array[:n_xs], dtype=np.float64)
+            n_full_ctrl = self.V_ctrl.dofmap.index_map.size_local * self.V_ctrl.dofmap.index_map_bs
+            dof_vals = np.asarray(tau.x.array[:n_full_ctrl], dtype=np.float64)
             dofmap = self.V_ctrl.dofmap
             n_cells = self.control_mesh.topology.index_map(self.control_mesh.topology.dim).size_local
             cell_mins = np.empty(n_cells, dtype=np.float64)
@@ -810,6 +867,8 @@ class BoundaryControlSpace:
         if isinstance(tau, fem.Function):
             if tau.function_space is not self.V_ctrl and tau.function_space.mesh is not self.control_mesh:
                 raise ValueError("fem.Function tau must be defined on control_space.control_mesh.")
+            if self.active_ctrl_dofs is not None:
+                return np.asarray(tau.x.array[self.active_ctrl_dofs], dtype=np.float64).copy()
             return np.asarray(tau.x.array[:n_xs], dtype=np.float64).copy()
         if callable(tau):
             pts_3xN = np.ascontiguousarray(self.dof_coords[:n_xs].T, dtype=np.float64)
@@ -825,7 +884,11 @@ class BoundaryControlSpace:
         if arr.size != self.n_xs:
             raise ValueError(f"Expected {self.n_xs} boundary DOF values, got {arr.size}.")
         fn = fem.Function(self.V_ctrl)
-        fn.x.array[: self.n_xs] = arr
+        fn.x.array[:] = 0.0
+        if self.active_ctrl_dofs is not None:
+            fn.x.array[self.active_ctrl_dofs] = arr
+        else:
+            fn.x.array[: self.n_xs] = arr
         fn.x.scatter_forward()
         return fn
 
@@ -1212,3 +1275,177 @@ class GeometricAcquisitionSpace:
             C_rec=C_rec,
             max_projection_distance=max_snap,
         )
+
+
+def _tabulate_space_at_points(
+    mesh: dmesh.Mesh,
+    V_src: fem.FunctionSpace,
+    pts: np.ndarray,
+    max_candidates: int = 12,
+) -> sp.csr_matrix:
+    """Evaluate all basis functions of ``V_src`` on curved boundary ``mesh`` at points ``pts``."""
+    tdim = mesh.topology.dim
+    n_src = int(V_src.dofmap.index_map.size_local * V_src.dofmap.index_map_bs)
+    n_cells = mesh.topology.index_map(tdim).size_local
+    n_pts = int(pts.shape[0])
+    if n_pts == 0:
+        return sp.csr_matrix((0, n_src), dtype=np.float64)
+
+    cmap = _geometry_cmap(mesh)
+    gdofs = _geometry_dofmap(mesh)[:n_cells]
+    x_geom = mesh.geometry.x
+    geom_el = basix.create_element(
+        basix.ElementFamily.P, mesh.basix_cell(), cmap.degree, cmap.variant
+    )
+    centroids = np.mean(x_geom[gdofs[:, : tdim + 1]], axis=1)
+    k_query = min(int(max_candidates), n_cells)
+    tree = cKDTree(centroids)
+    _, cand_cells = tree.query(pts, k=k_query)
+    if k_query == 1:
+        cand_cells = cand_cells.reshape(-1, 1)
+
+    basix_el = V_src.element.basix_element
+    dofmap = V_src.dofmap
+
+    rows: list[int] = []
+    cols: list[int] = []
+    vals: list[float] = []
+    for a in range(n_pts):
+        pt = pts[a]
+        best_cell = -1
+        best_xi = np.zeros(tdim, dtype=np.float64)
+        best_dist = float("inf")
+        for cell_idx in cand_cells[a]:
+            c_idx = int(cell_idx)
+            xi_c, dist_c = _closest_point_on_curved_cell(pt, x_geom[gdofs[c_idx]], geom_el, tdim)
+            if dist_c < best_dist:
+                best_dist = dist_c
+                best_xi = xi_c
+                best_cell = c_idx
+                if best_dist <= 1e-13:
+                    break
+        phi_vals = basix_el.tabulate(0, best_xi.reshape(1, -1))[0, 0, :, 0]
+        cell_dofs = dofmap.cell_dofs(best_cell)
+        for local_i, dof_k in enumerate(cell_dofs):
+            v = float(phi_vals[local_i])
+            if abs(v) > 1e-15:
+                rows.append(a)
+                cols.append(int(dof_k))
+                vals.append(v)
+
+    return sp.csr_matrix(
+        (
+            np.asarray(vals, dtype=np.float64),
+            (np.asarray(rows, dtype=np.int32), np.asarray(cols, dtype=np.int32)),
+        ),
+        shape=(n_pts, n_src),
+        dtype=np.float64,
+    )
+
+
+def assemble_dirichlet_prolongation(
+    domain: dmesh.Mesh,
+    V_fem: fem.FunctionSpace,
+    control_space: BoundaryControlSpace | GeometricAcquisitionSpace,
+    boundary_dofs: np.ndarray,
+    *,
+    facet_tags: dmesh.MeshTags | None = None,
+    gamma_tags: int | Sequence[int] | None = None,
+    marker: Callable[[np.ndarray], np.ndarray] | None = None,
+    enforce_zero_on_partial_endpoints: bool = True,
+) -> sp.csr_matrix:
+    """Build sparse Dirichlet prolongation ``P: V_ctrl(Gamma) -> V_fem(dOmega)`` of shape ``(|B|, N_xs)``.
+
+    Rows correspond to ``boundary_dofs`` (all exterior DOFs on ``dOmega``). Rows outside the
+    active boundary ``Gamma`` (and shared corner/endpoint DOFs on ``dGamma`` when ``Gamma subsetneq dOmega``
+    and ``enforce_zero_on_partial_endpoints=True``) are strictly zero so homogeneous Dirichlet
+    values on ``dOmega \\ Gamma`` are preserved without corner discontinuities.
+    """
+    b_arr = np.asarray(boundary_dofs, dtype=np.int64).reshape(-1)
+    n_B = int(b_arr.size)
+    n_xs = int(control_space.n_xs)
+    b_pos = {int(g): idx for idx, g in enumerate(b_arr)}
+
+    tdim = domain.topology.dim
+    fdim = tdim - 1
+    active_facets = _select_active_facets(domain, facet_tags, gamma_tags, marker)
+    ext_facets = np.unique(dmesh.exterior_facet_indices(domain.topology)).astype(np.int32)
+    gamma_dofs = np.unique(fem.locate_dofs_topological(V_fem, fdim, active_facets)).astype(np.int64)
+
+    inactive_facets = np.setdiff1d(ext_facets, active_facets)
+    if inactive_facets.size > 0 and enforce_zero_on_partial_endpoints:
+        inactive_dofs = np.unique(
+            fem.locate_dofs_topological(V_fem, fdim, inactive_facets)
+        ).astype(np.int64)
+        active_fem_dofs = np.setdiff1d(gamma_dofs, inactive_dofs)
+    else:
+        active_fem_dofs = gamma_dofs
+
+    if active_fem_dofs.size == 0:
+        return sp.csr_matrix((n_B, n_xs), dtype=np.float64)
+
+    fem_coords = np.asarray(V_fem.tabulate_dof_coordinates()[active_fem_dofs], dtype=np.float64)
+    b_rows = np.array([b_pos[int(d)] for d in active_fem_dofs], dtype=np.int32)
+
+    if isinstance(control_space, GeometricAcquisitionSpace):
+        u_p, _ = control_space.geom_basis.curve.project_points(fem_coords)
+        Phi_act = control_space.geom_basis.eval_basis(u_p).tocsr()
+    else:
+        Phi_full = _tabulate_space_at_points(
+            control_space.control_mesh, control_space.V_ctrl, fem_coords
+        )
+        if control_space.active_ctrl_dofs is not None:
+            Phi_act = Phi_full[:, control_space.active_ctrl_dofs].tocsr()
+        else:
+            Phi_act = Phi_full.tocsr()
+
+    Phi_coo = Phi_act.tocoo()
+    mapped_rows = b_rows[Phi_coo.row]
+    return sp.csr_matrix(
+        (
+            Phi_coo.data.astype(np.float64, copy=False),
+            (mapped_rows, Phi_coo.col.astype(np.int32, copy=False)),
+        ),
+        shape=(n_B, n_xs),
+        dtype=np.float64,
+    )
+
+
+def assemble_dirichlet_receiver_weights(
+    domain: dmesh.Mesh,
+    V_fem: fem.FunctionSpace,
+    boundary_dofs: np.ndarray,
+    *,
+    facet_tags: dmesh.MeshTags | None = None,
+    receiver_tags: int | Sequence[int] | None = None,
+    marker: Callable[[np.ndarray], np.ndarray] | None = None,
+    pde_form: str = "divergence",
+) -> np.ndarray:
+    """Build nodal receiver evaluation matrix ``Phi_R`` on ``R subset dOmega`` for D-to-N flux traces.
+
+    Returns shape ``(1, |B|)`` containing ``[1_R]`` for ``pde_form='divergence'`` and shape
+    ``(3, |B|)`` containing ``[1_R, x1_R, x2_R]`` for ``pde_form='non_divergence'``, with zero
+    entries outside the receiver aperture ``R``.
+    """
+    if pde_form not in ("divergence", "non_divergence"):
+        raise ValueError(f"Unsupported pde_form {pde_form!r}; expected 'divergence' or 'non_divergence'.")
+
+    b_arr = np.asarray(boundary_dofs, dtype=np.int64).reshape(-1)
+    n_B = int(b_arr.size)
+    tdim = domain.topology.dim
+    fdim = tdim - 1
+    r_facets = _select_active_facets(domain, facet_tags, receiver_tags, marker)
+    r_dofs = np.unique(fem.locate_dofs_topological(V_fem, fdim, r_facets)).astype(np.int64)
+    in_R = np.isin(b_arr, r_dofs)
+
+    if pde_form == "divergence":
+        Phi_R = np.zeros((1, n_B), dtype=np.float64)
+        Phi_R[0, in_R] = 1.0
+        return Phi_R
+
+    coords_B = np.asarray(V_fem.tabulate_dof_coordinates()[b_arr], dtype=np.float64)
+    Phi_R = np.zeros((3, n_B), dtype=np.float64)
+    Phi_R[0, in_R] = 1.0
+    Phi_R[1, in_R] = coords_B[in_R, 0]
+    Phi_R[2, in_R] = coords_B[in_R, 1]
+    return Phi_R
