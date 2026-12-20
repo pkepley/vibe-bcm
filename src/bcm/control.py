@@ -16,7 +16,7 @@ import scipy.sparse.linalg as spla
 
 from bcm.connecting import ConnectingLinearOperator
 from bcm.spatial import BoundaryControlSpace
-from bcm.temporal import CubicBSplineBasis
+from bcm.temporal import CubicBSplineBasis, quadrature_weights
 
 
 def build_spacetime_gram(G_t: sp.spmatrix, G_x: sp.spmatrix) -> sp.csc_matrix:
@@ -28,6 +28,154 @@ def build_volume_rhs(basis: CubicBSplineBasis, b_x: np.ndarray) -> np.ndarray:
     """Assemble the exact volume control RHS ``b[i, j] = (int (T-t) psi_i dt) * (int phi_j dS_e)``."""
     b_t = basis.volume_rhs()
     return np.kron(b_t, np.asarray(b_x, dtype=np.float64)).astype(np.float64, copy=False)
+
+
+def contract_receiver_functional(
+    S_phi: np.ndarray,
+    t_r: np.ndarray,
+    t_s: np.ndarray,
+    T: float,
+    *,
+    quadrature: str = "auto",
+) -> np.ndarray:
+    """Return ``r_phi`` of shape ``(N_t_s, N_x)`` with ``r_phi[i, j] = int_0^T (T - t) S_phi[j](t - t_i) dt``.
+
+    Uses the same composite temporal quadrature rule (Simpson by default when uniform with even
+    subintervals, matching ``bcm.connecting``) and shift indexing on commensurate grids, with
+    cubic interpolation fallback for non-commensurate ``t_s``. Flatten with ``.reshape(-1)`` to
+    match ``BoundaryControlSpace`` row-major ``(i, j)`` ordering.
+    """
+    S_arr = np.asarray(S_phi, dtype=np.float64)
+    if S_arr.ndim != 2:
+        raise ValueError(f"Expected S_phi of shape (N_x, N_t_r), got {S_arr.shape}.")
+    t_r_arr = np.asarray(t_r, dtype=np.float64).reshape(-1)
+    t_s_arr = np.asarray(t_s, dtype=np.float64).reshape(-1)
+    T_val = float(T)
+    if S_arr.shape[1] != t_r_arr.size:
+        raise ValueError(
+            f"S_phi time length {S_arr.shape[1]} does not match len(t_r)={t_r_arr.size}."
+        )
+
+    mask_T = t_r_arr <= T_val + 1e-12
+    t_T = t_r_arr[mask_T]
+    if t_T.size < 2:
+        raise ValueError(f"Need at least 2 recording instants on [0, T], got {t_T.size}.")
+
+    diffs_T = np.diff(t_T)
+    dt_r = float(diffs_T[0])
+    is_uniform = bool(np.allclose(diffs_T, dt_r, rtol=1e-9, atol=1e-12))
+    if is_uniform:
+        w_T = quadrature_weights(t_T.size, dt_r, rule=quadrature)
+    else:
+        w_T = np.empty_like(t_T)
+        w_T[0] = 0.5 * (t_T[1] - t_T[0])
+        w_T[-1] = 0.5 * (t_T[-1] - t_T[-2])
+        w_T[1:-1] = 0.5 * (t_T[2:] - t_T[:-2])
+
+    wb = w_T * (T_val - t_T)
+    n_ts = int(t_s_arr.size)
+    n_x = int(S_arr.shape[0])
+    n_T = int(t_T.size)
+    r_phi = np.zeros((n_ts, n_x), dtype=np.float64)
+
+    interp_fn: Any = None
+    for i, ti in enumerate(t_s_arr):
+        ti_f = float(ti)
+        if is_uniform and dt_r > 0.0:
+            shift = round(ti_f / dt_r)
+            if shift >= 0 and abs(shift * dt_r - ti_f) <= 1e-10 * max(1.0, T_val):
+                if shift < n_T:
+                    r_phi[i] = S_arr[:, : n_T - shift] @ wb[shift:]
+                continue
+
+        tau = t_T - ti_f
+        valid = tau >= -1e-12
+        if not np.any(valid):
+            continue
+        tau_v = np.clip(tau[valid], 0.0, t_r_arr[-1])
+        if is_uniform and dt_r > 0.0:
+            idx = np.rint(tau_v / dt_r).astype(np.int64)
+            idx = np.clip(idx, 0, t_r_arr.size - 1)
+            if np.allclose(tau_v, t_r_arr[idx], atol=1e-11):
+                r_phi[i] = S_arr[:, idx] @ wb[valid]
+                continue
+        if interp_fn is None:
+            from scipy.interpolate import interp1d
+
+            interp_fn = interp1d(
+                t_r_arr, S_arr, axis=1, kind="cubic", bounds_error=False, fill_value=0.0
+            )
+        r_phi[i] = interp_fn(tau_v) @ wb[valid]
+
+    return r_phi
+
+
+def build_volume_rhs_from_dataset(
+    dataset: Any,
+    *,
+    quadrature: str = "simpson",
+) -> np.ndarray:
+    """Build the full-space volume RHS ``q_one`` matching ``dataset.bc_type``.
+
+    - ``bc_type == 'neumann'``: geometric ``q_one = +b_one = b_t kron b_x``.
+    - ``bc_type == 'dirichlet'``: data-dependent ``q_one = -r_one`` contracted from ``dataset.S_one``.
+    """
+    bc_type = getattr(dataset, "bc_type", "neumann")
+    if bc_type == "neumann":
+        return build_volume_rhs(dataset.basis, dataset.b_x)
+    if bc_type == "dirichlet":
+        if dataset.S_one is None:
+            raise ValueError(
+                "bc_type='dirichlet' requires dataset.S_one to construct the volume RHS q_one = -r_one."
+            )
+        r_one = contract_receiver_functional(
+            dataset.S_one,
+            dataset.grid.times,
+            dataset.basis.knots,
+            dataset.T,
+            quadrature=quadrature,
+        )
+        return (-r_one).reshape(-1).astype(np.float64, copy=False)
+    raise ValueError(f"Unsupported dataset.bc_type {bc_type!r}; expected 'neumann' or 'dirichlet'.")
+
+
+def relative_alpha_metrics(
+    alpha: float,
+    K_tilde: np.ndarray | ConnectingLinearOperator,
+    G: sp.spmatrix | None = None,
+) -> dict[str, float]:
+    """Compute raw and scale-normalized regularization ratios for N-to-D vs. D-to-N comparisons.
+
+    Returns a dict with ``alpha``, ``k_spectral_norm`` (``||K_tilde||_2``), ``alpha_rel_spectral``
+    (``alpha / ||K_tilde||_2``), and (when dense ``K_tilde`` and ``G`` are provided) ``alpha_rel_trace``
+    (``alpha / (tr(K_tilde) / tr(G))``).
+    """
+    alpha_f = float(alpha)
+    if isinstance(K_tilde, np.ndarray):
+        n = K_tilde.shape[0]
+        if n <= 1200:
+            eigs = scipy.linalg.eigvalsh(0.5 * (K_tilde + K_tilde.T))
+            k_norm = float(max(abs(float(eigs[0])), abs(float(eigs[-1]))))
+        else:
+            ev = spla.eigsh(K_tilde, k=1, which="LM", return_eigenvectors=False)
+            k_norm = float(abs(ev[0]))
+        tr_k = float(np.trace(K_tilde))
+    else:
+        ev = spla.eigsh(K_tilde, k=1, which="LM", return_eigenvectors=False)
+        k_norm = float(abs(ev[0]))
+        tr_k = float("nan")
+
+    out: dict[str, float] = {
+        "alpha": alpha_f,
+        "k_spectral_norm": k_norm,
+        "alpha_rel_spectral": alpha_f / k_norm if k_norm > 0.0 else float("nan"),
+    }
+    if G is not None and math.isfinite(tr_k):
+        tr_g = float(np.sum(G.diagonal()))
+        ratio = tr_k / tr_g if tr_g > 0.0 else float("nan")
+        out["trace_scale"] = ratio
+        out["alpha_rel_trace"] = alpha_f / ratio if (math.isfinite(ratio) and ratio > 0.0) else float("nan")
+    return out
 
 
 def compute_support_mask(
@@ -328,6 +476,33 @@ class BCVolumeEstimator:
     def clear_cache(self) -> None:
         """Clear cached control solve results."""
         self._mask_cache.clear()
+
+    @classmethod
+    def from_dataset(
+        cls,
+        dataset: Any,
+        K_tilde: np.ndarray | ConnectingLinearOperator,
+        G: sp.spmatrix,
+        control_space: Any | None = None,
+        *,
+        quadrature: str = "simpson",
+        **kwargs: Any,
+    ) -> BCVolumeEstimator:
+        """Construct a ``BCVolumeEstimator`` with ``q_one`` automatically matched to ``dataset.bc_type``."""
+        space = control_space if control_space is not None else dataset.control_basis
+        if space is None:
+            raise ValueError(
+                "control_space must be provided when dataset.control_basis is None."
+            )
+        q_one = build_volume_rhs_from_dataset(dataset, quadrature=quadrature)
+        return cls(
+            K_tilde=K_tilde,
+            G=G,
+            b=q_one,
+            basis=dataset.basis,
+            control_space=space,
+            **kwargs,
+        )
 
     def solve_for_tau(
         self,

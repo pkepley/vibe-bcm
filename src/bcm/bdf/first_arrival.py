@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from typing import Literal
 
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
@@ -85,9 +86,10 @@ def pick_boundary_distances_from_traces(
     receiver_coords: np.ndarray | None = None,
     peak_rel_thresh: float = 0.45,
     snr_mult: float = 5.0,
-    self_peak_offset_dt_s: float = 1.5,
+    self_peak_offset_dt_s: float | None = None,
     conservative_shift: float = 0.0,
     enforce_metric_closure: bool = True,
+    bc_type: Literal["neumann", "dirichlet"] = "neumann",
 ) -> FirstArrivalResult:
     """Estimate symmetric boundary-to-boundary travel times ``D_gamma[k, j]`` purely from recorded traces.
 
@@ -152,10 +154,18 @@ def pick_boundary_distances_from_traces(
         traces_kj = D_arr
         sig_pick = sigma_est
 
+    if bc_type not in ("neumann", "dirichlet"):
+        raise ValueError(f"Unsupported bc_type {bc_type!r}; expected 'neumann' or 'dirichlet'.")
+    if self_peak_offset_dt_s is None:
+        offset_dt_s = 1.5 if bc_type == "neumann" else 0.25
+    else:
+        offset_dt_s = float(self_peak_offset_dt_s)
+
+    self_sign = -1.0 if bc_type == "dirichlet" else 1.0
     t_self_all = np.array(
         [
             _pick_first_positive_peak_time(
-                traces_kj[j, j, :],
+                self_sign * traces_kj[j, j, :],
                 t_arr,
                 float(dt_s),
                 dt_r,
@@ -168,7 +178,7 @@ def pick_boundary_distances_from_traces(
         dtype=np.float64,
     )
     t_self_peak = float(np.median(t_self_all))
-    t_cal = max(0.0, t_self_peak - float(self_peak_offset_dt_s) * float(dt_s))
+    t_cal = max(0.0, t_self_peak - offset_dt_s * float(dt_s))
 
     D_hat = np.full((n_xs, n_xs), np.nan, dtype=np.float64)
     np.fill_diagonal(D_hat, 0.0)

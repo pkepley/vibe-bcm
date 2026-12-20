@@ -10,6 +10,7 @@ import numpy as np
 import scipy.sparse.linalg as spla
 
 from bcm.boundary_basis import GeometricBoundaryBasis, SpatialBasisProtocol
+from bcm.control import contract_receiver_functional
 from bcm.forward import TraceDataset
 from bcm.spatial import BoundaryControlSpace, GeometricAcquisitionSpace
 from bcm.temporal import quadrature_weights
@@ -19,14 +20,15 @@ from bcm.temporal import quadrature_weights
 class HarmonicFunctionalVectors:
     """Precomputed dual vectors ``q_phi`` such that ``B(f, phi) = q_phi @ f``."""
 
-    q_one: np.ndarray  # shape (N_t * N_x,), equals b_one (since d_nu(1) = 0)
+    q_one: np.ndarray  # shape (N_t * N_x,); +b_one (N-to-D) or -r_one (D-to-N)
     q_x1: np.ndarray  # shape (N_t * N_x,)
     q_x2: np.ndarray  # shape (N_t * N_x,)
-    b_x1: np.ndarray  # source term <f, b * x1>
-    r_x1: np.ndarray  # receiver term <Lambda^T f, b * d_nu(x1)>
+    b_x1: np.ndarray  # source term: <f, b * x1> (N-to-D) or -<f, b * nu_1> (D-to-N)
+    r_x1: np.ndarray  # receiver contraction r_{d_nu x1} (N-to-D) or r_{x1} (D-to-N)
     b_x2: np.ndarray
     r_x2: np.ndarray
     path_used: str = ""
+    bc_type: str = "neumann"
 
 
 def _resolve_coordinate_rhs(
@@ -135,34 +137,78 @@ def _resolve_projected_normal_coeffs(
     return gamma_0, gamma_1
 
 
+def _resolve_outward_normal_rhs(
+    space: Any,
+    dataset: TraceDataset,
+    outward_normals_gamma: np.ndarray | Callable[[np.ndarray], np.ndarray] | None,
+) -> np.ndarray:
+    """Return shape ``(2, N_xs)`` array ``d_normal[m, j] = int_Gamma nu_out_m(x) * phi_j(x) dS_e``."""
+    n_xs = int(space.n_xs)
+    if outward_normals_gamma is not None:
+        if callable(outward_normals_gamma):
+            if hasattr(space, "outward_normal_rhs"):
+                d_norm = np.asarray(
+                    space.outward_normal_rhs(normals_fn=outward_normals_gamma), dtype=np.float64
+                )
+            else:
+                nu_nodes = np.asarray(
+                    outward_normals_gamma(space.dof_coords[:n_xs]), dtype=np.float64
+                ).reshape(n_xs, 2)
+                d_norm = np.vstack([space.G_x @ nu_nodes[:, 0], space.G_x @ nu_nodes[:, 1]])
+        else:
+            arr = np.asarray(outward_normals_gamma, dtype=np.float64)
+            if arr.shape == (2, n_xs):
+                d_norm = arr.copy()
+            elif arr.shape == (n_xs, 2):
+                d_norm = np.vstack([space.G_x @ arr[:, 0], space.G_x @ arr[:, 1]])
+            else:
+                raise ValueError(
+                    f"Expected outward_normals_gamma of shape ({n_xs}, 2) or (2, {n_xs}), got {arr.shape}."
+                )
+    else:
+        d_norm = None
+        if getattr(space, "d_normal", None) is not None:
+            d_norm = np.asarray(space.d_normal, dtype=np.float64)
+        elif hasattr(space, "outward_normal_rhs"):
+            d_norm = np.asarray(space.outward_normal_rhs(), dtype=np.float64)
+        elif dataset.d_normal is not None:
+            d_norm = np.asarray(dataset.d_normal, dtype=np.float64)
+
+    if d_norm is None:
+        raise ValueError(
+            "Cannot determine outward-normal boundary load d_normal on Gamma for D-to-N harmonic functionals; "
+            "pass outward_normals_gamma or provide a space/dataset with outward normals."
+        )
+    if d_norm.shape != (2, n_xs):
+        raise ValueError(f"Expected d_normal of shape (2, {n_xs}), got {d_norm.shape}.")
+    return d_norm
+
+
 def build_harmonic_functionals(
     space: BoundaryControlSpace | GeometricAcquisitionSpace | GeometricBoundaryBasis,
     dataset: TraceDataset,
     outward_normals_gamma: np.ndarray | Callable[[np.ndarray], np.ndarray] | None = None,
     *,
     quadrature: str = "simpson",
-    prefer_path: Literal["auto", "S_normal", "discrete_receivers", "projected_D"] = "auto",
+    prefer_path: Literal["auto", "S_normal", "S_dirichlet", "discrete_receivers", "projected_D"] = "auto",
 ) -> HarmonicFunctionalVectors:
     """Build ``q_1, q_x1, q_x2`` for Proposition 6. Raises if ``dataset.pde_form != 'non_divergence'``.
 
-    Supports all three receiver-term assembly paths from the specification:
-    - ``"S_normal"`` (Path 1, preferred when ``dataset.S_normal`` is recorded on ``R``):
-      uses ``g_j^{(x^k)}(t_n) = S_normal[k, j, n]`` directly (exact on curved boundaries and
-      supports extended receiver apertures ``R supset Gamma``).
-    - ``"discrete_receivers"`` (Path 3, IC-1 compliant when ``dataset.U_rec`` and receiver weights
-      are present on ``R = Gamma``): ``g_j^{(x^m)}(t_n) = sum_p w_{x,p} nu_out_m(x_{r,p}) U_rec[p, j, n]``.
-    - ``"projected_D"`` (Path 2, when ``R = Gamma`` using ``dataset.D``):
-      solves ``G_x gamma^{(x^m)} = d^{(x^m)}`` and contracts ``g_j^{(x^m)}(t_n) = sum_k gamma_k D[k, j, n]``.
+    Branches automatically on ``dataset.bc_type``:
+    - ``"neumann"``: ``q_1 = +b_1``, ``q_{x^k} = b_{x^k} - r_{d_nu x^k}`` via ``S_normal``,
+      ``discrete_receivers``, or ``projected_D``.
+    - ``"dirichlet"``: ``q_1 = -r_1``, ``q_{x^k} = -r_{x^k} - b_{nu_out, k}`` using
+      ``dataset.S_one``, ``dataset.S_x1``, ``dataset.S_x2`` and outward-normal load ``d_normal``.
     """
     if dataset.pde_form != "non_divergence":
         raise ValueError(
             f"Proposition 6 harmonic functionals require dataset.pde_form == 'non_divergence', "
             f"got {dataset.pde_form!r}."
         )
-    if prefer_path not in ("auto", "S_normal", "discrete_receivers", "projected_D"):
+    if prefer_path not in ("auto", "S_normal", "S_dirichlet", "discrete_receivers", "projected_D"):
         raise ValueError(
             f"Unsupported prefer_path {prefer_path!r}; expected 'auto', 'S_normal', "
-            f"'discrete_receivers', or 'projected_D'."
+            f"'S_dirichlet', 'discrete_receivers', or 'projected_D'."
         )
     if space.n_xs != dataset.n_xs:
         raise ValueError(
@@ -174,9 +220,40 @@ def build_harmonic_functionals(
     n_ts = basis.n_ts
     n_xs = space.n_xs
     n_tr_T = grid.n_tr_T
-
-    # 1. Source-side vectors b_phi = b_t kron b_x^(phi)
     b_t = basis.volume_rhs()
+
+    if getattr(dataset, "bc_type", "neumann") == "dirichlet":
+        if dataset.S_one is None or dataset.S_x1 is None or dataset.S_x2 is None:
+            raise ValueError(
+                "bc_type='dirichlet' harmonic functionals require dataset.S_one, S_x1, and S_x2."
+            )
+        r_one = contract_receiver_functional(
+            dataset.S_one, grid.times, basis.knots, dataset.T, quadrature=quadrature
+        ).reshape(-1)
+        r_x1 = contract_receiver_functional(
+            dataset.S_x1, grid.times, basis.knots, dataset.T, quadrature=quadrature
+        ).reshape(-1)
+        r_x2 = contract_receiver_functional(
+            dataset.S_x2, grid.times, basis.knots, dataset.T, quadrature=quadrature
+        ).reshape(-1)
+
+        d_normal = _resolve_outward_normal_rhs(space, dataset, outward_normals_gamma)
+        b_nu1 = np.kron(b_t, d_normal[0]).astype(np.float64, copy=False)
+        b_nu2 = np.kron(b_t, d_normal[1]).astype(np.float64, copy=False)
+
+        return HarmonicFunctionalVectors(
+            q_one=-r_one,
+            q_x1=-r_x1 - b_nu1,
+            q_x2=-r_x2 - b_nu2,
+            b_x1=-b_nu1,
+            r_x1=r_x1,
+            b_x2=-b_nu2,
+            r_x2=r_x2,
+            path_used="S_dirichlet",
+            bc_type="dirichlet",
+        )
+
+    # 1. Source-side vectors b_phi = b_t kron b_x^(phi) (N-to-D)
     b_x_one = np.asarray(space.b_x, dtype=np.float64).reshape(n_xs)
     b_x1_s, b_x2_s = _resolve_coordinate_rhs(space, dataset)
 
@@ -199,6 +276,9 @@ def build_harmonic_functionals(
             chosen_path = "projected_D"
     else:
         chosen_path = prefer_path
+
+    if chosen_path == "S_dirichlet":
+        raise ValueError("prefer_path='S_dirichlet' is only valid for dataset.bc_type == 'dirichlet'.")
 
     if chosen_path == "S_normal":
         if dataset.S_normal is None:
@@ -260,4 +340,5 @@ def build_harmonic_functionals(
         b_x2=b_x2,
         r_x2=r_x2,
         path_used=chosen_path,
+        bc_type="neumann",
     )

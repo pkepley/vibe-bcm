@@ -136,6 +136,33 @@ def inject_normal_trace_noise(
     return res.D_noisy, res.delta_D, res.sigma_abs
 
 
+def inject_scalar_trace_noise(
+    S: np.ndarray,
+    noise_level_rel: float,
+    *,
+    seed: int = 1,
+    corr_time: float | None = None,
+    dt_r: float | None = None,
+    mode: str = "rms",
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Inject seeded Gaussian noise into a 2D scalar trace array ``S`` of shape ``(N_xs, N_tr)``.
+
+    Returns ``(S_noisy, delta_S, sigma_abs)`` with ``delta_S[:, 0] = 0``.
+    """
+    S_arr = np.asarray(S, dtype=np.float64)
+    if S_arr.ndim != 2:
+        raise ValueError(f"Expected 2D scalar trace S of shape (N_xs, N_tr), got {S_arr.shape}.")
+    res = inject_trace_noise(
+        S_arr[None, :, :],
+        noise_level_rel,
+        seed=seed,
+        corr_time=corr_time,
+        dt_r=dt_r,
+        mode=mode,
+    )
+    return res.D_noisy[0], res.delta_D[0], res.sigma_abs
+
+
 def inject_dataset_noise(
     dataset: Any,
     noise_level_rel: float,
@@ -144,7 +171,7 @@ def inject_dataset_noise(
     corr_time: float | None = None,
     mode: str = "rms",
 ) -> tuple[Any, NoisyTraceResult]:
-    """Return a copy of ``TraceDataset`` with independent noise injected into ``D``, ``S_normal``, and ``U_rec``."""
+    """Return a copy of ``TraceDataset`` with independent noise injected into ``D`` and all recorded ``S_*``/``U_rec``."""
     from dataclasses import replace
 
     dt_r = float(dataset.dt_r)
@@ -178,6 +205,37 @@ def inject_dataset_noise(
         )
         U_noisy = res_U.D_noisy
 
+    S_one_noisy = None
+    if getattr(dataset, "S_one", None) is not None:
+        S_one_noisy, _, _ = inject_scalar_trace_noise(
+            dataset.S_one,
+            noise_level_rel,
+            seed=int(seed) + 30013,
+            corr_time=corr_time,
+            dt_r=dt_r,
+            mode=mode,
+        )
+    S_x1_noisy = None
+    if getattr(dataset, "S_x1", None) is not None:
+        S_x1_noisy, _, _ = inject_scalar_trace_noise(
+            dataset.S_x1,
+            noise_level_rel,
+            seed=int(seed) + 40009,
+            corr_time=corr_time,
+            dt_r=dt_r,
+            mode=mode,
+        )
+    S_x2_noisy = None
+    if getattr(dataset, "S_x2", None) is not None:
+        S_x2_noisy, _, _ = inject_scalar_trace_noise(
+            dataset.S_x2,
+            noise_level_rel,
+            seed=int(seed) + 50021,
+            corr_time=corr_time,
+            dt_r=dt_r,
+            mode=mode,
+        )
+
     meta = dict(dataset.metadata)
     meta["injected_noise_rel"] = float(noise_level_rel)
     meta["injected_noise_seed"] = int(seed)
@@ -185,6 +243,9 @@ def inject_dataset_noise(
         dataset,
         D=res_D.D_noisy,
         S_normal=S_noisy,
+        S_one=S_one_noisy,
+        S_x1=S_x1_noisy,
+        S_x2=S_x2_noisy,
         U_rec=U_noisy,
         metadata=meta,
     )
