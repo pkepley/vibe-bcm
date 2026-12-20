@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import math
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from scipy.integrate import quad
@@ -429,20 +429,35 @@ class AnalyticalOracle(TravelTimeOracle):
             inside[start:end] = phi <= 0.0
         return float(np.sum(weights[inside]))
 
-    def exact_domain_volume(self, tau_fn: Callable[[np.ndarray], np.ndarray]) -> float:
-        """Return exact unweighted Euclidean volume ``Vol_e(M(tau))``."""
+    def exact_domain_volume(
+        self,
+        tau_fn: Callable[[np.ndarray], np.ndarray],
+        *,
+        volume_weight: Literal["euclidean", "riemannian"] = "euclidean",
+    ) -> float:
+        """Return exact Euclidean ``Vol_e(M(tau))`` or Riemannian ``Vol_g(M(tau)) = c0^{-2} Vol_e(M(tau))``."""
+        if volume_weight not in ("euclidean", "riemannian"):
+            raise ValueError(
+                f"volume_weight must be 'euclidean' or 'riemannian', got {volume_weight!r}."
+            )
+        weight_scale = (1.0 / (self.c0 * self.c0)) if volume_weight == "riemannian" else 1.0
+
         if isinstance(tau_fn, (int, float, np.floating, np.integer)):
             s_val = float(tau_fn)
             if self.geometry == "flat_rectangle":
-                return self._exact_volume_flat_cap_profile(s_val, [])
-            return self._exact_volume_disk_cap_profile(s_val, [])
+                vol = self._exact_volume_flat_cap_profile(s_val, [])
+            else:
+                vol = self._exact_volume_disk_cap_profile(s_val, [])
+            return float(weight_scale * vol)
 
         # Fast machine-precision path for structured TauProfile objects (slab, single cap, union of caps)
         if getattr(tau_fn, "is_exact_cap_profile", False):
             slab_depth = float(getattr(tau_fn, "slab_depth", 0.0))
             peaks: list[tuple[np.ndarray, float]] = list(getattr(tau_fn, "peaks", ()))
             if self.geometry == "flat_rectangle":
-                return self._exact_volume_flat_cap_profile(slab_depth, peaks)
-            return self._exact_volume_disk_cap_profile(slab_depth, peaks)
+                vol = self._exact_volume_flat_cap_profile(slab_depth, peaks)
+            else:
+                vol = self._exact_volume_disk_cap_profile(slab_depth, peaks)
+            return float(weight_scale * vol)
 
-        return self._fallback_quadrature_volume(tau_fn)
+        return float(weight_scale * self._fallback_quadrature_volume(tau_fn))

@@ -225,6 +225,7 @@ def create_adapted_rectangle_with_active_top_2d(
     high_order_optimize: int = 2,
     h_gamma: float | None = None,
     transition_width: float = 0.35,
+    receiver_x: tuple[float, float] | None = None,
 ) -> MeshBundle:
     """Create a 2D adapted rectangle with an exact tagged active segment ``Gamma`` on its top edge.
 
@@ -233,7 +234,8 @@ def create_adapted_rectangle_with_active_top_2d(
 
     Boundary facet tags:
         1: active top segment ``[gamma_x[0], gamma_x[1]] x {y_bounds[1]}``
-        2: remaining inactive boundary ``dOmega \\ Gamma``
+        2: remaining inactive boundary ``dOmega \\ R`` (or ``dOmega \\ Gamma`` if ``receiver_x is None``)
+        3: optional extended receiver aperture ``R \\ Gamma`` on the top edge when ``receiver_x`` is given
     """
     x0, x1 = float(x_bounds[0]), float(x_bounds[1])
     y0, y1 = float(y_bounds[0]), float(y_bounds[1])
@@ -242,6 +244,15 @@ def create_adapted_rectangle_with_active_top_2d(
         raise ValueError(f"Invalid rectangle bounds: x={x_bounds}, y={y_bounds}.")
     if not (x0 - 1e-12 <= gx0 < gx1 <= x1 + 1e-12):
         raise ValueError(f"gamma_x={gamma_x} must satisfy x0 <= gx0 < gx1 <= x1 for x_bounds={x_bounds}.")
+    if receiver_x is not None:
+        rx0, rx1 = float(receiver_x[0]), float(receiver_x[1])
+        if not (x0 - 1e-12 <= rx0 <= gx0 + 1e-12 and gx1 - 1e-12 <= rx1 <= x1 + 1e-12):
+            raise ValueError(
+                f"receiver_x={receiver_x} must satisfy x0 <= rx0 <= gx0 < gx1 <= rx1 <= x1 "
+                f"(x_bounds={x_bounds}, gamma_x={gamma_x})."
+            )
+    else:
+        rx0, rx1 = gx0, gx1
 
     tol = 1e-10 * max(x1 - x0, y1 - y0, 1.0)
 
@@ -255,30 +266,40 @@ def create_adapted_rectangle_with_active_top_2d(
         l_bottom = occ.addLine(p_bl, p_br)
         l_right = occ.addLine(p_br, p_tr)
 
-        # Build top edge right-to-left from p_tr to p_tl with exact vertices at gx1 and gx0
-        top_active: list[int] = []
-        top_inactive: list[int] = []
-        cur = p_tr
-        if x1 - gx1 > tol:
-            p_g1 = occ.addPoint(gx1, y1, 0.0)
-            top_inactive.append(occ.addLine(cur, p_g1))
-            cur = p_g1
-        if gx0 - x0 > tol:
-            p_g0 = occ.addPoint(gx0, y1, 0.0)
-            top_active.append(occ.addLine(cur, p_g0))
-            top_inactive.append(occ.addLine(p_g0, p_tl))
+        # Build top edge right-to-left from p_tr to p_tl with exact vertices at rx1, gx1, gx0, rx0
+        raw_xs = sorted([x0, rx0, gx0, gx1, rx1, x1])
+        uniq_xs = [raw_xs[0]]
+        for xv in raw_xs[1:]:
+            if xv - uniq_xs[-1] > tol:
+                uniq_xs.append(xv)
+        uniq_xs[0] = x0
+        if abs(uniq_xs[-1] - x1) > tol:
+            uniq_xs.append(x1)
         else:
-            top_active.append(occ.addLine(cur, p_tl))
+            uniq_xs[-1] = x1
+
+        pts_rtl: list[int] = [p_tr]
+        for xv in reversed(uniq_xs[1:-1]):
+            pts_rtl.append(occ.addPoint(xv, y1, 0.0))
+        pts_rtl.append(p_tl)
+        xs_rtl = list(reversed(uniq_xs))
+
+        top_ordered: list[int] = []
+        top_active: list[int] = []
+        top_extended: list[int] = []
+        top_inactive: list[int] = []
+        for idx_s in range(len(pts_rtl) - 1):
+            line_id = occ.addLine(pts_rtl[idx_s], pts_rtl[idx_s + 1])
+            top_ordered.append(line_id)
+            x_mid = 0.5 * (xs_rtl[idx_s] + xs_rtl[idx_s + 1])
+            if gx0 - tol <= x_mid <= gx1 + tol:
+                top_active.append(line_id)
+            elif receiver_x is not None and rx0 - tol <= x_mid <= rx1 + tol:
+                top_extended.append(line_id)
+            else:
+                top_inactive.append(line_id)
 
         l_left = occ.addLine(p_tl, p_bl)
-
-        # Ordered counter-clockwise loop
-        top_ordered: list[int] = []
-        if x1 - gx1 > tol:
-            top_ordered.append(top_inactive[0])
-        top_ordered.extend(top_active)
-        if gx0 - x0 > tol:
-            top_ordered.append(top_inactive[-1])
 
         loop = occ.addCurveLoop([l_bottom, l_right, *top_ordered, l_left])
         surf = occ.addPlaneSurface([loop])
@@ -288,6 +309,8 @@ def create_adapted_rectangle_with_active_top_2d(
         gmsh.model.addPhysicalGroup(1, top_active, tag=1, name="active_top")
         inactive_curves = [l_bottom, l_right, l_left, *top_inactive]
         gmsh.model.addPhysicalGroup(1, inactive_curves, tag=2, name="inactive_boundary")
+        if top_extended:
+            gmsh.model.addPhysicalGroup(1, top_extended, tag=3, name="extended_receiver_top")
 
     def _dist_seg(pts: np.ndarray) -> np.ndarray:
         dx = np.maximum(0.0, np.maximum(gx0 - pts[0], pts[0] - gx1))
@@ -391,4 +414,32 @@ def make_test3_speed() -> AffineGaussianSpeed:
         c0=1.0,
         grad=(0.25, 0.0),
         lenses=((0.2, 0.25, math.sqrt(0.045), 0.35),),
+    )
+
+
+def make_two_lens_speed() -> GaussianLensSpeed:
+    """Return the standard two-lens heterogeneous unit-disk wave speed.
+
+    Wide high-velocity lens ``c_max ~ 1.75`` at ``(-0.25, 0.35)`` plus narrow low-velocity
+    lens ``c_min ~ 0.50`` at ``(0.30, -0.25)``.
+    """
+    return GaussianLensSpeed(
+        c0=1.0,
+        lenses=(
+            (-0.25, 0.35, 0.24, +0.75),
+            (0.30, -0.25, 0.16, -0.50),
+        ),
+    )
+
+
+def make_halfspace_paper_speed() -> AffineGaussianSpeed:
+    """Return the Eq. (26) half-space wave speed from de Hoop, Kepley, & Oksanen (2018).
+
+    For ``x_2 <= 0`` (depth ``z = -x_2 >= 0``):
+        ``c(x_1, x_2) = 1 + 0.5 * (-x_2) - 0.5 * exp(-4 * (x_1^2 + (-x_2 - 0.375)^2))``.
+    """
+    return AffineGaussianSpeed(
+        c0=1.0,
+        grad=(0.0, -0.5),
+        lenses=((0.0, -0.375, 1.0 / math.sqrt(8.0), -0.5),),
     )

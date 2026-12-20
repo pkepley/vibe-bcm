@@ -13,7 +13,7 @@ import pickle
 import subprocess
 import sys
 import tempfile
-from typing import Any
+from typing import Any, Literal
 import warnings
 
 import basix
@@ -853,9 +853,14 @@ class FEniCSxEikonalOracle(TravelTimeOracle):
         dofmap = self.V_eik.dofmap
         cell_dofs = np.vstack([dofmap.cell_dofs(c) for c in range(n_cells)]).astype(np.int32)
 
+        c_dofs = np.asarray(self.c_func.x.array[: self._n_dofs], dtype=np.float64)
+        c_q = (c_dofs[cell_dofs] @ v_tab.T).reshape(-1)
+        W_q_riem = W_q / (c_q * c_q)
+
         self._quad_data = {
             "X_q": np.ascontiguousarray(X_q.reshape(-1, 2), dtype=np.float64),
             "W_q": np.ascontiguousarray(W_q, dtype=np.float64),
+            "W_q_riem": np.ascontiguousarray(W_q_riem, dtype=np.float64),
             "v_tab": np.ascontiguousarray(v_tab, dtype=np.float64),
             "cell_dofs": cell_dofs,
         }
@@ -898,10 +903,19 @@ class FEniCSxEikonalOracle(TravelTimeOracle):
         self._gamma_boundary_quad_u = U
         return U
 
-    def exact_domain_volume(self, tau_fn: Callable[[np.ndarray], np.ndarray]) -> float:
-        """Return unweighted curved Euclidean area ``Vol_e(M(tau))`` via high-order composite quadrature."""
+    def exact_domain_volume(
+        self,
+        tau_fn: Callable[[np.ndarray], np.ndarray],
+        *,
+        volume_weight: Literal["euclidean", "riemannian"] = "euclidean",
+    ) -> float:
+        """Return curved Euclidean ``Vol_e(M(tau))`` or Riemannian ``Vol_g(M(tau)) = int c^{-2} dx``."""
+        if volume_weight not in ("euclidean", "riemannian"):
+            raise ValueError(
+                f"volume_weight must be 'euclidean' or 'riemannian', got {volume_weight!r}."
+            )
         qd = self._ensure_quadrature_data()
-        W_q = qd["W_q"]
+        W_q = qd["W_q_riem"] if volume_weight == "riemannian" else qd["W_q"]
 
         if isinstance(tau_fn, (int, float, np.floating, np.integer)):
             s_val = float(tau_fn)

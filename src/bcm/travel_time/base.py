@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 import math
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from scipy.integrate import solve_ivp
@@ -35,8 +35,13 @@ class TravelTimeOracle(ABC):
         """Return symmetric ``(N, N)`` matrix ``D[i, j] = d_g(pts_gamma[i], pts_gamma[j])``."""
 
     @abstractmethod
-    def exact_domain_volume(self, tau_fn: Callable[[np.ndarray], np.ndarray]) -> float:
-        """Return unweighted Euclidean volume ``Vol_e(M(tau))`` for validation checks."""
+    def exact_domain_volume(
+        self,
+        tau_fn: Callable[[np.ndarray], np.ndarray],
+        *,
+        volume_weight: Literal["euclidean", "riemannian"] = "euclidean",
+    ) -> float:
+        """Return Euclidean ``Vol_e(M(tau))`` or Riemannian ``Vol_g(M(tau)) = int_{M(tau)} c^{-2} dx``."""
 
     @abstractmethod
     def contains_point(self, x: np.ndarray) -> bool:

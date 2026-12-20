@@ -113,6 +113,94 @@ def _assemble_native_coupling_and_gram(
     return C_csr, G_x
 
 
+def _assemble_native_harmonic_vectors(
+    domain: dmesh.Mesh,
+    entity_map: Any,
+    active_facets: np.ndarray,
+    V_sub: fem.FunctionSpace,
+    quadrature_degree: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Assemble ``b_x_coords[m, k] = int_Gamma x^m phi_k dS`` and ``d_normal[m, k] = int_Gamma nu_out_m phi_k dS``."""
+    fdim = domain.topology.dim - 1
+    quad_meta = {"quadrature_degree": int(quadrature_degree)} if quadrature_degree is not None else None
+    active_tags = dmesh.meshtags(
+        domain,
+        fdim,
+        active_facets.astype(np.int32),
+        np.ones(active_facets.size, dtype=np.int32),
+    )
+    ds_gamma = ufl.Measure("ds", domain=domain, subdomain_data=active_tags, metadata=quad_meta)(1)
+    n_out = ufl.FacetNormal(domain)
+    x_dom = ufl.SpatialCoordinate(domain)
+    phi_k = ufl.TestFunction(V_sub)
+    n_xs = int(V_sub.dofmap.index_map.size_local * V_sub.dofmap.index_map_bs)
+
+    b_x_coords = np.empty((2, n_xs), dtype=np.float64)
+    d_normal = np.empty((2, n_xs), dtype=np.float64)
+    for m in range(2):
+        b_vec = fem.assemble_vector(fem.form(x_dom[m] * phi_k * ds_gamma, entity_maps=[entity_map]))
+        b_x_coords[m, :] = np.asarray(b_vec.array[:n_xs], dtype=np.float64)
+        d_vec = fem.assemble_vector(fem.form(n_out[m] * phi_k * ds_gamma, entity_maps=[entity_map]))
+        d_normal[m, :] = np.asarray(d_vec.array[:n_xs], dtype=np.float64)
+    return b_x_coords, d_normal
+
+
+def assemble_normal_flux_operator(
+    domain: dmesh.Mesh,
+    V_fem: fem.FunctionSpace,
+    *,
+    facet_tags: dmesh.MeshTags | None = None,
+    receiver_tags: int | Sequence[int] | None = None,
+    marker: Callable[[np.ndarray], np.ndarray] | None = None,
+    receivers: DiscreteReceiverArray | None = None,
+    outward_normals: np.ndarray | None = None,
+    quadrature_degree: int | None = None,
+) -> sp.csr_matrix:
+    """Assemble sparse ``(2, N_fem)`` operator ``W_dnu`` such that ``(W_dnu @ u)[k] = int_R u * nu_out_k dS_e``.
+
+    When ``receivers`` is None, integrates ``ufl.FacetNormal(domain)[k] * v * ds(R)`` directly
+    on the curved boundary facets of ``domain`` (exact, zero projection error). When ``receivers``
+    is provided, builds the discrete-receiver quadrature operator ``(w_R * nu_out[:, k]) @ E_R``.
+    """
+    n_fem = int(V_fem.dofmap.index_map.size_local * V_fem.dofmap.index_map_bs)
+
+    if receivers is not None:
+        E_R, _ = assemble_receiver_eval_matrix(
+            domain,
+            V_fem,
+            receivers.coords,
+            facet_tags=facet_tags,
+            gamma_tags=receiver_tags,
+            marker=marker,
+        )
+        nu = (
+            np.asarray(outward_normals, dtype=np.float64).reshape(receivers.n_receivers, 2)
+            if outward_normals is not None
+            else receivers.outward_normals
+        )
+        rows_w = np.vstack([receivers.weights * nu[:, 0], receivers.weights * nu[:, 1]])  # (2, N_xr)
+        return (sp.csr_matrix(rows_w) @ E_R).tocsr()
+
+    active_facets = _select_active_facets(domain, facet_tags, receiver_tags, marker)
+    fdim = domain.topology.dim - 1
+    quad_meta = {"quadrature_degree": int(quadrature_degree)} if quadrature_degree is not None else None
+    r_tags = dmesh.meshtags(
+        domain,
+        fdim,
+        active_facets.astype(np.int32),
+        np.ones(active_facets.size, dtype=np.int32),
+    )
+    ds_R = ufl.Measure("ds", domain=domain, subdomain_data=r_tags, metadata=quad_meta)(1)
+    n_out = ufl.FacetNormal(domain)
+    v = ufl.TestFunction(V_fem)
+
+    W_dense = np.empty((2, n_fem), dtype=np.float64)
+    for k in range(2):
+        vec = fem.assemble_vector(fem.form(n_out[k] * v * ds_R))
+        W_dense[k, :] = np.asarray(vec.array[:n_fem], dtype=np.float64)
+    return sp.csr_matrix(W_dense, dtype=np.float64)
+
+
 def _project_to_ref_simplex(xi: np.ndarray, tdim: int) -> np.ndarray:
     """Euclidean projection onto the reference simplex (interval [0,1] or standard 2-simplex)."""
     if tdim == 1:
@@ -509,6 +597,8 @@ class BoundaryControlSpace:
     dof_coords: np.ndarray
     prolongation: sp.csr_matrix | None = None
     max_projection_distance: float = 0.0
+    b_x_coords: np.ndarray | None = None
+    d_normal: np.ndarray | None = None
     _ctrl_cell_samples: np.ndarray | None = None
     _ctrl_dof_cells: list[np.ndarray] | None = None
     _fine_cell_samples: np.ndarray | None = None
@@ -548,6 +638,9 @@ class BoundaryControlSpace:
         C, G_x = _assemble_native_coupling_and_gram(
             domain, V_fem, submesh, entity_map, active_facets, V_ctrl, quadrature_degree
         )
+        b_x_coords, d_normal = _assemble_native_harmonic_vectors(
+            domain, entity_map, active_facets, V_ctrl, quadrature_degree
+        )
         n_xs = C.shape[0]
         b_x = np.asarray(G_x @ np.ones(n_xs, dtype=np.float64), dtype=np.float64)
         dof_coords = np.asarray(V_ctrl.tabulate_dof_coordinates()[:n_xs], dtype=np.float64)
@@ -562,6 +655,8 @@ class BoundaryControlSpace:
             dof_coords=dof_coords,
             prolongation=None,
             max_projection_distance=0.0,
+            b_x_coords=b_x_coords,
+            d_normal=d_normal,
             _ctrl_cell_samples=_cell_sample_points(submesh),
             _ctrl_dof_cells=_build_dof_support_cells(V_ctrl),
         )
@@ -596,6 +691,9 @@ class BoundaryControlSpace:
         C_fine, G_x_fine = _assemble_native_coupling_and_gram(
             domain, V_fem, fine_submesh, entity_map, active_facets, V_fine, quadrature_degree
         )
+        b_x_coords_fine, d_normal_fine = _assemble_native_harmonic_vectors(
+            domain, entity_map, active_facets, V_fine, quadrature_degree
+        )
 
         V_coarse = create_lagrange_space(coarse_mesh, control_degree, lagrange_variant=lagrange_variant)
         P, max_dist = build_coarse_to_fine_prolongation(fine_submesh, V_fine, coarse_mesh, V_coarse)
@@ -603,6 +701,8 @@ class BoundaryControlSpace:
         C = (P.T @ C_fine).tocsr()
         G_x_raw = (P.T @ G_x_fine @ P).tocsr()
         G_x = (0.5 * (G_x_raw + G_x_raw.T)).tocsc()
+        b_x_coords = np.ascontiguousarray((P.T @ b_x_coords_fine.T).T, dtype=np.float64)
+        d_normal = np.ascontiguousarray((P.T @ d_normal_fine.T).T, dtype=np.float64)
 
         n_xs = C.shape[0]
         b_x = np.asarray(G_x @ np.ones(n_xs, dtype=np.float64), dtype=np.float64)
@@ -632,6 +732,8 @@ class BoundaryControlSpace:
             dof_coords=dof_coords,
             prolongation=P,
             max_projection_distance=max_dist,
+            b_x_coords=b_x_coords,
+            d_normal=d_normal,
             _ctrl_cell_samples=_cell_sample_points(coarse_mesh),
             _ctrl_dof_cells=_build_dof_support_cells(V_coarse),
             _fine_cell_samples=_cell_sample_points(fine_submesh),
@@ -1040,6 +1142,14 @@ class GeometricAcquisitionSpace:
 
     def nodal_tau_values(self, tau: float | int | Callable[[np.ndarray], np.ndarray] | Any) -> np.ndarray:
         return self.geom_basis.nodal_tau_values(tau)
+
+    def coordinate_rhs(self) -> tuple[np.ndarray, np.ndarray]:
+        return self.geom_basis.coordinate_rhs()
+
+    def outward_normal_rhs(
+        self, normals_fn: Callable[[np.ndarray], np.ndarray] | None = None
+    ) -> np.ndarray:
+        return self.geom_basis.outward_normal_rhs(normals_fn=normals_fn)
 
     @classmethod
     def build(

@@ -130,6 +130,7 @@ class WaveSolver:
 
         # Assembled operators, solvers, and reusable scratch vectors
         self._c_func: fem.Function | None = None
+        self._c_expr: Any = None
         self._t_const: fem.Constant | None = None
         self._alpha_const: fem.Constant | None = None
         self._source_updaters: list[Callable[[float], None]] = []
@@ -364,6 +365,7 @@ class WaveSolver:
             space_degree=speed_degree,
             lagrange_variant=cfg.lagrange_variant,
         )
+        self._c_expr = c_expr
 
         quad_meta = (
             {"quadrature_degree": cfg.quadrature_degree}
@@ -375,15 +377,22 @@ class WaveSolver:
         w_test = ufl.TestFunction(self.V)
         dx = ufl.Measure("dx", domain=mesh, metadata=quad_meta)
 
-        # Stiffness matrix K = int c(x)^2 grad(u) . grad(w) dx
-        K_form = fem.form(c_expr**2 * ufl.dot(ufl.grad(u_trial), ufl.grad(w_test)) * dx)
+        if self.problem.pde_form == "divergence":
+            mass_weight: Any = 1.0
+            stiff_weight: Any = c_expr**2
+        else:  # "non_divergence": int c^{-2} u_tt w dx + int grad(u) . grad(w) dx = int f w ds
+            mass_weight = 1.0 / (c_expr * c_expr)
+            stiff_weight = 1.0
+
+        # Stiffness matrix K
+        K_form = fem.form(stiff_weight * ufl.dot(ufl.grad(u_trial), ufl.grad(w_test)) * dx)
         self._K = fem_petsc.assemble_matrix(K_form)
         self._K.assemble()
 
         # Mass matrix M or row-sum lumped mass vector m_L
         if cfg.mass_lumping:
             self._m_lumped = fem_petsc.create_vector(self.V)
-            m_form = fem.form(w_test * dx)
+            m_form = fem.form(mass_weight * w_test * dx)
             with self._m_lumped.localForm() as loc:
                 loc.set(0.0)
                 fem.assemble_vector(loc.array, m_form)
@@ -405,7 +414,7 @@ class WaveSolver:
                 addv=PETSc.InsertMode.INSERT, mode=PETSc.ScatterMode.FORWARD
             )
         else:
-            M_form = fem.form(u_trial * w_test * dx)
+            M_form = fem.form(mass_weight * u_trial * w_test * dx)
             self._M = fem_petsc.assemble_matrix(M_form)
             self._M.assemble()
             self._M_ksp = self._create_mass_ksp(self._M)
@@ -433,7 +442,7 @@ class WaveSolver:
                 else expand_derivatives(ufl.as_ufl(compiled_F.expr))
             )
             if not _is_zero_ufl(expr_F):
-                rhs_terms.append(expr_F * w_test * dx)
+                rhs_terms.append(mass_weight * expr_F * w_test * dx)
                 if compiled_F.updater is not None:
                     self._source_updaters.append(compiled_F.updater)
 
@@ -492,16 +501,16 @@ class WaveSolver:
                 assert self._m_lumped is not None
                 A_form = fem.form(
                     self._alpha_const
-                    * c_expr**2
+                    * stiff_weight
                     * ufl.dot(ufl.grad(u_trial), ufl.grad(w_test))
                     * dx
                 )
             else:
                 A_form = fem.form(
                     (
-                        u_trial * w_test
+                        mass_weight * u_trial * w_test
                         + self._alpha_const
-                        * c_expr**2
+                        * stiff_weight
                         * ufl.dot(ufl.grad(u_trial), ufl.grad(w_test))
                     )
                     * dx
@@ -1002,6 +1011,7 @@ class WaveSolver:
             dt_crit=self.dt_crit,
             metadata={
                 "method": tc.method,
+                "pde_form": self.problem.pde_form,
                 "order": tc.order,
                 "beta": tc.beta,
                 "gamma": tc.gamma,
@@ -1063,4 +1073,5 @@ class WaveSolver:
         self._alpha_const = None
         self._source_updaters = []
         self._c_func = None
+        self._c_expr = None
         self._assembled = False

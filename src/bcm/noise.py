@@ -109,6 +109,88 @@ def inject_trace_noise(
     )
 
 
+def inject_normal_trace_noise(
+    S_normal: np.ndarray,
+    noise_level_rel: float,
+    *,
+    seed: int = 1,
+    corr_time: float | None = None,
+    dt_r: float | None = None,
+    mode: str = "rms",
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Inject seeded Gaussian noise into normal-flux trace array ``S_normal`` of shape ``(2, N_xs, N_tr)``.
+
+    Returns ``(S_noisy, delta_S, sigma_abs)`` with ``delta_S[:, :, 0] = 0``.
+    """
+    S_arr = np.asarray(S_normal, dtype=np.float64)
+    if S_arr.ndim != 3 or S_arr.shape[0] != 2:
+        raise ValueError(f"Expected S_normal of shape (2, N_xs, N_tr), got {S_arr.shape}.")
+    res = inject_trace_noise(
+        S_arr,
+        noise_level_rel,
+        seed=seed,
+        corr_time=corr_time,
+        dt_r=dt_r,
+        mode=mode,
+    )
+    return res.D_noisy, res.delta_D, res.sigma_abs
+
+
+def inject_dataset_noise(
+    dataset: Any,
+    noise_level_rel: float,
+    *,
+    seed: int = 0,
+    corr_time: float | None = None,
+    mode: str = "rms",
+) -> tuple[Any, NoisyTraceResult]:
+    """Return a copy of ``TraceDataset`` with independent noise injected into ``D``, ``S_normal``, and ``U_rec``."""
+    from dataclasses import replace
+
+    dt_r = float(dataset.dt_r)
+    res_D = inject_trace_noise(
+        dataset.D,
+        noise_level_rel,
+        seed=int(seed),
+        corr_time=corr_time,
+        dt_r=dt_r,
+        mode=mode,
+    )
+    S_noisy = None
+    if dataset.S_normal is not None:
+        S_noisy, _, _ = inject_normal_trace_noise(
+            dataset.S_normal,
+            noise_level_rel,
+            seed=int(seed) + 10007,
+            corr_time=corr_time,
+            dt_r=dt_r,
+            mode=mode,
+        )
+    U_noisy = None
+    if dataset.U_rec is not None:
+        res_U = inject_trace_noise(
+            dataset.U_rec,
+            noise_level_rel,
+            seed=int(seed) + 20011,
+            corr_time=corr_time,
+            dt_r=dt_r,
+            mode=mode,
+        )
+        U_noisy = res_U.D_noisy
+
+    meta = dict(dataset.metadata)
+    meta["injected_noise_rel"] = float(noise_level_rel)
+    meta["injected_noise_seed"] = int(seed)
+    noisy_ds = replace(
+        dataset,
+        D=res_D.D_noisy,
+        S_normal=S_noisy,
+        U_rec=U_noisy,
+        metadata=meta,
+    )
+    return noisy_ds, res_D
+
+
 def estimate_trace_noise_from_reciprocity(D: np.ndarray) -> float:
     """Estimate independent entrywise noise std ``sigma`` from ``D - D^T`` without ground truth.
 

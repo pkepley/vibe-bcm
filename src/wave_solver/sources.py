@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import inspect
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Literal, Mapping
 
 import basix
 import basix.ufl
@@ -98,14 +98,21 @@ TimeSourceLike = (
 BoundarySourceLike = TimeSourceLike | Mapping[int, TimeSourceLike]
 
 
+VALID_PDE_FORMS = frozenset({"divergence", "non_divergence"})
+
+
 @dataclass
 class WaveProblem:
-    """Full specification of the divergence-form wave equation problem.
+    """Full specification of the acoustic wave equation problem.
 
-    Solves:
+    Supports two weak forms via ``pde_form``:
+    - ``"divergence"`` (default):
         u_tt - div(c(x)^2 * grad(u)) = F(t, x)   in (0, T) x Omega
         c(x)^2 * du/dn               = f(t, x)   on (0, T) x dOmega
-        u(0, x) = u0(x),  u_t(0, x)  = v0(x)     in Omega
+    - ``"non_divergence"`` (2D Laplace-Beltrami / Proposition 6):
+        u_tt - c(x)^2 * Delta u      = F(t, x)   in (0, T) x Omega
+        du/dn                        = f(t, x)   on (0, T) x dOmega
+    with initial conditions ``u(0, x) = u0(x)``, ``u_t(0, x) = v0(x)``.
     """
 
     mesh: dmesh.Mesh
@@ -115,6 +122,13 @@ class WaveProblem:
     F: TimeSourceLike = None
     f: BoundarySourceLike = None
     facet_tags: dmesh.MeshTags | None = None
+    pde_form: Literal["divergence", "non_divergence"] = "divergence"
+
+    def __post_init__(self) -> None:
+        if self.pde_form not in VALID_PDE_FORMS:
+            raise ValueError(
+                f"pde_form must be one of {sorted(VALID_PDE_FORMS)}, got {self.pde_form!r}"
+            )
 
 
 def build_speed_ufl(

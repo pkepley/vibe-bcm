@@ -21,7 +21,11 @@ from scipy.interpolate import CubicSpline
 import scipy.sparse as sp
 
 from bcm.boundary_basis import DiscreteReceiverArray, GeometricBoundaryBasis
-from bcm.spatial import BoundaryControlSpace, GeometricAcquisitionSpace
+from bcm.spatial import (
+    BoundaryControlSpace,
+    GeometricAcquisitionSpace,
+    assemble_normal_flux_operator,
+)
 from bcm.temporal import CubicBSplineBasis, RecordingGrid
 
 
@@ -60,6 +64,7 @@ class WaveSolverForwardAdapter:
         if not self.solver._assembled:
             self.solver.assemble()
         self._is_parallel_comm = self.solver.problem.mesh.comm.size > 1
+        self.W_dnu: sp.csr_matrix | None = None
 
     def close(self) -> None:
         """Destroy underlying PETSc resources held by the wrapped ``WaveSolver``."""
@@ -103,11 +108,14 @@ class WaveSolverForwardAdapter:
         E_rec: sp.csr_matrix | None = None,
         Q_rec: sp.csr_matrix | None = None,
         return_raw_receivers: bool = False,
-    ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+        W_dnu: np.ndarray | sp.csr_matrix | None = None,
+        return_normal_trace: bool = False,
+    ) -> np.ndarray | tuple[Any, ...]:
         """Run one forward solve for spatial source load ``g_j``.
 
-        Returns ``D[:, j, :]`` of shape ``(N_xs, N_tr)``, or ``(D[:, j, :], U_rec[:, j, :])``
-        when ``return_raw_receivers=True`` (requires ``E_rec`` and ``Q_rec``).
+        Returns ``D[:, j, :]`` of shape ``(N_xs, N_tr)``, optionally paired with raw receiver
+        traces ``U_rec[:, j, :]`` (when ``return_raw_receivers=True``) and/or scalar normal-flux
+        traces ``S_normal[:, j, :]`` of shape ``(2, N_tr)`` (when ``return_normal_trace=True``).
         """
         from petsc4py import PETSc
 
@@ -118,6 +126,14 @@ class WaveSolverForwardAdapter:
             )
         if return_raw_receivers and (E_rec is None or Q_rec is None):
             raise ValueError("return_raw_receivers=True requires both E_rec and Q_rec.")
+        w_dnu_eff = W_dnu if W_dnu is not None else (self.W_dnu if return_normal_trace else None)
+        if return_normal_trace and w_dnu_eff is None:
+            raise ValueError("return_normal_trace=True requires W_dnu on call or adapter.W_dnu.")
+        w_dnu_op: Any = None
+        if w_dnu_eff is not None:
+            w_dnu_op = w_dnu_eff.tocsr() if sp.issparse(w_dnu_eff) else np.asarray(w_dnu_eff, dtype=np.float64)
+            if w_dnu_op.shape[0] != 2:
+                raise ValueError(f"Expected W_dnu of shape (2, N_fem), got {w_dnu_op.shape}.")
 
         if sp.issparse(g_j):
             row = g_j.tocsr()
@@ -155,16 +171,21 @@ class WaveSolverForwardAdapter:
         use_exact = (time_resampling == "exact_substeps") or (
             time_resampling == "auto" and exact_sub is not None
         )
+        s_trace: np.ndarray | None = None
 
         if use_exact:
             substeps = self._substeps_per_record(grid)
             n_steps_2T = (grid.n_tr - 1) * substeps
             obs_trace = np.zeros((n_obs, grid.n_tr), dtype=np.float64)
+            if w_dnu_op is not None:
+                s_trace = np.zeros((2, grid.n_tr), dtype=np.float64)
             recorded = 0
 
             def _on_record_exact(rec_idx: int, _t_val: float, u_owned: np.ndarray) -> None:
                 nonlocal recorded
                 obs_trace[:, rec_idx] = obs_op @ u_owned
+                if s_trace is not None:
+                    s_trace[:, rec_idx] = w_dnu_op @ u_owned
                 recorded += 1
 
             self.solver.solve_with_rhs_callable(
@@ -194,12 +215,15 @@ class WaveSolverForwardAdapter:
             n_sim_rec = (n_steps_sim // sim_stride) + 1
             t_sim = np.empty(n_sim_rec, dtype=np.float64)
             y_sim = np.empty((n_obs, n_sim_rec), dtype=np.float64)
+            s_sim = np.empty((2, n_sim_rec), dtype=np.float64) if w_dnu_op is not None else None
             recorded = 0
 
             def _on_record_spline(rec_idx: int, t_val: float, u_owned: np.ndarray) -> None:
                 nonlocal recorded
                 t_sim[rec_idx] = float(t_val)
                 y_sim[:, rec_idx] = obs_op @ u_owned
+                if s_sim is not None:
+                    s_sim[:, rec_idx] = w_dnu_op @ u_owned
                 recorded += 1
 
             self.solver.solve_with_rhs_callable(
@@ -213,17 +237,30 @@ class WaveSolverForwardAdapter:
             if recorded != n_sim_rec:
                 t_sim = t_sim[:recorded]
                 y_sim = y_sim[:, :recorded]
+                if s_sim is not None:
+                    s_sim = s_sim[:, :recorded]
             y_sim[:, 0] = 0.0
             # Causal cubic spline: zero initial value & zero initial slope (psi_0 ~ t^3/6)
             cs_interp = CubicSpline(t_sim, y_sim, axis=1, bc_type=("clamped", "not-a-knot"))
             obs_trace = np.asarray(cs_interp(grid.times), dtype=np.float64)
             obs_trace[:, 0] = 0.0
+            if s_sim is not None:
+                s_sim[:, 0] = 0.0
+                cs_s = CubicSpline(t_sim, s_sim, axis=1, bc_type=("clamped", "not-a-knot"))
+                s_trace = np.asarray(cs_s(grid.times), dtype=np.float64)
+                s_trace[:, 0] = 0.0
 
         if return_raw_receivers:
             assert Q_rec is not None
             proj_trace = np.asarray(Q_rec.tocsr() @ obs_trace, dtype=np.float64)
             proj_trace[:, 0] = 0.0
+            if return_normal_trace:
+                assert s_trace is not None
+                return proj_trace, obs_trace, s_trace
             return proj_trace, obs_trace
+        if return_normal_trace:
+            assert s_trace is not None
+            return obs_trace, s_trace
         return obs_trace
 
     def run_control_to_T(
@@ -318,6 +355,11 @@ class TraceDataset:
     control_basis: GeometricBoundaryBasis | None = None
     U_rec: np.ndarray | None = None
     receiver_coords: np.ndarray | None = None
+    pde_form: str = "divergence"
+    S_normal: np.ndarray | None = None
+    receiver_weights: np.ndarray | None = None
+    b_x_coords: np.ndarray | None = None
+    d_normal: np.ndarray | None = None
 
     @property
     def n_xs(self) -> int:
@@ -365,11 +407,20 @@ class TraceDataset:
                 "dof_coords": np.asarray(self.dof_coords, dtype=np.float64),
                 "metadata_json": np.array(meta_json),
                 "control_basis_json": np.array(basis_json),
+                "pde_form": np.array(str(self.pde_form)),
             }
             if self.U_rec is not None:
                 payload["U_rec"] = np.asarray(self.U_rec, dtype=np.float64)
             if self.receiver_coords is not None:
                 payload["receiver_coords"] = np.asarray(self.receiver_coords, dtype=np.float64)
+            if self.S_normal is not None:
+                payload["S_normal"] = np.asarray(self.S_normal, dtype=np.float64)
+            if self.receiver_weights is not None:
+                payload["receiver_weights"] = np.asarray(self.receiver_weights, dtype=np.float64)
+            if self.b_x_coords is not None:
+                payload["b_x_coords"] = np.asarray(self.b_x_coords, dtype=np.float64)
+            if self.d_normal is not None:
+                payload["d_normal"] = np.asarray(self.d_normal, dtype=np.float64)
             np.savez(out_path, **payload)
             return out_path
 
@@ -401,6 +452,30 @@ class TraceDataset:
                         data=np.asarray(self.receiver_coords, dtype=np.float64),
                         dtype="float64",
                     )
+                if self.S_normal is not None:
+                    hf.create_dataset(
+                        "S_normal",
+                        data=np.asarray(self.S_normal, dtype=np.float64),
+                        dtype="float64",
+                    )
+                if self.receiver_weights is not None:
+                    hf.create_dataset(
+                        "receiver_weights",
+                        data=np.asarray(self.receiver_weights, dtype=np.float64),
+                        dtype="float64",
+                    )
+                if self.b_x_coords is not None:
+                    hf.create_dataset(
+                        "b_x_coords",
+                        data=np.asarray(self.b_x_coords, dtype=np.float64),
+                        dtype="float64",
+                    )
+                if self.d_normal is not None:
+                    hf.create_dataset(
+                        "d_normal",
+                        data=np.asarray(self.d_normal, dtype=np.float64),
+                        dtype="float64",
+                    )
                 grp = hf.create_group("G_x")
                 grp.create_dataset("data", data=G_csr.data.astype(np.float64), dtype="float64")
                 grp.create_dataset("indices", data=G_csr.indices.astype(np.int32), dtype="int32")
@@ -412,6 +487,7 @@ class TraceDataset:
                 hf.attrs["dt_s"] = float(self.dt_s)
                 hf.attrs["dt_r"] = float(self.dt_r)
                 hf.attrs["substeps_per_spline"] = int(self.substeps_per_spline)
+                hf.attrs["pde_form"] = str(self.pde_form)
                 hf.attrs["metadata_json"] = meta_json
                 if basis_json:
                     hf.attrs["control_basis_json"] = basis_json
@@ -445,6 +521,27 @@ class TraceDataset:
                     if "receiver_coords" in data
                     else None
                 )
+                pde_form = (
+                    str(data["pde_form"])
+                    if "pde_form" in data
+                    else str(meta.get("pde_form", "divergence"))
+                )
+                S_normal = (
+                    np.asarray(data["S_normal"], dtype=np.float64) if "S_normal" in data else None
+                )
+                rec_weights = (
+                    np.asarray(data["receiver_weights"], dtype=np.float64)
+                    if "receiver_weights" in data
+                    else None
+                )
+                b_x_coords = (
+                    np.asarray(data["b_x_coords"], dtype=np.float64)
+                    if "b_x_coords" in data
+                    else None
+                )
+                d_normal = (
+                    np.asarray(data["d_normal"], dtype=np.float64) if "d_normal" in data else None
+                )
                 return cls(
                     D=np.asarray(data["D"], dtype=np.float64),
                     T=float(data["T"]),
@@ -459,6 +556,11 @@ class TraceDataset:
                     control_basis=cb,
                     U_rec=U_rec,
                     receiver_coords=rec_coords,
+                    pde_form=pde_form,
+                    S_normal=S_normal,
+                    receiver_weights=rec_weights,
+                    b_x_coords=b_x_coords,
+                    d_normal=d_normal,
                 )
 
         if suffix in (".h5", ".hdf5"):
@@ -474,6 +576,22 @@ class TraceDataset:
                     if "receiver_coords" in hf
                     else None
                 )
+                S_normal = (
+                    np.asarray(hf["S_normal"][:], dtype=np.float64) if "S_normal" in hf else None
+                )
+                rec_weights = (
+                    np.asarray(hf["receiver_weights"][:], dtype=np.float64)
+                    if "receiver_weights" in hf
+                    else None
+                )
+                b_x_coords = (
+                    np.asarray(hf["b_x_coords"][:], dtype=np.float64)
+                    if "b_x_coords" in hf
+                    else None
+                )
+                d_normal = (
+                    np.asarray(hf["d_normal"][:], dtype=np.float64) if "d_normal" in hf else None
+                )
                 grp = hf["G_x"]
                 G_csr = sp.csr_matrix(
                     (
@@ -487,6 +605,7 @@ class TraceDataset:
                 meta = json.loads(str(hf.attrs.get("metadata_json", "{}")))
                 cb_json = str(hf.attrs.get("control_basis_json", ""))
                 cb = GeometricBoundaryBasis.from_dict(json.loads(cb_json)) if cb_json else None
+                pde_form = str(hf.attrs.get("pde_form", meta.get("pde_form", "divergence")))
                 return cls(
                     D=D,
                     T=float(hf.attrs["T"]),
@@ -501,6 +620,11 @@ class TraceDataset:
                     control_basis=cb,
                     U_rec=U_rec,
                     receiver_coords=rec_coords,
+                    pde_form=pde_form,
+                    S_normal=S_normal,
+                    receiver_weights=rec_weights,
+                    b_x_coords=b_x_coords,
+                    d_normal=d_normal,
                 )
 
         raise ValueError(f"Unsupported archive suffix {suffix!r}; use '.h5', '.hdf5', or '.npz'.")
@@ -532,12 +656,27 @@ class WaveSolverWorkerFactory:
     lagrange_variant: str = "auto"
     coarse_factor: int | None = None
     coarse_mesh_order: int | None = None
+    pde_form: str = "divergence"
+    record_normal_flux: bool = False
+    receiver_aperture_tags: int | Sequence[int] | None = None
+    extended_receivers: DiscreteReceiverArray | None = None
+    normal_flux_mode: str = "auto"
 
     def __post_init__(self) -> None:
         if self.acquisition_mode not in ("discrete_receivers", "exact_galerkin"):
             raise ValueError(
                 f"Unsupported acquisition_mode {self.acquisition_mode!r}; "
                 f"expected 'discrete_receivers' or 'exact_galerkin'."
+            )
+        if self.pde_form not in ("divergence", "non_divergence"):
+            raise ValueError(
+                f"Unsupported pde_form {self.pde_form!r}; "
+                f"expected 'divergence' or 'non_divergence'."
+            )
+        if self.normal_flux_mode not in ("auto", "galerkin", "discrete"):
+            raise ValueError(
+                f"Unsupported normal_flux_mode {self.normal_flux_mode!r}; "
+                f"expected 'auto', 'galerkin', or 'discrete'."
             )
         if self.acquisition_mode == "discrete_receivers" and self.geom_basis is None:
             raise ValueError(
@@ -560,9 +699,10 @@ class WaveSolverWorkerFactory:
             domain = built
             facet_tags = None
 
-        problem = WaveProblem(mesh=domain, c=self.c)
+        problem = WaveProblem(mesh=domain, c=self.c, pde_form=self.pde_form)
         solver = WaveSolver(problem, self.time_config, self.solver_config)
         solver.assemble()
+        adapter = WaveSolverForwardAdapter(solver)
 
         if self.acquisition_mode == "discrete_receivers":
             assert self.geom_basis is not None
@@ -577,41 +717,81 @@ class WaveSolverWorkerFactory:
                 gamma_tags=self.gamma_tags,
                 source_quad_order=self.source_quad_order,
             )
-            return WaveSolverForwardAdapter(solver), acq
-
-        if self.coarse_factor is None:
-            cs = BoundaryControlSpace.from_domain(
-                domain,
-                solver.V,
-                facet_tags=facet_tags,
-                gamma_tags=self.gamma_tags,
-                control_degree=self.control_degree,
-                lagrange_variant=self.lagrange_variant,
-            )
+            space_out: BoundaryControlSpace | GeometricAcquisitionSpace = acq
         else:
-            fem_deg = int(solver.V.element.basix_element.degree)
-            cs_fine = BoundaryControlSpace.from_domain(
-                domain,
-                solver.V,
-                facet_tags=facet_tags,
-                gamma_tags=self.gamma_tags,
-                control_degree=fem_deg,
-                lagrange_variant=self.lagrange_variant,
-            )
-            coarse_mesh = coarsen_boundary_mesh_1d(
-                cs_fine.submesh, factor=self.coarse_factor, mesh_order=self.coarse_mesh_order
-            )
-            cs = BoundaryControlSpace.from_coarse_boundary_mesh(
-                domain,
-                solver.V,
-                coarse_mesh,
-                facet_tags=facet_tags,
-                gamma_tags=self.gamma_tags,
-                control_degree=self.control_degree,
-                lagrange_variant=self.lagrange_variant,
-            )
+            if self.coarse_factor is None:
+                cs = BoundaryControlSpace.from_domain(
+                    domain,
+                    solver.V,
+                    facet_tags=facet_tags,
+                    gamma_tags=self.gamma_tags,
+                    control_degree=self.control_degree,
+                    lagrange_variant=self.lagrange_variant,
+                )
+            else:
+                fem_deg = int(solver.V.element.basix_element.degree)
+                cs_fine = BoundaryControlSpace.from_domain(
+                    domain,
+                    solver.V,
+                    facet_tags=facet_tags,
+                    gamma_tags=self.gamma_tags,
+                    control_degree=fem_deg,
+                    lagrange_variant=self.lagrange_variant,
+                )
+                coarse_mesh = coarsen_boundary_mesh_1d(
+                    cs_fine.submesh, factor=self.coarse_factor, mesh_order=self.coarse_mesh_order
+                )
+                cs = BoundaryControlSpace.from_coarse_boundary_mesh(
+                    domain,
+                    solver.V,
+                    coarse_mesh,
+                    facet_tags=facet_tags,
+                    gamma_tags=self.gamma_tags,
+                    control_degree=self.control_degree,
+                    lagrange_variant=self.lagrange_variant,
+                )
+            space_out = cs
 
-        return WaveSolverForwardAdapter(solver), cs
+        if self.record_normal_flux:
+            r_tags = (
+                self.receiver_aperture_tags
+                if self.receiver_aperture_tags is not None
+                else self.gamma_tags
+            )
+            use_discrete_flux = self.normal_flux_mode == "discrete" or (
+                self.normal_flux_mode == "auto" and self.extended_receivers is not None
+            )
+            if use_discrete_flux:
+                rec_R = (
+                    self.extended_receivers
+                    if self.extended_receivers is not None
+                    else (
+                        space_out.receivers
+                        if isinstance(space_out, GeometricAcquisitionSpace)
+                        else None
+                    )
+                )
+                if rec_R is None:
+                    raise ValueError(
+                        "normal_flux_mode='discrete' requires extended_receivers or acquisition_mode='discrete_receivers'."
+                    )
+                adapter.W_dnu = assemble_normal_flux_operator(
+                    domain,
+                    solver.V,
+                    facet_tags=facet_tags,
+                    receiver_tags=r_tags,
+                    receivers=rec_R,
+                )
+            else:
+                adapter.W_dnu = assemble_normal_flux_operator(
+                    domain,
+                    solver.V,
+                    facet_tags=facet_tags,
+                    receiver_tags=r_tags,
+                    quadrature_degree=getattr(self.solver_config, "quadrature_degree", None),
+                )
+
+        return adapter, space_out
 
 
 def _set_single_thread_env() -> None:
@@ -658,7 +838,9 @@ def _record_one_source_compat(
     E_rec: sp.csr_matrix | None,
     Q_rec: sp.csr_matrix | None,
     return_raw_receivers: bool,
-) -> tuple[np.ndarray, np.ndarray | None]:
+    W_dnu: np.ndarray | sp.csr_matrix | None = None,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
+    has_normal = W_dnu is not None
     if isinstance(runner, WaveSolverForwardAdapter):
         out = runner.record_source(
             g_j=g_j,
@@ -670,15 +852,25 @@ def _record_one_source_compat(
             E_rec=E_rec,
             Q_rec=Q_rec,
             return_raw_receivers=return_raw_receivers,
+            W_dnu=W_dnu,
+            return_normal_trace=has_normal,
         )
+        if return_raw_receivers and has_normal:
+            assert isinstance(out, tuple) and len(out) == 3
+            return out[0], out[1], out[2]
         if return_raw_receivers:
-            assert isinstance(out, tuple)
-            return out[0], out[1]
+            assert isinstance(out, tuple) and len(out) == 2
+            return out[0], out[1], None
+        if has_normal:
+            assert isinstance(out, tuple) and len(out) == 2
+            return out[0], None, out[1]
         assert isinstance(out, np.ndarray)
-        return out, None
+        return out, None, None
 
-    if return_raw_receivers:
-        raise TypeError("return_raw_receivers=True is only supported with WaveSolverForwardAdapter.")
+    if return_raw_receivers or has_normal:
+        raise TypeError(
+            "return_raw_receivers/W_dnu is only supported with WaveSolverForwardAdapter."
+        )
     tr = runner.record_source(
         g_j=g_j,
         psi_0=basis.eval_psi0,
@@ -686,12 +878,12 @@ def _record_one_source_compat(
         C=C_rec,
         support_end=basis.support_end_psi0,
     )
-    return tr, None
+    return tr, None, None
 
 
 def _worker_record_chunk(
     args: tuple[Any, ...],
-) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, dict[str, Any] | None]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None, dict[str, Any] | None]:
     """Top-level picklable worker executing a disjoint subset of spatial sources on 1 core."""
     _set_single_thread_env()
     worker_factory, source_indices, basis, grid, return_spatial_meta, time_resampling, store_receiver_traces = args
@@ -700,6 +892,7 @@ def _worker_record_chunk(
         C_src, C_rec, E_rec, Q_rec, acq_mode = _extract_recording_operators(
             control_space, store_receiver_traces
         )
+        w_dnu = getattr(runner, "W_dnu", None)
         n_xs = control_space.n_xs
         chunk = np.empty((n_xs, source_indices.size, grid.n_tr), dtype=np.float64)
         raw_chunk: np.ndarray | None = (
@@ -707,9 +900,14 @@ def _worker_record_chunk(
             if (store_receiver_traces and E_rec is not None)
             else None
         )
+        s_chunk: np.ndarray | None = (
+            np.empty((2, source_indices.size, grid.n_tr), dtype=np.float64)
+            if w_dnu is not None
+            else None
+        )
 
         for local_k, j in enumerate(source_indices):
-            proj, raw = _record_one_source_compat(
+            proj, raw, s_tr = _record_one_source_compat(
                 runner,
                 C_src.getrow(int(j)),
                 basis,
@@ -719,10 +917,13 @@ def _worker_record_chunk(
                 E_rec=E_rec,
                 Q_rec=Q_rec,
                 return_raw_receivers=store_receiver_traces,
+                W_dnu=w_dnu,
             )
             chunk[:, local_k, :] = proj
             if raw_chunk is not None and raw is not None:
                 raw_chunk[:, local_k, :] = raw
+            if s_chunk is not None and s_tr is not None:
+                s_chunk[:, local_k, :] = s_tr
 
         spatial_meta: dict[str, Any] | None = None
         if return_spatial_meta:
@@ -730,6 +931,21 @@ def _worker_record_chunk(
                 float(runner.solver.time_config.dt)
                 if isinstance(runner, WaveSolverForwardAdapter)
                 else None
+            )
+            pde_form_val = (
+                str(runner.solver.problem.pde_form)
+                if isinstance(runner, WaveSolverForwardAdapter)
+                else str(getattr(worker_factory, "pde_form", "divergence"))
+            )
+            b_x_coords_val = (
+                np.vstack(control_space.coordinate_rhs())
+                if isinstance(control_space, GeometricAcquisitionSpace)
+                else getattr(control_space, "b_x_coords", None)
+            )
+            d_normal_val = (
+                control_space.outward_normal_rhs()
+                if isinstance(control_space, GeometricAcquisitionSpace)
+                else getattr(control_space, "d_normal", None)
             )
             spatial_meta = {
                 "G_x": control_space.G_x,
@@ -739,6 +955,7 @@ def _worker_record_chunk(
                 "n_fem": control_space.n_fem,
                 "max_projection_distance": control_space.max_projection_distance,
                 "acquisition_mode": acq_mode,
+                "pde_form": pde_form_val,
                 "dt_fem": dt_fem,
                 "control_basis_dict": (
                     control_space.geom_basis.to_dict()
@@ -750,13 +967,20 @@ def _worker_record_chunk(
                     if isinstance(control_space, GeometricAcquisitionSpace)
                     else None
                 ),
+                "receiver_weights": (
+                    control_space.receivers.weights
+                    if isinstance(control_space, GeometricAcquisitionSpace)
+                    else None
+                ),
                 "n_receivers": (
                     control_space.n_receivers
                     if isinstance(control_space, GeometricAcquisitionSpace)
                     else None
                 ),
+                "b_x_coords": b_x_coords_val,
+                "d_normal": d_normal_val,
             }
-        return source_indices, chunk, raw_chunk, spatial_meta
+        return source_indices, chunk, raw_chunk, s_chunk, spatial_meta
     finally:
         if hasattr(runner, "close"):
             runner.close()
@@ -773,6 +997,8 @@ def record_response_tensor(
     n_xs: int | None = None,
     time_resampling: str = "auto",
     store_receiver_traces: bool = False,
+    W_dnu: np.ndarray | sp.csr_matrix | None = None,
+    pde_form: str | None = None,
     archive_path: str | Path | None = None,
     compression: str | None = "lzf",
     metadata: dict[str, Any] | None = None,
@@ -789,9 +1015,14 @@ def record_response_tensor(
     extra_meta = dict(metadata) if metadata is not None else {}
 
     U_rec_all: np.ndarray | None = None
+    S_normal_all: np.ndarray | None = None
     rec_coords: np.ndarray | None = None
+    rec_weights: np.ndarray | None = None
+    b_x_coords_val: np.ndarray | None = None
+    d_normal_val: np.ndarray | None = None
     geom_basis_obj: GeometricBoundaryBasis | None = None
     acq_mode = "exact_galerkin"
+    pde_form_val = str(pde_form) if pde_form is not None else "divergence"
     dt_fem_val: float | None = None
     n_receivers_val: int | None = None
 
@@ -808,13 +1039,16 @@ def record_response_tensor(
             C_src, C_rec, E_rec, Q_rec, acq_mode = _extract_recording_operators(
                 control_space, store_receiver_traces
             )
+            w_dnu_eff = W_dnu if W_dnu is not None else getattr(runner, "W_dnu", None)
             n_src = control_space.n_xs
             D = np.empty((n_src, n_src, grid.n_tr), dtype=np.float64)
             if store_receiver_traces and E_rec is not None:
                 U_rec_all = np.empty((E_rec.shape[0], n_src, grid.n_tr), dtype=np.float64)
+            if w_dnu_eff is not None:
+                S_normal_all = np.empty((2, n_src, grid.n_tr), dtype=np.float64)
 
             for j in range(n_src):
-                proj, raw = _record_one_source_compat(
+                proj, raw, s_tr = _record_one_source_compat(
                     runner,
                     C_src.getrow(j),
                     basis,
@@ -824,10 +1058,13 @@ def record_response_tensor(
                     E_rec=E_rec,
                     Q_rec=Q_rec,
                     return_raw_receivers=store_receiver_traces,
+                    W_dnu=w_dnu_eff,
                 )
                 D[:, j, :] = proj
                 if U_rec_all is not None and raw is not None:
                     U_rec_all[:, j, :] = raw
+                if S_normal_all is not None and s_tr is not None:
+                    S_normal_all[:, j, :] = s_tr
 
             G_x = control_space.G_x
             b_x = control_space.b_x.copy()
@@ -837,9 +1074,25 @@ def record_response_tensor(
             if isinstance(control_space, GeometricAcquisitionSpace):
                 geom_basis_obj = control_space.geom_basis
                 rec_coords = control_space.receivers.coords.copy()
+                rec_weights = control_space.receivers.weights.copy()
                 n_receivers_val = control_space.n_receivers
+                b_x_coords_val = np.vstack(control_space.coordinate_rhs())
+                d_normal_val = control_space.outward_normal_rhs()
+            else:
+                b_x_coords_val = (
+                    control_space.b_x_coords.copy()
+                    if control_space.b_x_coords is not None
+                    else None
+                )
+                d_normal_val = (
+                    control_space.d_normal.copy()
+                    if control_space.d_normal is not None
+                    else None
+                )
             if isinstance(runner, WaveSolverForwardAdapter):
                 dt_fem_val = float(runner.solver.time_config.dt)
+                if pde_form is None:
+                    pde_form_val = str(runner.solver.problem.pde_form)
         finally:
             if created_locally and hasattr(runner, "close"):
                 runner.close()
@@ -847,6 +1100,11 @@ def record_response_tensor(
         if worker_factory is None:
             raise ValueError(
                 "Parallel recording (n_workers > 1) requires a picklable worker_factory."
+            )
+        if W_dnu is not None:
+            raise ValueError(
+                "For n_workers > 1, configure record_normal_flux=True on WaveSolverWorkerFactory "
+                "instead of passing a process-local W_dnu."
             )
         if n_xs is None:
             if control_space is not None:
@@ -890,11 +1148,12 @@ def record_response_tensor(
 
             def _run_subprocess_worker(
                 worker_idx: int, task_args: Any
-            ) -> tuple[np.ndarray, Path, Path | None, dict[str, Any] | None]:
+            ) -> tuple[np.ndarray, Path, Path | None, Path | None, dict[str, Any] | None]:
                 task_pkl = tmp / f"task_{worker_idx}.pkl"
                 chunk_npy = tmp / f"chunk_{worker_idx}.npy"
                 meta_pkl = tmp / f"meta_{worker_idx}.pkl"
                 raw_npy = tmp / f"raw_{worker_idx}.npy"
+                s_npy = tmp / f"s_{worker_idx}.npy"
                 with task_pkl.open("wb") as fh:
                     pickle.dump(task_args, fh, protocol=pickle.HIGHEST_PROTOCOL)
 
@@ -907,6 +1166,7 @@ def record_response_tensor(
                         str(chunk_npy),
                         str(meta_pkl),
                         str(raw_npy),
+                        str(s_npy),
                     ],
                     env=worker_env,
                     capture_output=True,
@@ -921,7 +1181,8 @@ def record_response_tensor(
                 with meta_pkl.open("rb") as fh:
                     meta_obj = pickle.load(fh)
                 raw_path = raw_npy if meta_obj.get("has_raw_chunk", False) else None
-                return meta_obj["source_indices"], chunk_npy, raw_path, meta_obj["spatial_meta"]
+                s_path = s_npy if meta_obj.get("has_s_chunk", False) else None
+                return meta_obj["source_indices"], chunk_npy, raw_path, s_path, meta_obj["spatial_meta"]
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(tasks)) as pool:
                 futures = [
@@ -929,13 +1190,18 @@ def record_response_tensor(
                     for w_idx, task_args in enumerate(tasks)
                 ]
                 for fut in futures:
-                    src_idx, chunk_path, raw_path, meta_part = fut.result()
+                    src_idx, chunk_path, raw_path, s_path, meta_part = fut.result()
                     D[:, src_idx, :] = np.load(chunk_path)
                     if raw_path is not None:
                         raw_part = np.load(raw_path)
                         if U_rec_all is None:
                             U_rec_all = np.empty((raw_part.shape[0], n_src, grid.n_tr), dtype=np.float64)
                         U_rec_all[:, src_idx, :] = raw_part
+                    if s_path is not None:
+                        s_part = np.load(s_path)
+                        if S_normal_all is None:
+                            S_normal_all = np.empty((2, n_src, grid.n_tr), dtype=np.float64)
+                        S_normal_all[:, src_idx, :] = s_part
                     if meta_part is not None:
                         spatial_meta = meta_part
 
@@ -946,9 +1212,14 @@ def record_response_tensor(
         n_fem = int(spatial_meta["n_fem"])
         max_proj_dist = float(spatial_meta["max_projection_distance"])
         acq_mode = str(spatial_meta.get("acquisition_mode", "exact_galerkin"))
+        if pde_form is None:
+            pde_form_val = str(spatial_meta.get("pde_form", "divergence"))
         dt_fem_val = spatial_meta.get("dt_fem")
         n_receivers_val = spatial_meta.get("n_receivers")
         rec_coords = spatial_meta.get("receiver_coords")
+        rec_weights = spatial_meta.get("receiver_weights")
+        b_x_coords_val = spatial_meta.get("b_x_coords")
+        d_normal_val = spatial_meta.get("d_normal")
         cb_dict = spatial_meta.get("control_basis_dict")
         if cb_dict is not None:
             geom_basis_obj = GeometricBoundaryBasis.from_dict(cb_dict)
@@ -958,6 +1229,7 @@ def record_response_tensor(
     data_prov.update(
         {
             "acquisition_mode": acq_mode,
+            "pde_form": pde_form_val,
             "time_resampling": time_resampling,
             "n_fem": int(n_fem),
             "n_receivers": int(n_receivers_val) if n_receivers_val is not None else None,
@@ -965,6 +1237,7 @@ def record_response_tensor(
             "n_workers": int(n_workers),
             "record_wall_time": float(elapsed),
             "max_projection_distance": float(max_proj_dist),
+            "has_normal_flux": S_normal_all is not None,
         }
     )
     inv_disc = {
@@ -985,6 +1258,7 @@ def record_response_tensor(
             "record_wall_time": float(elapsed),
             "max_projection_distance": float(max_proj_dist),
             "acquisition_mode": acq_mode,
+            "pde_form": pde_form_val,
             "data_provenance": data_prov,
             "inversion_discretization": inv_disc,
         }
@@ -1004,6 +1278,11 @@ def record_response_tensor(
         control_basis=geom_basis_obj,
         U_rec=U_rec_all,
         receiver_coords=rec_coords,
+        pde_form=pde_form_val,
+        S_normal=S_normal_all,
+        receiver_weights=rec_weights,
+        b_x_coords=b_x_coords_val,
+        d_normal=d_normal_val,
     )
     if archive_path is not None:
         dataset.save(archive_path, compression=compression)

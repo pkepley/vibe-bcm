@@ -41,10 +41,17 @@ class LineSegmentCurve:
 
     start: tuple[float, float]
     end: tuple[float, float]
+    outward_normal_vec: tuple[float, float] | None = None
 
     def __post_init__(self) -> None:
         if self.length <= 0.0:
             raise ValueError(f"LineSegmentCurve must have positive length, got {self.start} -> {self.end}.")
+        if self.outward_normal_vec is not None:
+            nx, ny = float(self.outward_normal_vec[0]), float(self.outward_normal_vec[1])
+            nrm = math.hypot(nx, ny)
+            if nrm <= 0.0:
+                raise ValueError("outward_normal_vec must be non-zero.")
+            object.__setattr__(self, "outward_normal_vec", (nx / nrm, ny / nrm))
 
     @property
     def closed(self) -> bool:
@@ -62,6 +69,25 @@ class LineSegmentCurve:
         out[:, 1] = (1.0 - u_arr) * self.start[1] + u_arr * self.end[1]
         return out
 
+    def eval_outward_normals(self, u: np.ndarray) -> np.ndarray:
+        """Evaluate unit outward normals of shape ``(M, 2)`` at parameters ``u in [0, 1]``.
+
+        Uses ``outward_normal_vec`` when specified, otherwise defaults to the left-hand unit
+        normal ``(-dy, dx) / L`` (which points along ``+y`` for a horizontal segment running
+        left-to-right on the top edge of ``y <= 0``).
+        """
+        u_arr = np.asarray(u, dtype=np.float64).reshape(-1)
+        if self.outward_normal_vec is not None:
+            nx, ny = self.outward_normal_vec
+        else:
+            L = self.length
+            nx = -(self.end[1] - self.start[1]) / L
+            ny = (self.end[0] - self.start[0]) / L
+        out = np.empty((u_arr.size, 2), dtype=np.float64)
+        out[:, 0] = nx
+        out[:, 1] = ny
+        return out
+
     def project_points(self, pts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Project points of shape ``(M, 2)`` or ``(M, 3)`` onto the segment; return ``(u, dist)``."""
         p = np.asarray(pts, dtype=np.float64)
@@ -77,17 +103,28 @@ class LineSegmentCurve:
         return u, dist
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "kind": "line_segment",
             "start": [float(self.start[0]), float(self.start[1])],
             "end": [float(self.end[0]), float(self.end[1])],
         }
+        if self.outward_normal_vec is not None:
+            payload["outward_normal_vec"] = [
+                float(self.outward_normal_vec[0]),
+                float(self.outward_normal_vec[1]),
+            ]
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> LineSegmentCurve:
         s = data["start"]
         e = data["end"]
-        return cls(start=(float(s[0]), float(s[1])), end=(float(e[0]), float(e[1])))
+        onv = data.get("outward_normal_vec")
+        return cls(
+            start=(float(s[0]), float(s[1])),
+            end=(float(e[0]), float(e[1])),
+            outward_normal_vec=(float(onv[0]), float(onv[1])) if onv is not None else None,
+        )
 
 
 @dataclass(frozen=True)
@@ -99,10 +136,15 @@ class CircularArcCurve:
     theta0: float = 0.0
     theta1: float = 2.0 * math.pi
     closed: bool = False
+    outward_normal_sign: float = 1.0
 
     def __post_init__(self) -> None:
         if self.radius <= 0.0:
             raise ValueError(f"CircularArcCurve radius must be > 0, got {self.radius}.")
+        if float(self.outward_normal_sign) not in (-1.0, 1.0):
+            raise ValueError(
+                f"outward_normal_sign must be +1.0 or -1.0, got {self.outward_normal_sign}."
+            )
         if self.closed:
             object.__setattr__(self, "theta1", float(self.theta0) + 2.0 * math.pi)
         elif float(self.theta1) <= float(self.theta0):
@@ -123,6 +165,16 @@ class CircularArcCurve:
         out = np.zeros((u_arr.size, 3), dtype=np.float64)
         out[:, 0] = float(self.center[0]) + float(self.radius) * np.cos(th)
         out[:, 1] = float(self.center[1]) + float(self.radius) * np.sin(th)
+        return out
+
+    def eval_outward_normals(self, u: np.ndarray) -> np.ndarray:
+        """Evaluate unit outward normals of shape ``(M, 2)`` at parameters ``u in [0, 1]``."""
+        u_arr = np.asarray(u, dtype=np.float64).reshape(-1)
+        th = float(self.theta0) + u_arr * self.span
+        sgn = float(self.outward_normal_sign)
+        out = np.empty((u_arr.size, 2), dtype=np.float64)
+        out[:, 0] = sgn * np.cos(th)
+        out[:, 1] = sgn * np.sin(th)
         return out
 
     def project_points(self, pts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -160,6 +212,7 @@ class CircularArcCurve:
             "theta0": float(self.theta0),
             "theta1": float(self.theta1),
             "closed": bool(self.closed),
+            "outward_normal_sign": float(self.outward_normal_sign),
         }
 
     @classmethod
@@ -171,6 +224,7 @@ class CircularArcCurve:
             theta0=float(data["theta0"]),
             theta1=float(data["theta1"]),
             closed=bool(data.get("closed", False)),
+            outward_normal_sign=float(data.get("outward_normal_sign", 1.0)),
         )
 
 
@@ -332,6 +386,71 @@ class GeometricBoundaryBasis:
         """Uniform panel boundary parameters ``0, 1/n_panels, ..., 1``."""
         return np.linspace(0.0, 1.0, self.n_panels + 1, dtype=np.float64)
 
+    def integrate_scalar_fn(
+        self,
+        fn: Callable[[np.ndarray], np.ndarray],
+        *,
+        quad_order: int | None = None,
+    ) -> np.ndarray:
+        """Integrate ``b_j = int_Gamma fn(x) * phi_j(x) dS_e`` via panel Gauss-Legendre quadrature.
+
+        ``fn`` accepts physical coordinates of shape ``(M, 3)`` (or ``(M, 2)``) and returns shape ``(M,)``.
+        """
+        q_ord = int(self.degree + 3) if quad_order is None else max(2, int(quad_order))
+        gp_ref, gw_ref = np.polynomial.legendre.leggauss(q_ord)
+        xi_q = 0.5 * (gp_ref + 1.0)
+        w_q = 0.5 * gw_ref * self._h_panel
+        phi_q = _eval_ref_lagrange_1d(xi_q, self.degree)  # (nq, d+1)
+
+        u_all = (
+            np.arange(self.n_panels, dtype=np.float64)[:, None] + xi_q[None, :]
+        ) / float(self.n_panels)
+        pts_all = self.curve.eval_points(u_all.reshape(-1))  # (n_panels * nq, 3)
+        f_vals = np.asarray(fn(pts_all), dtype=np.float64).reshape(self.n_panels, q_ord)
+
+        out = np.zeros(self._n_xs, dtype=np.float64)
+        loc_contrib = (f_vals * w_q[None, :]) @ phi_q  # (n_panels, d+1)
+        for e in range(self.n_panels):
+            out[self._panel_dofs[e]] += loc_contrib[e]
+        return out
+
+    def coordinate_rhs(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return ``(b_x1, b_x2)`` with ``b_xm[j] = int_Gamma x^m * phi_j(x) dS_e``."""
+        b_x1 = self.integrate_scalar_fn(lambda pts: pts[:, 0])
+        b_x2 = self.integrate_scalar_fn(lambda pts: pts[:, 1])
+        return b_x1, b_x2
+
+    def outward_normal_rhs(
+        self,
+        normals_fn: Callable[[np.ndarray], np.ndarray] | None = None,
+        *,
+        quad_order: int | None = None,
+    ) -> np.ndarray:
+        """Return shape ``(2, N_xs)`` array ``d[m, k] = int_Gamma nu_out_m(x) * phi_k(x) dS_e``."""
+        q_ord = int(self.degree + 3) if quad_order is None else max(2, int(quad_order))
+        gp_ref, gw_ref = np.polynomial.legendre.leggauss(q_ord)
+        xi_q = 0.5 * (gp_ref + 1.0)
+        w_q = 0.5 * gw_ref * self._h_panel
+        phi_q = _eval_ref_lagrange_1d(xi_q, self.degree)  # (nq, d+1)
+
+        u_all = (
+            np.arange(self.n_panels, dtype=np.float64)[:, None] + xi_q[None, :]
+        ) / float(self.n_panels)
+        u_flat = u_all.reshape(-1)
+        if normals_fn is None:
+            nu_all = self.curve.eval_outward_normals(u_flat)  # (n_panels * nq, 2)
+        else:
+            pts_all = self.curve.eval_points(u_flat)
+            nu_all = np.asarray(normals_fn(pts_all), dtype=np.float64).reshape(u_flat.size, 2)
+
+        d_out = np.zeros((2, self._n_xs), dtype=np.float64)
+        for m in range(2):
+            nu_m = nu_all[:, m].reshape(self.n_panels, q_ord)
+            loc_contrib = (nu_m * w_q[None, :]) @ phi_q
+            for e in range(self.n_panels):
+                d_out[m, self._panel_dofs[e]] += loc_contrib[e]
+        return d_out
+
     def eval_basis(self, u: np.ndarray) -> sp.csr_matrix:
         """Evaluate all basis functions ``phi_j(u)`` at curve parameters ``u in [0, 1]`` -> ``(M, n_xs)``."""
         u_arr = np.asarray(u, dtype=np.float64).reshape(-1)
@@ -492,6 +611,11 @@ class DiscreteReceiverArray:
     def coords(self) -> np.ndarray:
         """Physical 3D receiver coordinates of shape ``(N_xr, 3)``."""
         return self.curve.eval_points(self.u_rec)
+
+    @property
+    def outward_normals(self) -> np.ndarray:
+        """Unit outward normals of shape ``(N_xr, 2)`` at receiver locations."""
+        return self.curve.eval_outward_normals(self.u_rec)
 
     def projection_matrix(self, basis: GeometricBoundaryBasis) -> sp.csr_matrix:
         """Build mesh-free quadrature projection ``Q[k, m] = w_m * phi_k(u_m)`` of shape ``(N_xs, N_xr)``."""
