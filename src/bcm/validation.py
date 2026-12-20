@@ -10,9 +10,9 @@ import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 
 from bcm.connecting import ConnectingLinearOperator
-from bcm.forward import WaveSolverForwardAdapter
+from bcm.forward import TraceDataset, WaveSolverForwardAdapter
 from bcm.noise import _g_lanczos_extremal_eigs
-from bcm.spatial import BoundaryControlSpace
+from bcm.spatial import BoundaryControlSpace, GeometricAcquisitionSpace
 from bcm.temporal import CubicBSplineBasis, RecordingGrid
 
 
@@ -62,6 +62,18 @@ class GeneralizedSpectrumReport:
     largest_eigenvalues: np.ndarray
     n_active: int
     exact_dense: bool
+
+
+@dataclass(frozen=True)
+class HarmonicFunctionalReport:
+    """Result of the Stage 0 Proposition 6 harmonic functional identity check."""
+
+    max_rel_error: float
+    rel_errors_one: np.ndarray
+    rel_errors_x1: np.ndarray
+    rel_errors_x2: np.ndarray
+    exact_values: np.ndarray  # shape (n_trials, 3) for (1, x1, x2)
+    boundary_values: np.ndarray  # shape (n_trials, 3) for (1, x1, x2)
 
 
 def check_discrete_reciprocity(D: np.ndarray, norm_floor: float = 1e-15) -> ReciprocityReport:
@@ -246,4 +258,130 @@ def check_generalized_spectrum(
         largest_eigenvalues=largest,
         n_active=n_act,
         exact_dense=exact_dense,
+    )
+
+
+def check_harmonic_functional_identity(
+    forward_solver: WaveSolverForwardAdapter,
+    space: BoundaryControlSpace | GeometricAcquisitionSpace,
+    dataset: TraceDataset,
+    functionals: Any,
+    rng: np.random.Generator | int | None = None,
+    *,
+    n_trials: int = 3,
+) -> HarmonicFunctionalReport:
+    """Verify Proposition 6 identity ``B(f, phi) == int_Omega u^f(T, x) phi(x) c^{-2}(x) dx`` for ``phi in {1, x1, x2}``.
+
+    Draws ``n_trials`` smooth random controls supported in ``[0, T] x Gamma``, solves the
+    ``non_divergence`` forward problem directly to ``t = T``, and compares exact weighted
+    interior integrals against ``functionals.q_{one,x1,x2} @ f``.
+    """
+    from dolfinx import fem
+    import ufl
+
+    if n_trials < 1:
+        raise ValueError(f"n_trials must be >= 1, got {n_trials}.")
+    if dataset.pde_form != "non_divergence":
+        raise ValueError(
+            f"check_harmonic_functional_identity requires dataset.pde_form == 'non_divergence', "
+            f"got {dataset.pde_form!r}."
+        )
+    solver = forward_solver.solver
+    if solver.problem.pde_form != "non_divergence":
+        raise ValueError(
+            f"check_harmonic_functional_identity requires forward_solver with pde_form == 'non_divergence', "
+            f"got {solver.problem.pde_form!r}."
+        )
+
+    gen = rng if isinstance(rng, np.random.Generator) else np.random.default_rng(0 if rng is None else int(rng))
+    basis = dataset.basis
+    grid = dataset.grid
+    n_ts = basis.n_ts
+    n_xs = space.n_xs
+    C_src = space.C.tocsr()
+
+    # Build smooth spatial modes on Gamma (constant, linear, low-order Fourier) so random
+    # combinations remain smooth and strongly excite all three functionals {1, x1, x2}
+    coords = np.asarray(space.dof_coords[:n_xs, :2], dtype=np.float64)
+    c_mean = np.mean(coords, axis=0)
+    dx_c = coords[:, 0] - c_mean[0]
+    dy_c = coords[:, 1] - c_mean[1]
+    scale = max(float(np.max(np.hypot(dx_c, dy_c))), 1.0)
+    ang = np.arctan2(dy_c, dx_c)
+    spatial_modes = np.column_stack(
+        [
+            np.ones(n_xs, dtype=np.float64),
+            dx_c / scale,
+            dy_c / scale,
+            np.cos(ang),
+            np.sin(ang),
+            np.cos(2.0 * ang),
+            np.sin(2.0 * ang),
+        ]
+    )  # (n_xs, 7)
+
+    # Precompile exact weighted interior scalar forms int_Omega (1/c^2) u * phi dx
+    mesh = solver.problem.mesh
+    V = solver.V
+    n_owned = int(V.dofmap.index_map.size_local * V.dofmap.index_map_bs)
+    quad_deg = solver.solver_config.quadrature_degree
+    quad_meta = {"quadrature_degree": quad_deg} if quad_deg is not None else None
+    dx_m = ufl.Measure("dx", domain=mesh, metadata=quad_meta)
+    c_expr = solver._c_expr
+    assert c_expr is not None
+    x_ufl = ufl.SpatialCoordinate(mesh)
+    u_fn = fem.Function(V, name="harmonic_check_u")
+    inv_c2 = 1.0 / (c_expr * c_expr)
+    forms = (
+        fem.form(inv_c2 * u_fn * dx_m),
+        fem.form(inv_c2 * u_fn * x_ufl[0] * dx_m),
+        fem.form(inv_c2 * u_fn * x_ufl[1] * dx_m),
+    )
+    q_vecs = (
+        np.asarray(functionals.q_one, dtype=np.float64).reshape(-1),
+        np.asarray(functionals.q_x1, dtype=np.float64).reshape(-1),
+        np.asarray(functionals.q_x2, dtype=np.float64).reshape(-1),
+    )
+
+    exact_vals = np.empty((n_trials, 3), dtype=np.float64)
+    bc_vals = np.empty((n_trials, 3), dtype=np.float64)
+    rel_errs = np.empty((n_trials, 3), dtype=np.float64)
+
+    for trial in range(n_trials):
+        # Smooth temporal weights (low-order cosine basis + smooth spline modulation)
+        tau_norm = np.linspace(0.0, 1.0, n_ts, dtype=np.float64)
+        t_modes = np.column_stack(
+            [
+                np.ones(n_ts, dtype=np.float64),
+                np.cos(np.pi * tau_norm),
+                np.sin(np.pi * tau_norm),
+                np.cos(2.0 * np.pi * tau_norm),
+                np.sin(2.0 * np.pi * tau_norm),
+            ]
+        )
+        # Ensure strong nonzero excitation on constant + linear modes
+        W_rand = gen.standard_normal((t_modes.shape[1], spatial_modes.shape[1]))
+        W_rand[0, :3] += np.array([1.2, 1.0, -1.0]) * (1.0 if trial % 2 == 0 else -1.0)
+        F_mat = t_modes @ W_rand @ spatial_modes.T  # (n_ts, n_xs)
+        f_vec = F_mat.reshape(-1)
+
+        u_T = forward_solver.run_control_to_T(f_vec, basis, C_src, grid=grid)
+        u_fn.x.array[:n_owned] = u_T
+        u_fn.x.scatter_forward()
+
+        for m in range(3):
+            ex_m = float(fem.assemble_scalar(forms[m]))
+            bc_m = float(np.dot(q_vecs[m], f_vec))
+            exact_vals[trial, m] = ex_m
+            bc_vals[trial, m] = bc_m
+            denom = abs(ex_m)
+            rel_errs[trial, m] = abs(bc_m - ex_m) / denom if denom > 1e-15 else abs(bc_m - ex_m)
+
+    return HarmonicFunctionalReport(
+        max_rel_error=float(np.max(rel_errs)),
+        rel_errors_one=rel_errs[:, 0].copy(),
+        rel_errors_x1=rel_errs[:, 1].copy(),
+        rel_errors_x2=rel_errs[:, 2].copy(),
+        exact_values=exact_vals,
+        boundary_values=bc_vals,
     )

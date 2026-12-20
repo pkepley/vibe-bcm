@@ -62,7 +62,18 @@ from bcm.geometries import (
     create_adapted_disk_with_arc_2d,
     create_adapted_quarter_annulus_2d,
     create_adapted_rectangle_with_active_top_2d,
+    make_halfspace_paper_speed,
     make_test3_speed,
+    make_two_lens_speed,
+)
+from bcm.inversion import (
+    CoordinateTransformResult,
+    HarmonicFunctionalVectors,
+    WaveSpeedResult,
+    build_harmonic_functionals,
+    interpolate_to_cartesian,
+    reconstruct_coordinate_transform,
+    recover_wave_speed,
 )
 from bcm.noise import (
     NoisyTraceResult,
@@ -70,12 +81,15 @@ from bcm.noise import (
     compute_generalized_operator_norm,
     estimate_operator_noise_norm,
     estimate_trace_noise_from_reciprocity,
+    inject_dataset_noise,
+    inject_normal_trace_noise,
     inject_trace_noise,
 )
 from bcm.spatial import (
     BoundaryControlSpace,
     GeometricAcquisitionSpace,
     assemble_geometric_source_matrix,
+    assemble_normal_flux_operator,
     assemble_receiver_eval_matrix,
     build_coarse_to_fine_prolongation,
     coarsen_boundary_mesh_1d,
@@ -100,12 +114,14 @@ from bcm.travel_time import (
 from bcm.validation import (
     BlagoveshchenskiiReport,
     GeneralizedSpectrumReport,
+    HarmonicFunctionalReport,
     ReciprocityReport,
     SpectrumReport,
     check_blagoveshchenskii_identity,
     check_connecting_matrix_spectrum,
     check_discrete_reciprocity,
     check_generalized_spectrum,
+    check_harmonic_functional_identity,
 )
 
 __version__ = "0.1.0"
@@ -131,6 +147,7 @@ __all__ = [
     "BoundaryControlSpace",
     "GeometricAcquisitionSpace",
     "assemble_geometric_source_matrix",
+    "assemble_normal_flux_operator",
     "assemble_receiver_eval_matrix",
     "build_coarse_to_fine_prolongation",
     "coarsen_boundary_mesh_1d",
@@ -141,6 +158,16 @@ __all__ = [
     "GaussianLensSpeed",
     "AffineGaussianSpeed",
     "make_test3_speed",
+    "make_two_lens_speed",
+    "make_halfspace_paper_speed",
+    # inversion
+    "HarmonicFunctionalVectors",
+    "build_harmonic_functionals",
+    "CoordinateTransformResult",
+    "reconstruct_coordinate_transform",
+    "WaveSpeedResult",
+    "recover_wave_speed",
+    "interpolate_to_cartesian",
     # forward
     "ForwardRunnerProtocol",
     "WaveSolverForwardAdapter",
@@ -194,6 +221,8 @@ __all__ = [
     "NoisyTraceResult",
     "OperatorNoiseEstimate",
     "inject_trace_noise",
+    "inject_normal_trace_noise",
+    "inject_dataset_noise",
     "estimate_trace_noise_from_reciprocity",
     "compute_generalized_operator_norm",
     "estimate_operator_noise_norm",
@@ -202,8 +231,10 @@ __all__ = [
     "BlagoveshchenskiiReport",
     "SpectrumReport",
     "GeneralizedSpectrumReport",
+    "HarmonicFunctionalReport",
     "check_discrete_reciprocity",
     "check_blagoveshchenskii_identity",
     "check_connecting_matrix_spectrum",
     "check_generalized_spectrum",
+    "check_harmonic_functional_identity",
 ]

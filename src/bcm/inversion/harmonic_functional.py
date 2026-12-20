@@ -1,0 +1,263 @@
+"""Precomputed Proposition 6 harmonic boundary functionals B(f, phi) = q_phi @ f."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any, Literal
+
+import numpy as np
+import scipy.sparse.linalg as spla
+
+from bcm.boundary_basis import GeometricBoundaryBasis, SpatialBasisProtocol
+from bcm.forward import TraceDataset
+from bcm.spatial import BoundaryControlSpace, GeometricAcquisitionSpace
+from bcm.temporal import quadrature_weights
+
+
+@dataclass(frozen=True)
+class HarmonicFunctionalVectors:
+    """Precomputed dual vectors ``q_phi`` such that ``B(f, phi) = q_phi @ f``."""
+
+    q_one: np.ndarray  # shape (N_t * N_x,), equals b_one (since d_nu(1) = 0)
+    q_x1: np.ndarray  # shape (N_t * N_x,)
+    q_x2: np.ndarray  # shape (N_t * N_x,)
+    b_x1: np.ndarray  # source term <f, b * x1>
+    r_x1: np.ndarray  # receiver term <Lambda^T f, b * d_nu(x1)>
+    b_x2: np.ndarray
+    r_x2: np.ndarray
+    path_used: str = ""
+
+
+def _resolve_coordinate_rhs(
+    space: SpatialBasisProtocol | BoundaryControlSpace | GeometricAcquisitionSpace | GeometricBoundaryBasis,
+    dataset: TraceDataset,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(b_x1, b_x2)`` where ``b_xm[j] = int_Gamma x^m * phi_j(x) dS_e``."""
+    n_xs = space.n_xs
+    if hasattr(space, "coordinate_rhs"):
+        b_x1_s, b_x2_s = space.coordinate_rhs()  # type: ignore[union-attr]
+        return np.asarray(b_x1_s, dtype=np.float64), np.asarray(b_x2_s, dtype=np.float64)
+    b_x_coords = getattr(space, "b_x_coords", None)
+    if b_x_coords is not None:
+        arr = np.asarray(b_x_coords, dtype=np.float64)
+        return arr[0].copy(), arr[1].copy()
+    if dataset.b_x_coords is not None:
+        arr = np.asarray(dataset.b_x_coords, dtype=np.float64)
+        return arr[0].copy(), arr[1].copy()
+    # Fallback via G_x @ nodal_coords (exact for P1 flat boundaries)
+    coords = np.asarray(space.dof_coords[:n_xs], dtype=np.float64)
+    b_x1_s = np.asarray(space.G_x @ coords[:, 0], dtype=np.float64)
+    b_x2_s = np.asarray(space.G_x @ coords[:, 1], dtype=np.float64)
+    return b_x1_s, b_x2_s
+
+
+def _resolve_receiver_normals(
+    space: Any,
+    dataset: TraceDataset,
+    rec_coords: np.ndarray,
+    outward_normals_gamma: np.ndarray | Callable[[np.ndarray], np.ndarray] | None,
+) -> np.ndarray:
+    """Resolve unit outward normals of shape ``(N_xr, 2)`` at discrete receiver locations."""
+    n_xr = int(rec_coords.shape[0])
+    if outward_normals_gamma is not None:
+        if callable(outward_normals_gamma):
+            return np.asarray(outward_normals_gamma(rec_coords), dtype=np.float64).reshape(n_xr, 2)
+        arr = np.asarray(outward_normals_gamma, dtype=np.float64)
+        if arr.shape == (n_xr, 2):
+            return arr.copy()
+        raise ValueError(
+            f"outward_normals_gamma has shape {arr.shape}, expected ({n_xr}, 2) for discrete receivers "
+            f"(or pass a callable pts -> (M, 2))."
+        )
+    if isinstance(space, GeometricAcquisitionSpace):
+        return space.receivers.outward_normals
+    curve = None
+    if isinstance(space, GeometricBoundaryBasis):
+        curve = space.curve
+    elif dataset.control_basis is not None:
+        curve = dataset.control_basis.curve
+    if curve is not None:
+        u_r, _ = curve.project_points(rec_coords)
+        return curve.eval_outward_normals(u_r)
+    raise ValueError(
+        "Cannot determine outward unit normals at discrete receivers; pass outward_normals_gamma."
+    )
+
+
+def _resolve_projected_normal_coeffs(
+    space: Any,
+    dataset: TraceDataset,
+    outward_normals_gamma: np.ndarray | Callable[[np.ndarray], np.ndarray] | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Resolve L2-projected outward-normal coefficients ``(gamma_0, gamma_1)`` in ``V_Gamma``."""
+    n_xs = space.n_xs
+    G_x_csc = space.G_x.tocsc()
+
+    if outward_normals_gamma is not None and not callable(outward_normals_gamma):
+        arr = np.asarray(outward_normals_gamma, dtype=np.float64)
+        if arr.shape != (n_xs, 2):
+            raise ValueError(
+                f"Expected outward_normals_gamma of shape ({n_xs}, 2), got {arr.shape}."
+            )
+        # Nodal values in Lagrange space V_Gamma directly represent the interpolant
+        return arr[:, 0].copy(), arr[:, 1].copy()
+
+    d_normal: np.ndarray | None = None
+    if callable(outward_normals_gamma):
+        if hasattr(space, "outward_normal_rhs"):
+            d_normal = np.asarray(
+                space.outward_normal_rhs(normals_fn=outward_normals_gamma), dtype=np.float64
+            )
+        else:
+            nu_nodes = np.asarray(
+                outward_normals_gamma(space.dof_coords[:n_xs]), dtype=np.float64
+            ).reshape(n_xs, 2)
+            return nu_nodes[:, 0].copy(), nu_nodes[:, 1].copy()
+    else:
+        if getattr(space, "d_normal", None) is not None:
+            d_normal = np.asarray(space.d_normal, dtype=np.float64)
+        elif hasattr(space, "outward_normal_rhs"):
+            d_normal = np.asarray(space.outward_normal_rhs(), dtype=np.float64)
+        elif dataset.d_normal is not None:
+            d_normal = np.asarray(dataset.d_normal, dtype=np.float64)
+
+    if d_normal is None:
+        raise ValueError(
+            "Cannot determine outward unit normals on Gamma for Path 2; "
+            "pass outward_normals_gamma or provide a space/dataset with outward normals."
+        )
+    if d_normal.shape != (2, n_xs):
+        raise ValueError(f"Expected d_normal of shape (2, {n_xs}), got {d_normal.shape}.")
+
+    gamma_0 = np.asarray(spla.spsolve(G_x_csc, d_normal[0]), dtype=np.float64)
+    gamma_1 = np.asarray(spla.spsolve(G_x_csc, d_normal[1]), dtype=np.float64)
+    return gamma_0, gamma_1
+
+
+def build_harmonic_functionals(
+    space: BoundaryControlSpace | GeometricAcquisitionSpace | GeometricBoundaryBasis,
+    dataset: TraceDataset,
+    outward_normals_gamma: np.ndarray | Callable[[np.ndarray], np.ndarray] | None = None,
+    *,
+    quadrature: str = "simpson",
+    prefer_path: Literal["auto", "S_normal", "discrete_receivers", "projected_D"] = "auto",
+) -> HarmonicFunctionalVectors:
+    """Build ``q_1, q_x1, q_x2`` for Proposition 6. Raises if ``dataset.pde_form != 'non_divergence'``.
+
+    Supports all three receiver-term assembly paths from the specification:
+    - ``"S_normal"`` (Path 1, preferred when ``dataset.S_normal`` is recorded on ``R``):
+      uses ``g_j^{(x^k)}(t_n) = S_normal[k, j, n]`` directly (exact on curved boundaries and
+      supports extended receiver apertures ``R supset Gamma``).
+    - ``"discrete_receivers"`` (Path 3, IC-1 compliant when ``dataset.U_rec`` and receiver weights
+      are present on ``R = Gamma``): ``g_j^{(x^m)}(t_n) = sum_p w_{x,p} nu_out_m(x_{r,p}) U_rec[p, j, n]``.
+    - ``"projected_D"`` (Path 2, when ``R = Gamma`` using ``dataset.D``):
+      solves ``G_x gamma^{(x^m)} = d^{(x^m)}`` and contracts ``g_j^{(x^m)}(t_n) = sum_k gamma_k D[k, j, n]``.
+    """
+    if dataset.pde_form != "non_divergence":
+        raise ValueError(
+            f"Proposition 6 harmonic functionals require dataset.pde_form == 'non_divergence', "
+            f"got {dataset.pde_form!r}."
+        )
+    if prefer_path not in ("auto", "S_normal", "discrete_receivers", "projected_D"):
+        raise ValueError(
+            f"Unsupported prefer_path {prefer_path!r}; expected 'auto', 'S_normal', "
+            f"'discrete_receivers', or 'projected_D'."
+        )
+    if space.n_xs != dataset.n_xs:
+        raise ValueError(
+            f"Spatial DOF count mismatch: space.n_xs={space.n_xs} != dataset.n_xs={dataset.n_xs}."
+        )
+
+    basis = dataset.basis
+    grid = dataset.grid
+    n_ts = basis.n_ts
+    n_xs = space.n_xs
+    n_tr_T = grid.n_tr_T
+
+    # 1. Source-side vectors b_phi = b_t kron b_x^(phi)
+    b_t = basis.volume_rhs()
+    b_x_one = np.asarray(space.b_x, dtype=np.float64).reshape(n_xs)
+    b_x1_s, b_x2_s = _resolve_coordinate_rhs(space, dataset)
+
+    b_one = np.kron(b_t, b_x_one).astype(np.float64, copy=False)
+    b_x1 = np.kron(b_t, b_x1_s).astype(np.float64, copy=False)
+    b_x2 = np.kron(b_t, b_x2_s).astype(np.float64, copy=False)
+
+    # 2. Select receiver path and form g_j^(x^m)(t_n) on [0, T], shape (N_xs, n_tr_T)
+    has_s = dataset.S_normal is not None
+    has_disc = dataset.U_rec is not None and (
+        dataset.receiver_weights is not None or isinstance(space, GeometricAcquisitionSpace)
+    )
+
+    if prefer_path == "auto":
+        if has_s:
+            chosen_path = "S_normal"
+        elif has_disc:
+            chosen_path = "discrete_receivers"
+        else:
+            chosen_path = "projected_D"
+    else:
+        chosen_path = prefer_path
+
+    if chosen_path == "S_normal":
+        if dataset.S_normal is None:
+            raise ValueError("prefer_path='S_normal' requested, but dataset.S_normal is None.")
+        S_arr = np.asarray(dataset.S_normal, dtype=np.float64)
+        if S_arr.shape != (2, n_xs, dataset.n_tr):
+            raise ValueError(
+                f"Expected dataset.S_normal of shape (2, {n_xs}, {dataset.n_tr}), got {S_arr.shape}."
+            )
+        g_x1 = S_arr[0, :, :n_tr_T]
+        g_x2 = S_arr[1, :, :n_tr_T]
+    elif chosen_path == "discrete_receivers":
+        if not has_disc:
+            raise ValueError(
+                "prefer_path='discrete_receivers' requires dataset.U_rec and receiver weights."
+            )
+        assert dataset.U_rec is not None
+        U_T = np.asarray(dataset.U_rec[:, :, :n_tr_T], dtype=np.float64)
+        if isinstance(space, GeometricAcquisitionSpace):
+            w_rec = space.receivers.weights
+            rec_coords = space.receivers.coords
+        else:
+            assert dataset.receiver_weights is not None
+            w_rec = np.asarray(dataset.receiver_weights, dtype=np.float64).reshape(-1)
+            if dataset.receiver_coords is None:
+                raise ValueError("dataset.receiver_coords is required for Path 3 without GeometricAcquisitionSpace.")
+            rec_coords = np.asarray(dataset.receiver_coords, dtype=np.float64)
+        nu_rec = _resolve_receiver_normals(space, dataset, rec_coords, outward_normals_gamma)
+        g_x1 = np.tensordot(w_rec * nu_rec[:, 0], U_T, axes=([0], [0]))
+        g_x2 = np.tensordot(w_rec * nu_rec[:, 1], U_T, axes=([0], [0]))
+    else:  # "projected_D"
+        gamma_0, gamma_1 = _resolve_projected_normal_coeffs(space, dataset, outward_normals_gamma)
+        D_T = np.asarray(dataset.D[:, :, :n_tr_T], dtype=np.float64)
+        g_x1 = np.tensordot(gamma_0, D_T, axes=([0], [0]))
+        g_x2 = np.tensordot(gamma_1, D_T, axes=([0], [0]))
+
+    # 3. Temporal contraction: [r_phi]_{i, j} = int_0^T (T - t) g_j^(phi)(t - t_i) dt
+    w_T = quadrature_weights(n_tr_T, grid.dt_r, rule=quadrature)
+    b_T = (basis.T - grid.times_T) * w_T  # (n_tr_T,)
+
+    r_x1_mat = np.zeros((n_ts, n_xs), dtype=np.float64)
+    r_x2_mat = np.zeros((n_ts, n_xs), dtype=np.float64)
+    for i in range(n_ts):
+        s = int(grid.shifts[i])
+        if s < n_tr_T:
+            w_slice = b_T[s:n_tr_T]
+            r_x1_mat[i, :] = g_x1[:, : n_tr_T - s] @ w_slice
+            r_x2_mat[i, :] = g_x2[:, : n_tr_T - s] @ w_slice
+
+    r_x1 = r_x1_mat.reshape(-1)
+    r_x2 = r_x2_mat.reshape(-1)
+
+    return HarmonicFunctionalVectors(
+        q_one=b_one,
+        q_x1=b_x1 - r_x1,
+        q_x2=b_x2 - r_x2,
+        b_x1=b_x1,
+        r_x1=r_x1,
+        b_x2=b_x2,
+        r_x2=r_x2,
+        path_used=chosen_path,
+    )
