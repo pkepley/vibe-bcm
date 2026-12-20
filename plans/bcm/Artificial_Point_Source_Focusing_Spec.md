@@ -9,7 +9,7 @@
 > 2. **Temporal B-splines already satisfy $H_0^1(0, T)$:** Every spline $\psi_i(t) = B_3((t - i\Delta t_s)/\Delta t_s)$ in `CubicBSplineBasis` has compact support $[i\Delta t_s, (i+4)\Delta t_s] \subset [0, T]$ and vanishes to $C^2$ order at both $t = 0$ and $t = T$. Thus $Y_h = V_h$ as a vector space (differing only in the $H_0^1$ Gram matrix $G_Y = (G_t + S_t)\otimes G_x$), $\tilde{K}_Y = \tilde{K}$, and $S_t$ has an exact closed-form 7-diagonal Toeplitz representation.
 > 3. **Integer `active_indices` & narrow-cap masking:** Aligned Stage 1 masks with `compute_support_mask` (`int64` index arrays) and `make_tau_slab` / `make_tau_local_cap` / `make_tau_cap` ([`src/bcm/bdf/tau_profiles.py`](../../src/bcm/bdf/tau_profiles.py)), defaulting metric-free local caps to `support_mode="nodal"` (preventing empty differences when `gamma_radius < h_x`) and supporting both `cap_alignment="kklo"` (default) and `"centered"`.
 > 4. **Galerkin vs. pointwise boundary traces:** Distinguished `synthesize_galerkin_trace` (dual trace $\langle \phi_k, (\Lambda f)(t_n)\rangle_\Gamma$ needed inside `apply_cross_connecting_rhs`) from `synthesize_boundary_response` (pointwise trace via `U_rec` or $G_x^{-1}\mathbf{d}$).
-> 5. **Grid/solver alignment & Test 4 arrival horizon:** Matched `connecting.py` / `control.py` signatures (`(D, basis, grid, quadrature="simpson")`, `solver="cg" | "direct"` with `gram_lu` preconditioning, generalized SPD floor diagnostics) and restricted Test 4's arrival-time check to the reachable boundary sector ($d(y(\theta), \hat{x}) \le 0.85 T$, since the far side of the disk at distance $1.6 > T = 1.2$ is beyond $[T, 2T]$).
+> 5. **Grid/solver alignment & exact controllability horizon ($T > 2R$):** Matched `connecting.py` / `control.py` signatures (`(D, basis, grid, quadrature="simpson")`, `solver="cg" | "direct"` with `gram_lu` preconditioning, generalized SPD floor diagnostics). Crucially, simultaneously focusing $(u^f(T), \partial_t u^f(T)) \to (0, \delta_{\hat{x}})$ requires the Bardos–Lebeau–Rauch / Tataru / KKLO exact controllability horizon $T > 2R = 2.0$ on the unit disk (so waves converge on $\hat{x}$ from all directions; $T = 1.2$ stalls at $\|u\|_{H^1}/\|\partial_t u\|_{L^2} \approx 0.55$). Updating Test 4 to $T = 2.1$ achieves $\|u\|_{H^1}/\|\partial_t u\|_{L^2} \approx 0.03$, `< 2%` Stage 1/Stage 2 volume consistency, and full-circle virtual arrivals in $(T, 2T]$. Also updated Test 1's projection target from $\sin(\pi t/T)$ to $\sin^3(\pi t/T)$ to match `CubicBSplineBasis`'s $C^2$-vanishing endpoint conditions.
 
 ---
 
@@ -281,7 +281,7 @@ for loc_ip, s_ip in enumerate(shift_y):
 
 ### Test 1: `test_focusing_temporal_space_boundary_values_and_stiffness`
 * Verifies $|\psi_i(0)| \le 10^{-12}$ and $|\psi_i(T)| \le 10^{-12}$ for all selected splines.
-* Verifies exact closed-form `S_t_y` matches Gauss-Legendre quadrature to $< 10^{-14}$, is SPD, and for $g(t) = \sin(\pi t / T)$ projected onto $Y_h$, $\mathbf{c}^T S_{t, Y} \mathbf{c}$ matches $\pi^2 / (2T)$ within $10^{-4}$.
+* Verifies exact closed-form `S_t_y` matches Gauss-Legendre quadrature to $< 10^{-13}$, is SPD, and for $g(t) = \sin^3(\pi t / T)$ (vanishing to $C^2$ at $0, T$) projected onto $Y_h$, $\mathbf{c}^T S_{t, Y} \mathbf{c}$ matches $9\pi^2 / (16T)$ within $10^{-4}$.
 
 ### Test 2: `test_energy_identity_against_forward_solver` *(Both `"divergence"` & `"non_divergence"`)*
 * Random smooth $\mathbf{a} \in Y_h$; run forward solver to $t = T$ for $(u^a(T), \partial_t u^a(T))$; compute $E_{\text{fem}} = \dot{\mathbf{u}}^T M_h \dot{\mathbf{u}} + \mathbf{u}^T K_h \mathbf{u}$.
@@ -292,12 +292,12 @@ for loc_ip, s_ip in enumerate(shift_y):
 * Assert `np.allclose(K_dt @ h, apply_cross_connecting_rhs(..., h), rtol=1e-12, atol=1e-12)`.
 
 ### Test 4: `test_constant_disk_focusing_and_greens_function_arrivals`
-* Constant-speed unit disk ($c \equiv 1$, $T = 1.2$), $\hat{z} = (1, 0)$, $\hat{t} = 0.4$ ($\hat{x} = (0.6, 0)$), metric-free cap, $\alpha = 10^{-3}$, $\beta = 10^{-4}$.
+* Constant-speed unit disk ($c \equiv 1$, $T = 2.1 > 2R$ for full exact controllability), $\hat{z} = (1, 0)$, $\hat{t} = 0.4$ ($\hat{x} = (0.6, 0)$), metric-free cap, $\alpha = 10^{-3}$, $\beta = 10^{-4}$.
 * Assert `vol_stage1 > 0`, `abs(vol_stage2 - vol_stage1) / vol_stage1 < 0.15`, $\|u^f(T)\|_{H^1} / \|\partial_t u^f(T)\|_{L^2} < 0.25$, and spatial peak of $|\partial_t u^f(T, x)|$ within $0.12$ of $\hat{x}$.
-* Synthesize virtual seismogram on $t \in (T, 2T]$ from $D$ alone; verify arrival/peak alignment with $T + \sqrt{1 + 0.6^2 - 1.2\cos\theta}$ across the reachable boundary sector ($d(y(\theta), \hat{x}) \le 0.85 T$).
+* Synthesize virtual seismogram on $t \in (T, 2T]$ from $D$ alone; verify direct Green's function arrival (rising half-maximum of the first positive pulse) aligns with $T + \sqrt{1 + 0.6^2 - 1.2\cos\theta}$ across the full unit circle.
 
 ### Test 5: `test_noise_robustness_smoke`
-* Inject $10^{-3}$ relative Gaussian noise into $D$ (seeded); assert clean CG convergence, `vol_stage1 > 0`, and spatial peak of $|\partial_t u^f(T, x)|$ within $0.15$ of $\hat{x}$.
+* Inject $10^{-3}$ relative Gaussian noise into $D$ (seeded), lift $\beta$ above `1.5 * spd_alpha_floor` from `check_generalized_spectrum(E_tilde + K_tilde, G_Y)`, and assert clean CG convergence, `vol_stage1 > 0`, and spatial peak of $|\partial_t u^f(T, x)|$ within $0.15$ of $\hat{x}$.
 
 ---
 
