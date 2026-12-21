@@ -267,6 +267,77 @@ def build_collar_grid(
     )
 
 
+def build_annular_collar_grid(
+    *,
+    radius_outer: float = 1.0,
+    r: float = 0.35,
+    n_rho: int = 12,
+    n_theta: int = 96,
+    center: tuple[float, float] = (0.0, 0.0),
+    c: SpatialSourceLike = 1.0,
+    pde_form: Literal["divergence", "non_divergence"] = "divergence",
+    rho_min: float | None = None,
+    rho_max: float | None = None,
+    quadrature: str = "trapezoidal",
+    distance_fn: Callable[[np.ndarray], np.ndarray] | None = None,
+    dist_tol: float = 1e-6,
+    domain: dmesh.Mesh | None = None,
+) -> CollarGrid:
+    """Construct a polar ``CollarGrid`` on an annular collar ``rho in [rho_min, rho_max]`` inside a disk.
+
+    Uses periodic uniform angular sampling ``theta_k = 2*pi*k / n_theta`` (exact spectral
+    trapezoidal weights ``2*pi / n_theta``) and radial quadrature ``w_rho`` with polar Jacobian
+    ``rho * drho * dtheta`` so ``grid_shape == (n_rho, n_theta)``.
+    """
+    R = float(radius_outer)
+    r_val = float(r)
+    if R <= 0.0 or r_val <= 0.0:
+        raise ValueError(f"radius_outer and r must be positive, got {radius_outer}, {r}.")
+    if int(n_rho) < 2 or int(n_theta) < 4:
+        raise ValueError(f"Require n_rho >= 2 and n_theta >= 4, got {n_rho}, {n_theta}.")
+
+    r_lo = (R - r_val) if rho_min is None else float(rho_min)
+    r_hi = R if rho_max is None else float(rho_max)
+    if not (0.0 < r_lo < r_hi <= R + 1e-12):
+        raise ValueError(
+            f"Require 0 < rho_min < rho_max <= radius_outer ({R}), got [{r_lo}, {r_hi}]."
+        )
+
+    cx, cy = float(center[0]), float(center[1])
+    rhos = np.linspace(r_lo, r_hi, int(n_rho), dtype=np.float64)
+    thetas = np.arange(int(n_theta), dtype=np.float64) * (2.0 * math.pi / float(n_theta))
+    w_rho = _weights_1d(rhos, quadrature)
+    w_theta = np.full(int(n_theta), 2.0 * math.pi / float(n_theta), dtype=np.float64)
+
+    RR, TT = np.meshgrid(rhos, thetas, indexing="ij")  # (n_rho, n_theta)
+    XX = cx + RR * np.cos(TT)
+    YY = cy + RR * np.sin(TT)
+    WW = np.outer(w_rho * rhos, w_theta)  # polar Jacobian rho * drho * dtheta
+
+    pts_2d = np.column_stack([XX.ravel(), YY.ravel()])
+    qw = WW.ravel()
+    cg = build_collar_grid(
+        r=r_val,
+        c=c,
+        pde_form=pde_form,
+        points=pts_2d,
+        quad_weights=qw,
+        distance_fn=distance_fn,
+        mask_by_distance=False,
+        dist_tol=dist_tol,
+        domain=domain,
+    )
+    return CollarGrid(
+        points=cg.points,
+        quad_weights=cg.quad_weights,
+        dV_weights=cg.dV_weights,
+        r=cg.r,
+        pde_form=cg.pde_form,
+        grid_shape=(int(n_rho), int(n_theta)),
+        distances=cg.distances,
+    )
+
+
 def build_point_eval_matrix(
     domain: dmesh.Mesh,
     V_fem: fem.FunctionSpace,

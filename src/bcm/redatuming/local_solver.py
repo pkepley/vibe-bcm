@@ -14,7 +14,7 @@ import scipy.sparse as sp
 from bcm.forward import WaveSolverForwardAdapter
 from bcm.geometries import create_adapted_rectangle_with_active_top_2d
 from bcm.temporal import BSplineBasis
-from wave_solver.meshing import BoundaryRefinementSpec, MeshBundle
+from wave_solver.meshing import BoundaryRefinementSpec, MeshBundle, create_adapted_gmsh_mesh
 from wave_solver.sources import SpatialSourceLike
 
 
@@ -116,6 +116,99 @@ def create_local_rectangle_collar_mesh(
         high_order_optimize=high_order_optimize,
         h_gamma=h_gamma,
         transition_width=transition_width,
+        boundary_refinement=boundary_refinement,
+    )
+
+
+def create_local_annulus_collar_mesh(
+    *,
+    radius_outer: float = 1.0,
+    r: float = 0.35,
+    center: tuple[float, float] = (0.0, 0.0),
+    c_func: SpatialSourceLike = 1.0,
+    h_scale: float = 0.12,
+    radius_inner: float | None = None,
+    buffer_delta: float | None = None,
+    c_max_collar: float | None = None,
+    h_min: float = 1e-3,
+    h_max: float = 1.0,
+    comm: MPI.Comm = MPI.COMM_SELF,
+    mesh_order: int = 2,
+    high_order_optimize: int = 2,
+    boundary_refinement: BoundaryRefinementSpec | None = None,
+) -> MeshBundle:
+    """Create an independent curved 2D annular collar mesh ``{R_in <= rho <= R_out}`` with an invisible core hole.
+
+    Never queries ``c_func`` inside the excluded inner core ``rho < R_in``.
+    Boundary facet tags:
+        1: outer active circle ``rho = radius_outer``
+        2: inner artificial boundary ``rho = radius_inner`` (homogeneous Neumann BCs)
+    """
+    R_out = float(radius_outer)
+    r_val = float(r)
+    if R_out <= 0.0 or r_val <= 0.0:
+        raise ValueError(f"radius_outer and r must be positive, got {radius_outer}, {r}.")
+
+    delta = max(0.12, 3.0 * float(h_scale)) if buffer_delta is None else float(buffer_delta)
+    if delta < 0.0:
+        raise ValueError(f"buffer_delta must be non-negative, got {buffer_delta}.")
+
+    if radius_inner is None:
+        if c_max_collar is not None:
+            c_hi = float(c_max_collar)
+        elif isinstance(c_func, (int, float, np.floating, np.integer)):
+            c_hi = float(c_func)
+        else:
+            raise ValueError(
+                "Provide radius_inner or c_max_collar when c_func is a general callable."
+            )
+        R_in = R_out - c_hi * (r_val + delta)
+    else:
+        R_in = float(radius_inner)
+
+    if not (0.0 < R_in < R_out):
+        raise ValueError(
+            f"Require 0 < radius_inner < radius_outer ({R_out}), got radius_inner={R_in:.4f}."
+        )
+
+    cx, cy = float(center[0]), float(center[1])
+
+    def _geom(gmsh: Any) -> None:
+        occ = gmsh.model.occ
+        d_out = occ.addDisk(cx, cy, 0.0, R_out, R_out)
+        d_in = occ.addDisk(cx, cy, 0.0, R_in, R_in)
+        out_dimtags, _ = occ.cut([(2, d_out)], [(2, d_in)])
+        occ.synchronize()
+
+        surfs = [tag for dim, tag in out_dimtags if dim == 2]
+        gmsh.model.addPhysicalGroup(2, surfs, tag=1, name="annular_collar")
+
+        boundaries = gmsh.model.getBoundary(out_dimtags, oriented=False)
+        outer_curves: list[int] = []
+        inner_curves: list[int] = []
+        for dim, tag in boundaries:
+            if dim != 1:
+                continue
+            xmin, ymin, _, xmax, ymax, _ = gmsh.model.getBoundingBox(dim, tag)
+            r_est = 0.25 * ((xmax - xmin) + (ymax - ymin))
+            if abs(r_est - R_out) <= abs(r_est - R_in):
+                outer_curves.append(tag)
+            else:
+                inner_curves.append(tag)
+        gmsh.model.addPhysicalGroup(1, outer_curves, tag=1, name="active_outer_circle")
+        gmsh.model.addPhysicalGroup(1, inner_curves, tag=2, name="artificial_inner_circle")
+
+    return create_adapted_gmsh_mesh(
+        geometry_fn=_geom,
+        c_func=c_func,
+        gdim=2,
+        h_scale=h_scale,
+        h_min=h_min,
+        h_max=h_max,
+        comm=comm,
+        model_name="local_annulus_collar_2d",
+        mesh_order=mesh_order,
+        high_order_optimize=high_order_optimize,
         boundary_refinement=boundary_refinement,
     )
 
