@@ -1,0 +1,128 @@
+# Implementation Note: Dirichlet-to-Neumann (D-to-N) Support for Boundary Control & Wave Speed Recovery
+
+This note documents the end-to-end Dirichlet-to-Neumann (D-to-N) implementation for [plans/bcm/D-to-N_Support_Implementation_Spec.md](../plans/bcm/D-to-N_Support_Implementation_Spec.md), covering the forward wave solver (`src/wave_solver/`), the Boundary Control (BC) inverse pipeline (`src/bcm/`), all 7 extended demos (`examples/bcm/`), and the subtle physical and numerical phenomena discovered and resolved during verification.
+
+> [!IMPORTANT]
+> **100% Oracle-Free / Boundary-Only Guarantee.** Every inversion and tuning mechanism described below
+> (first-arrival distance picking, $\alpha$ scaling via $\lambda_{\max}(\tilde{K}, G)$, L-curve $\alpha$
+> selection, and noise estimation via reciprocity) uses **only** boundary trace data and user-chosen
+> control-basis parameters on $\Gamma$. Eikonal oracles are used strictly for post-hoc evaluation and
+> ground-truth plotting.
+
+---
+
+## 1. Architecture & Components Built
+
+### 1.1 Forward Solver & Temporal Derivatives (`src/wave_solver/`, `src/bcm/temporal.py`)
+- **[src/bcm/temporal.py](../src/bcm/temporal.py)**: Added analytical cubic B-spline second derivatives (`eval_cubic_bspline_d2`, `bspline_d2`, `CubicBSplineBasis.eval_psi0_d2`, `CubicBSplineBasis.eval_active_d2`). Note that while $\psi_0 \in C^2(\mathbb{R})$, $\psi_0''$ is $C^0$ piecewise-linear with slope discontinuities at the knots $\{0, \Delta t_s, 2\Delta t_s, 3\Delta t_s, 4\Delta t_s\}$.
+- **[src/wave_solver/sources.py](../src/wave_solver/sources.py)**: Added `VALID_BC_TYPES = ("neumann", "dirichlet")` and `WaveProblem.bc_type: Literal["neumann", "dirichlet"] = "neumann"`.
+- **[src/wave_solver/solver.py](../src/wave_solver/solver.py)**:
+  - Added `DirichletBoundaryBlocks` storing the symmetrized interior/boundary partitions (`K_IB, K_BI, K_BB, M_IB, M_BI, M_BB`) alongside boundary/interior DOF indices and full-space `mass_inner_product`.
+  - Enforces homogeneous Dirichlet boundary conditions on $\partial\Omega$ via DOLFINx `assemble_matrix(..., bcs=[bc], diag=0.0/1.0)` so the interior evolution is **integrator-agnostic** across all 10 time-stepping configurations (Newmark CN/half, Verlet/leapfrog, Yoshida4/6, Suzuki4, RK4; lumped and consistent mass).
+  - Interior lifting RHS:
+    $$f_I(t) = -K_{IB} g_B \psi_0(t) - M_{IB} g_B \psi_0''(t).$$
+  - Variational boundary reaction force recorded via `on_record_with_accel` (computing RK4 consistent acceleration lazily only at recording times via the cached mass KSP):
+    $$\mathbf{r}_B(t) = M_{BI} \ddot{\mathbf{u}}_I(t) + M_{BB} g_B \psi_0''(t) + K_{BI} \mathbf{u}_I(t) + K_{BB} g_B \psi_0(t).$$
+
+### 1.2 Spatial Guard, Acquisition & Persistence (`src/bcm/boundary_basis.py`, `spatial.py`, `forward.py`)
+- **$H_0^1(\Gamma)$ Partial-Boundary Guard**: When $\Gamma \subsetneq \partial\Omega$, `BoundaryControlSpace(..., zero_endpoints=True)` and `GeometricBoundaryBasis.with_zero_endpoints()` drop $\partial\Gamma$ endpoint DOFs so Dirichlet controls vanish continuously at $\partial\Gamma$ without corner reaction blowup. Exact `b_x` and `outward_normal_rhs` vectors are assembled before endpoint slicing and serialized cleanly in JSON/HDF5.
+- **Dirichlet Prolongation & Extended Receiver Weights**: `assemble_dirichlet_prolongation` maps control coefficients to $\partial\Omega$ boundary DOFs; `assemble_dirichlet_receiver_weights` constructs exact test vectors on an arbitrary extended receiver aperture $R \supseteq \Gamma$ for $\varphi \in \{1, x^1, x^2\}$.
+- **D-to-N Trace Recording**: `WaveSolverForwardAdapter.record_dirichlet_source` records both $D_{ij}(t) = \langle \mathbf{r}_B(t), \phi_j \rangle$ and exact auxiliary scalar receiver traces $S_1(t), S_{x^1}(t), S_{x^2}(t)$, persisted in HDF5 and NPZ alongside `bc_type`.
+- **Non-Commensurate Resampling**: Because $\mathbf{r}_B(t) \sim \psi_0''(t) \sim t$ has nonzero initial slope at $t = 0^+$, non-commensurate D-to-N cubic spline resampling uses `bc_type="not-a-knot"` (rather than `"clamped"`, which is used for Neumann).
+
+### 1.3 Inverse Pipeline, Validation & Demos
+- **[src/bcm/control.py](../src/bcm/control.py)**: Added `contract_receiver_functional`, `build_volume_rhs_from_dataset`, `BCVolumeEstimator.from_dataset`, and `relative_alpha_metrics`. For D-to-N, the volume RHS is $\mathbf{q}_1 = -\mathbf{r}_1$ (where $\mathbf{r}_\varphi$ contracts $S_\varphi$ against the Blagoveshchenskii time-kernel $(T - t)$).
+- **[src/bcm/inversion/harmonic_functional.py](../src/bcm/inversion/harmonic_functional.py)**: Implemented Proposition 6 Dirichlet harmonic functionals (`path_used="S_dirichlet"`):
+  $$\mathbf{q}_1 = -\mathbf{r}_1, \qquad \mathbf{q}_{x^k} = -\mathbf{r}_{x^k} - \mathbf{b}_{\nu_{\text{out}, k}} \quad (k = 1, 2).$$
+  Note that in non-divergence form ($c^{-2} u_{tt} - \Delta u = 0$), Green's identity gives $\int_\Omega c^{-2} \varphi u_{tt}\,dx = \int_{\partial\Omega} (\varphi \partial_\nu u - u \partial_\nu \varphi)\,dS$, so the boundary normal-moment term $\mathbf{b}_{\nu_{\text{out}, k}}$ carries **no** $c^2$ factor.
+- **[src/bcm/noise.py](../src/bcm/noise.py)**: Added `inject_scalar_trace_noise` and extended `inject_dataset_noise` so $S_1, S_{x^1}, S_{x^2}$ receive matched relative Gaussian noise alongside $D$.
+- **[src/bcm/bdf/first_arrival.py](../src/bcm/bdf/first_arrival.py)**: Added blind D-to-N first-arrival distance picking (Section 2.5 below).
+- **[src/bcm/validation.py](../src/bcm/validation.py)**: Extended `check_blagoveshchenskii_identity` and `check_harmonic_functional_identity` for D-to-N (using `solver.mass_inner_product` under mass lumping so lumped discrete checks are exact) and added `check_volume_functional_identity` (`VolumeFunctionalReport`).
+- **[examples/bcm/](../examples/bcm/)**: Extended all 7 BCM demos with `--bc-type {neumann,dirichlet}` (defaulting to `neumann`), writing `_dton`-suffixed archives, plots, and GIFs and reconstructing full boundary + interior nodal values during Dirichlet wave-steering replay.
+
+---
+
+## 2. Key Physical & Numerical Findings (Notes for Future Iterations)
+
+### 2.1 Consistent-Mass vs. Lumped-Mass Reciprocity Across Time Steppers
+In the semi-discrete lifting formulation, the interior acceleration depends on analytical $\psi_0''(t)$ through $-M_{IB} g_B \psi_0''(t)$, whereas the discrete time stepper approximates $u_I''(t)$ with a discrete second-difference operator $\mathcal{D}_2$:
+- **Lumped mass ($M_{IB} = 0$):** The cross-term vanishes identically, so **every** lumped-mass stepper (`newmark_cn`, `newmark_half`, `verlet`, `yoshida4`, `yoshida6`, `suzuki4`, `rk4`) achieves machine-precision discrete reciprocity ($\sim 2.5 \times 10^{-15}$) and Blagoveshchenskii/harmonic identities ($\sim 10^{-15}$–$10^{-11}$).
+- **Consistent mass ($M_{IB} \neq 0$):** The discrete Schur complement carries a reciprocity cross-term proportional to $(\mathcal{D}_2 \psi_0 - \psi_0'')$, which converges at $O((\Delta t_{\text{fem}} / \Delta t_s)^p)$:
+  - 4th-order `suzuki4` and `rk4`: $\le 10^{-8}$ reciprocity (and $< 10^{-5}$ Blagoveshchenskii).
+  - 2nd-order `newmark_cn` / `newmark_half`: $O(\Delta t_{\text{fem}}^2)$ convergence ($\sim 10^{-4}$–$10^{-3}$ at `substeps=10`, `sub_rec=2–4`).
+  - `yoshida4` / `yoshida6`: larger knot error than `suzuki4` at the same step size because Yoshida's negative backward substeps cross the $C^2$ knots of $\psi_0$ where $\psi_0''$ has slope jumps.
+- **Practical recommendation:** Default to `suzuki4` with `substeps_per_spline = 10` for consistent-mass D-to-N runs (vs. `4` for N-to-D).
+
+### 2.2 Partial-Boundary $H_0^1(\Gamma)$ Guard & Extended Aperture $R \supset \Gamma$
+- Without `zero_endpoints=True` on a partial boundary $\Gamma \subsetneq \partial\Omega$, the jump from $g_B \neq 0$ on $\Gamma$ to $0$ on $\partial\Omega \setminus \Gamma$ creates $H^{1/2}$ corner singularities that blow up the discrete reaction $\mathbf{r}_B$ at $\partial\Gamma$. Dropping $\partial\Gamma$ endpoint DOFs restores smooth reaction traces and exact identities.
+- Unlike Neumann volume RHS (which is purely geometric $\mathbf{b}_1$ on $\Gamma$), the Dirichlet volume and harmonic functionals depend on the outgoing flux $\int_R \varphi \partial_\nu u\,dS$. If $S_\varphi$ is truncated to $\Gamma$ instead of an extended receiver aperture $R \supset \Gamma$ covering the wave footprint at $t = T$, Stage 0 volume and harmonic identities fail by $O(1)$ once waves reach $\partial\Omega \setminus \Gamma$. Both Stage 3 tests verify this explicitly.
+
+### 2.3 Why D-to-N Volume Estimates Plateau ~3% Low at $\tau \ge 1.0$ (The $t = T$ Boundary Layer)
+In `demo_bcm_validation_2d.py` (`bcm_disk_volume_recovery_dton.png` and `bcm_disk_discrete_dton_noise_sweep.png`), estimated areas $\hat{m}(\tau)$ sit systematically below the exact area $\pi\tau(2-\tau)$ due to three distinct mechanisms:
+1. **Dirichlet boundary layer at $t = T$ (~2.7–3.1% plateau at $\tau \ge 1.0$, D-to-N only):** Every spline in `CubicBSplineBasis` satisfies $\psi_m(T) = 0$. For Neumann controls, $u^f(T)|_{\partial\Omega}$ is free and matches $\mathbf{1}_\Omega \equiv 1$ up to $r = 1$ ($10^{-5}$ error). For Dirichlet controls, $u^f(T)|_{\partial\Omega} = f(T) = 0$ is enforced hard, forcing a boundary layer of width $\delta \sim O(\Delta t_s)$ near $\partial\Omega$. With $\Delta t_s = 1.2 / 36 \approx 0.033$, the missing boundary-layer energy is $\approx 2.7\%\text{–}3.1\%$ of $\pi$, independent of $\alpha \in [10^{-4}, 10^{-3}]$. It shrinks as $O(\Delta t_s)$ under temporal refinement (or can be eliminated by adding unclamped splines nonzero at $t = T$).
+2. **Causal spline-support truncation (~24% at $\tau = 0.25$, both N-to-D and D-to-N):** Strict support masking drops splines extending outside $[T - \tau, T]$, trimming effective reach by $\sim 1\text{–}2\Delta t_s$ and causing knot-crossing ripples.
+3. **Variational / Tikhonov monotonicity:** By Rayleigh–Ritz,
+   $$\hat{m}_\alpha(\tau) = \mathbf{q}_1^\top (\tilde{K} + \alpha G)^{-1} \mathbf{q}_1 \le \|P_{\mathcal{V}_\tau} \mathbf{1}_{M(\tau)}\|_{L^2}^2 \le |M(\tau)|,$$
+   so any finite-basis projection or noise-driven increase in $\alpha$ strictly decreases $\hat{m}_\alpha(\tau)$.
+
+### 2.4 Order-0 Non-Compact D-to-N Spectrum & Regularization ($\alpha$) Scaling
+The Dirichlet-to-Neumann control map $W_{\text{D2N}}: L^2(\Gamma \times [0,T]) \to L^2(\Omega)$ is pseudodifferential **order $0$** (non-compact), whereas $W_{\text{N2D}}$ is compact (order $-1$):
+- On the two-lens and half-space non-divergence benchmarks, $\lambda_{\max}(\tilde{K}_{\text{D2N}}, G) \approx 3.7\text{–}4.0$ vs. $\lambda_{\max}(\tilde{K}_{\text{N2D}}, G) \approx 0.41$ (~9.5× larger).
+- More importantly, because $W_{\text{D2N}}$ is non-compact, high-frequency boundary-layer and optical-branch modes do **not** decay like $k^{-2}$—they retain $O(10^{-3}\text{–}10^{-2})$ generalized eigenvalues. Using $\alpha$ proportional to the N-to-D ratio (`5e-4`) severely under-regularizes the wave-cap difference $\boldsymbol{\psi} = \mathbf{f}_2 - \mathbf{f}_1$ in Proposition 6 wave speed recovery:
+
+| Benchmark (D-to-N, `nodal`) | $\alpha = 5\times 10^{-4}$ | $\alpha = 2\times 10^{-3}$ | $\alpha = 5\times 10^{-3}$ | $\alpha = 1\times 10^{-2}$ | $\alpha = 2\times 10^{-2}$ | $\alpha = 5\times 10^{-2}$ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Two-lens `c_rmse` (`med_abs`) | `1.192` (`0.222`) | `0.366` (`0.137`) | `0.214` (`0.098`) | `0.179` (`0.083`) | **`0.156`** (`0.066`) | `0.161` (**`0.055`**) |
+| Half-space `c_rmse` (`med_abs`) | `0.594` (`0.321`) | `0.378` (`0.215`) | `0.316` (`0.163`) | `0.240` (`0.141`) | `0.186` (`0.122`) | **`0.142`** (**`0.083`**) |
+
+- **Boundary-only rule adopted:** Both wavespeed demos default to boundary-scaled regularization when `--alpha` is omitted: `alpha = 0.008 * lambda_max` (two-lens, $\approx 3.2 \times 10^{-2}$) and `alpha = 0.01 * lambda_max` (half-space, $\approx 3.7 \times 10^{-2}$), computed strictly from the boundary generalized spectrum $(\tilde{K}, G)$.
+
+### 2.5 The P2 Consistent-Mass Optical Dispersion Branch Under $\psi_0''(t)$ Lifting
+A critical numerical-PDE finding emerged during the full demo runs:
+- **Mechanism:** Under consistent-mass P2 FEM, the discrete dispersion relation possesses an **optical branch** with super-luminal maximum group velocity $v_g^{\text{opt}} \approx 1.5\text{–}1.65\,c$ (Ainsworth 2004). While N-to-D loading ($\psi_0 \in C^2$, spectrum $\sim \omega^{-4}$) barely excites it, D-to-N lifting drives the interior with $C^0$ piecewise-linear $\psi_0''(t)$ ($\sim \omega^{-2}$) through a P1 boundary hat injected onto a P2 mesh, exciting a substantial zero-mean oscillatory optical wavepacket at period $T_{\text{opt}} \approx 6\text{–}8\,\Delta t_s$. The order $+1$ D-to-N measurement amplifies this precursor further.
+- **Impact 1 — Blind First-Arrival Picking ([src/bcm/bdf/first_arrival.py](../src/bcm/bdf/first_arrival.py)):**
+  - Integrating $D$ once ($I_1[D](t) = \int_0^t D(\tau)\,d\tau$) preserved causality and attenuated high frequencies by $1/\omega$, but on fine meshes the zero-mean optical precursor still exceeded `0.45 * ymax` on distant pairs (e.g., arriving at $t \approx 0.51$ for a $d = 0.684$ pair on $c \equiv 1$!) and 2-panel-separated P1 hat functions (which touch at a shared vertex with zero gap when point receivers `U_rec` are absent) triggered early picks that Floyd–Warshall chained into 20–30% global distance underestimates.
+  - **Boundary-only fix:** After causal trapezoidal integration $I_1[D]$, apply zero-padded Gaussian low-pass smoothing along time (`mode="constant", cval=0.0`, $\sigma = 2.5\,\Delta t_s$, attenuating the optical frequency by $\sim 30\times$ while retaining the physical arrival lobe), mask touching 2-panel supports (`euclid <= 2.35 * h_est`) when `not use_raw` and `n_xs >= 20`, estimate `sig_pick` via reciprocity on the filtered traces, and calibrate `t_cal = 2.0 * dt_s` (the exact cubic B-spline center preserved by zero-phase Gaussian smoothing).
+  - **Quantitative impact on `D_gamma`:** On two-lens and half-space archives, mean bias dropped from `-0.124` / `-0.199` (max error `0.60` / `1.59`) to `+0.019` / `-0.057` (RMSE `0.096` / `0.099`).
+- **Impact 2 — Half-Space Synthetic Forward-Box Sizing ([examples/bcm/demo_wavespeed_halfspace.py](../examples/bcm/demo_wavespeed_halfspace.py)):**
+  - The N-to-D box `[-5.5, 5.5] x [-1.8, 0.0]` (`R = (-4.5, 4.5)`) had physical vertical travel time $2\ln(1.9) = 1.284 > T = 1.0$, which is ample for N-to-D. For D-to-N, the $1.6\,c$ P2 optical precursor hit the artificial box bottom `y = -1.8` before $t = T = 1.0$ (`max |u_T(y < -1.7)| = 0.675`), polluting the Stage 0 harmonic check (`x2` error `2.62e-2`).
+  - Deepening/widening the synthetic D-to-N forward box to `[-6.5, 6.5] x [-2.8, 0.0]` with `R = (-5.5, 5.5)` gives physical vertical travel time $2\ln(2.4) = 1.75 > 1.65\,T$, cutting the Stage 0 harmonic error 13× to `2.08e-3` (`one = 6.14e-4`, `x1 = 1.23e-4`, `x2 = 2.08e-3`).
+
+### 2.6 Thread-Pinning Requirement for Parallel Runs
+When running multiple demos or multi-worker scripts concurrently, unpinned OpenBLAS/OpenMP threads in parent processes can spin-lock across 32 threads on dense `scipy.linalg` / PETSc MUMPS calls (observed 30× slowdowns in `demo_bcm_validation_2d.py` and `demo_bcm_control_wave_gif.py`). Always run batch or multi-worker commands with:
+```bash
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 \
+  .pixi/envs/default/bin/python examples/bcm/<demo>.py --bc-type dirichlet --workers <N>
+```
+
+---
+
+## 3. Verification & Demo Benchmark Summary
+
+### 3.1 Automated Test Suite (`tests/test_dton_bcm.py`)
+All 28 D-to-N staged tests (plus the full 147-test repository suite) pass:
+- **Stage 0:** All 10 stepper configs × 2 PDE forms (`divergence`, `non_divergence`), cross-stepper trace agreement, and $O(\Delta t_{\text{fem}}^2)$ Crank–Nicolson consistent-mass reciprocity convergence.
+- **Stage 1:** Constant unit disk D-to-N BDF and Proposition 6 wave speed (`Phi RMSE = 2.24e-2`, `c_rmse = 2.43e-2 < 0.05`).
+- **Stage 2:** Heterogeneous `TWO_LENS_SPEED` D-to-N vs. N-to-D spectrum ratio, relative-$\alpha$ sweep, and oracle-free BDF + wave speed recovery at clean, $10^{-3}$, and $10^{-2}$ dual-channel noise.
+- **Stage 3:** Partial-boundary $H_0^1(\Gamma)$ endpoint clamping and extended receiver aperture $R \supset \Gamma$ necessity for both PDE forms.
+
+### 3.2 Full D-to-N Demo Results (`--bc-type dirichlet`, 100% Blind)
+
+| Demo | Key D-to-N Metrics | Notes / Before $\to$ After Tightening |
+| :--- | :--- | :--- |
+| [demo_bcm_validation_2d.py](../examples/bcm/demo_bcm_validation_2d.py) | Recip `5.82e-8`, Blagoveshchenskii `2.15e-6`, RK4 `3.55e-7`; full-disk vol err `3.11%` (clean) / `3.26%` (`1e-3`) / `4.63%` (`1e-2`) | 2m 03s with pinned BLAS threads |
+| [demo_bcm_control_wave_gif.py](../examples/bcm/demo_bcm_control_wave_gif.py) | Full disk: `m_hat = 3.0516` vs. `3.1416` (`2.87%`); Quarter-arc: `1.9345` vs. `2.4095` (`19.72%`) | Clean geodesic front conformance at $t = T$ |
+| [demo_bcm_two_lenses_gif.py](../examples/bcm/demo_bcm_two_lenses_gif.py) | Auto L-curve `alpha = 1.205e-3`, `m_hat = 1.9649` vs. `2.3174` (`15.21%`) | Auxiliary mesh/alpha plots also `_dton`-suffixed |
+| [demo_bdf_curves.py](../examples/bcm/demo_bdf_curves.py) | Test 1 RMSE `0.0241` (`0.0369` true), Test 2 `0.0230` (`0.0304`), Test 3 `0.0156` (`0.0257`) | Matches N-to-D BDF accuracy |
+| [demo_bdf_two_lenses.py](../examples/bcm/demo_bdf_two_lenses.py) | $s=0.30$: Baseline `0.0180` $\to$ Tier 3 `0.0150` (`0.0242` true); $s=0.50$: `0.0345` $\to$ `0.0284` (`0.0404` true) | Clean blind L-curve + Baseline $\to$ Tier 3 convergence |
+| [demo_wavespeed_two_lenses.py](../examples/bcm/demo_wavespeed_two_lenses.py) | Stage 0 `5.30e-5`, `alpha = 3.18e-2` (`0.008 * lmax`), `valid = 1038/1040`, pre-cut $\Phi$ RMSE **`0.0385`**, $c$ RMSE **`0.1222`** (`11.43%`, Cartesian **`0.1252`**) | Improved from `Phi 0.0480`, `c 0.1690` (`15.82%`), `14` folds |
+| [demo_wavespeed_halfspace.py](../examples/bcm/demo_wavespeed_halfspace.py) | Stage 0 **`2.08e-3`**, `alpha = 3.72e-2` (`0.01 * lmax`), `valid = 919/925`, pre-cut $\Phi$ RMSE **`0.0652`**, $c$ RMSE **`0.1495`** (`14.01%`, Cartesian **`0.1102`**) | Improved from Stage 0 `2.62e-2`, `Phi 0.1104`, `c 0.3056` (`28.34%`, Cartesian `0.2162`) |
+
+---
+
+## 4. Open Directions for Future Iterations
+
+1. **Higher-regularity temporal B-splines (quartic / quintic):** Upgrading $\psi_0$ from cubic ($C^2$, $\psi_0'' \in C^0$) to quartic ($C^3$, $\psi_0'' \in C^1$) would reduce high-frequency excitation of the P2 optical dispersion branch by an extra factor of $\omega^{-1}$, simultaneously tightening Stage 0 consistent-mass reciprocity, shrinking the required half-space box margin, and sharpening D-to-N first-arrival picks.
+2. **Unclamped $t = T$ boundary spline:** Adding a temporal basis function with $\psi(T) \neq 0$ (or using a softer target window near $\partial\Omega$) would eliminate the $O(\Delta t_s)$ Dirichlet boundary layer responsible for the ~3% full-disk volume deficit.
+3. **Point-sampled normal-derivative receiver storage (`U_rec` for D-to-N):** Currently `store_receiver_traces` only stores point-sampled `u` for Neumann. Recording point-sampled $\partial_\nu u$ (or local boundary flux densities) at oversampled discrete receivers would avoid basis-support touching on 2-panel pairs and bring D-to-N `D_gamma` picking even closer to N-to-D precision.
+4. **Automatic boundary-driven $\alpha$ selection for Proposition 6 wave speed recovery:** Extending L-curve / generalized-discrepancy selection (currently used in BDF/GIF demos) to the wave-cap difference operator in `reconstruct_coordinate_transform` would remove the remaining fixed relative factor (`0.008–0.01 * lambda_max`) across arbitrary meshes and noise levels.

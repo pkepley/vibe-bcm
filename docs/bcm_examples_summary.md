@@ -13,6 +13,13 @@ A quantitative summary of the Boundary Control (BC) validation benchmarks and wa
 > eikonal ceilings. See the side-by-side comparison below and
 > [bcm_inverse_crime_deficiencies.md](bcm_inverse_crime_deficiencies.md).
 
+> [!NOTE]
+> **Dirichlet-to-Neumann (D-to-N) support added (2026-12-20).** All 7 BCM demos now accept
+> `--bc-type {neumann,dirichlet}` (default `neumann`), writing `_dton`-suffixed archives, plots,
+> and GIFs. For complete D-to-N benchmark tables, relative-$\alpha$ scaling, the $t = T$ Dirichlet
+> boundary layer, and P2 optical-branch findings, see
+> [dton_implementation_notes.md](dton_implementation_notes.md).
+
 All experiments were executed in `float64` precision on an **AMD Ryzen 9 3950X (16 physical cores / 32 threads, 62 GiB RAM)** using single-core subprocess workers (`OMP_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`) for trace recording and the 4th-order energy-conserving `suzuki4` time integrator (except where explicitly comparing integrators).
 
 ---
