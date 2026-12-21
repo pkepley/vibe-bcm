@@ -17,6 +17,15 @@ _BSPLINE3_GRAM_DIAG = (
     1.0 / 5040.0,
 )
 
+# Exact first-derivative inner products int_R B_3'(xi) B_3'(xi - d) dxi for d = 0, 1, 2, 3
+# Note row sum = 2/3 + 2 * (-1/8 - 1/5 - 1/120) = 2/3 - 2/3 = 0.
+_BSPLINE3_STIFF_DIAG = (
+    2.0 / 3.0,
+    -1.0 / 8.0,
+    -1.0 / 5.0,
+    -1.0 / 120.0,
+)
+
 
 def eval_cubic_bspline(xi: float | np.ndarray) -> float | np.ndarray:
     """Evaluate the reference cubic B-spline ``B_3(xi)`` supported on ``[0, 4]`` in ``float64``."""
@@ -95,6 +104,60 @@ def eval_cubic_bspline_d2(xi: float | np.ndarray) -> float | np.ndarray:
         out[m3] = 4.0 - arr[m3]
 
     return out
+
+
+def eval_cubic_bspline_d1(xi: float | np.ndarray) -> float | np.ndarray:
+    """Evaluate exact first derivative ``B_3'(xi)`` (``C^1`` piecewise quadratic on ``[0, 4]``)."""
+    is_scalar = np.isscalar(xi)
+    if is_scalar:
+        x = float(xi)
+        if x <= 0.0 or x >= 4.0:
+            return 0.0
+        if x < 1.0:
+            return 0.5 * x * x
+        if x < 2.0:
+            return (-1.5 * x + 4.0) * x - 2.0
+        if x < 3.0:
+            return (1.5 * x - 8.0) * x + 10.0
+        u = 4.0 - x
+        return -0.5 * u * u
+
+    arr = np.asarray(xi, dtype=np.float64)
+    out = np.zeros_like(arr, dtype=np.float64)
+
+    m0 = (arr > 0.0) & (arr < 1.0)
+    if np.any(m0):
+        x = arr[m0]
+        out[m0] = 0.5 * x * x
+
+    m1 = (arr >= 1.0) & (arr < 2.0)
+    if np.any(m1):
+        x = arr[m1]
+        out[m1] = (-1.5 * x + 4.0) * x - 2.0
+
+    m2 = (arr >= 2.0) & (arr < 3.0)
+    if np.any(m2):
+        x = arr[m2]
+        out[m2] = (1.5 * x - 8.0) * x + 10.0
+
+    m3 = (arr >= 3.0) & (arr < 4.0)
+    if np.any(m3):
+        u = 4.0 - arr[m3]
+        out[m3] = -0.5 * u * u
+
+    return out
+
+
+def bspline_d1(t: float | np.ndarray, dt_s: float) -> float | np.ndarray:
+    """Evaluate exact ``psi_0'(t) = (1 / dt_s) * B_3'(t / dt_s)`` in ``float64``."""
+    dt = float(dt_s)
+    if dt <= 0.0:
+        raise ValueError(f"dt_s must be positive, got {dt_s}")
+    inv_dt = 1.0 / dt
+    if np.isscalar(t):
+        return float(eval_cubic_bspline_d1(float(t) / dt)) * inv_dt
+    arr = np.asarray(t, dtype=np.float64)
+    return np.asarray(eval_cubic_bspline_d1(arr / dt), dtype=np.float64) * inv_dt
 
 
 def bspline_d2(t: float | np.ndarray, dt_s: float) -> float | np.ndarray:
@@ -215,6 +278,10 @@ class CubicBSplineBasis:
         """Evaluate the reference spline ``psi_0(t) = B_3(t / dt_s)``."""
         return eval_cubic_bspline(t / self.dt_s)
 
+    def eval_psi0_d1(self, t: float | np.ndarray) -> float | np.ndarray:
+        """Evaluate the analytical first derivative ``psi_0'(t)`` of the reference spline."""
+        return bspline_d1(t, self.dt_s)
+
     def eval_psi0_d2(self, t: float | np.ndarray) -> float | np.ndarray:
         """Evaluate the analytical second derivative ``psi_0''(t)`` of the reference spline."""
         return bspline_d2(t, self.dt_s)
@@ -265,6 +332,28 @@ class CubicBSplineBasis:
             if d >= n:
                 break
             entry = np.full(n - d, val * dt_s, dtype=np.float64)
+            diags.append(entry)
+            offsets.append(d)
+            if d > 0:
+                diags.append(entry)
+                offsets.append(-d)
+        return sp.diags(diags, offsets=offsets, shape=(n, n), format="csc", dtype=np.float64)
+
+    def stiffness_matrix(self) -> sp.csc_matrix:
+        """Assemble the exact sparse 7-diagonal SPD temporal ``H^1`` stiffness matrix ``K_t``.
+
+        Entry ``(i, m)`` equals ``int_0^T psi_i'(t) psi_m'(t) dt = (1 / dt_s) * int_R B_3'(xi) B_3'(xi - |i-m|) dxi``.
+        Because every spline vanishes at ``t = 0`` and ``t = T`` (``H_0^2(0, T)``), ``K_t`` is
+        strictly symmetric positive definite.
+        """
+        n = self.n_ts
+        inv_dt = 1.0 / self.dt_s
+        diags: list[np.ndarray] = []
+        offsets: list[int] = []
+        for d, val in enumerate(_BSPLINE3_STIFF_DIAG):
+            if d >= n:
+                break
+            entry = np.full(n - d, val * inv_dt, dtype=np.float64)
             diags.append(entry)
             offsets.append(d)
             if d > 0:

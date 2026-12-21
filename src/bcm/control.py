@@ -24,6 +24,51 @@ def build_spacetime_gram(G_t: sp.spmatrix, G_x: sp.spmatrix) -> sp.csc_matrix:
     return sp.kron(G_t, G_x, format="csc").astype(np.float64)
 
 
+def build_spacetime_sobolev_gram(
+    G_t: sp.spmatrix,
+    G_x: sp.spmatrix,
+    K_t: sp.spmatrix | None = None,
+    K_x: sp.spmatrix | None = None,
+    *,
+    beta_t: float = 0.0,
+    beta_x: float = 0.0,
+) -> sp.csc_matrix:
+    """Assemble the sparse SPD space-time Sobolev ``H^1`` Gram matrix in ``(i, j)`` row-major order.
+
+    Computes
+    ``G_reg = (G_t kron G_x) + beta_t * (K_t kron G_x) + beta_x * (G_t kron K_x)``
+    so that ``f^T G_reg f = ||f||_{L^2}^2 + beta_t ||d_t f||_{L^2}^2 + beta_x ||grad_Gamma f||_{L^2}^2``.
+
+    Because the D-to-N control operator ``W_D2N: L^2 -> L^2`` is order 0 (non-compact),
+    regularizing with ``beta_t > 0`` and/or ``beta_x > 0`` makes ``W_D2N: H^1 -> L^2`` compact
+    (order -1), selectively damping high-frequency optical-branch and boundary-layer oscillations
+    while preserving smooth interior wave-cap modes and retaining the exact sparsity pattern of ``G``.
+    """
+    bt = float(beta_t)
+    bx = float(beta_x)
+    if bt < 0.0:
+        raise ValueError(f"beta_t must be >= 0, got {beta_t}")
+    if bx < 0.0:
+        raise ValueError(f"beta_x must be >= 0, got {beta_x}")
+
+    G_reg = sp.kron(G_t, G_x, format="csc").astype(np.float64)
+    if bt > 0.0:
+        if K_t is None:
+            raise ValueError("K_t must be provided when beta_t > 0.")
+        if K_t.shape != G_t.shape:
+            raise ValueError(f"K_t shape {K_t.shape} does not match G_t shape {G_t.shape}.")
+        G_reg = (G_reg + bt * sp.kron(K_t, G_x, format="csc")).tocsc()
+    if bx > 0.0:
+        if K_x is None:
+            raise ValueError("K_x must be provided when beta_x > 0.")
+        if K_x.shape != G_x.shape:
+            raise ValueError(f"K_x shape {K_x.shape} does not match G_x shape {G_x.shape}.")
+        G_reg = (G_reg + bx * sp.kron(G_t, K_x, format="csc")).tocsc()
+
+    G_reg = (0.5 * (G_reg + G_reg.T)).tocsc()
+    return G_reg.astype(np.float64, copy=False)
+
+
 def build_volume_rhs(basis: CubicBSplineBasis, b_x: np.ndarray) -> np.ndarray:
     """Assemble the exact volume control RHS ``b[i, j] = (int (T-t) psi_i dt) * (int phi_j dS_e)``."""
     b_t = basis.volume_rhs()

@@ -251,6 +251,16 @@ def _eval_ref_lagrange_1d(xi: np.ndarray, degree: int) -> np.ndarray:
     raise ValueError(f"Unsupported 1D Lagrange degree {degree}; expected 1 or 2.")
 
 
+def _eval_ref_lagrange_1d_d1(xi: np.ndarray, degree: int) -> np.ndarray:
+    """Evaluate 1D reference Lagrange basis derivatives ``d phi_hat / d xi`` on ``[0, 1]``."""
+    x = np.asarray(xi, dtype=np.float64).reshape(-1)
+    if degree == 1:
+        return np.column_stack([-np.ones_like(x), np.ones_like(x)])
+    if degree == 2:
+        return np.column_stack([4.0 * x - 3.0, 4.0 - 8.0 * x, 4.0 * x - 1.0])
+    raise ValueError(f"Unsupported 1D Lagrange degree {degree}; expected 1 or 2.")
+
+
 class GeometricBoundaryBasis:
     """Fixed, c-independent 1D Lagrange control basis on an exact analytical boundary curve ``Gamma``.
 
@@ -310,37 +320,52 @@ class GeometricBoundaryBasis:
         active_dof_panels = dof_panels_full[1:-1] if self.zero_endpoints else dof_panels_full
         self._dof_panels: list[np.ndarray] = [np.asarray(ps, dtype=np.int32) for ps in active_dof_panels]
 
-        # Exact spatial Gram matrix G_x via Gauss-Legendre quadrature on uniform arc-length panels
+        # Exact spatial Gram matrix G_x and tangential H^1 stiffness matrix K_x via Gauss-Legendre
+        # quadrature on uniform arc-length panels.
         gp_ref, gw_ref = np.polynomial.legendre.leggauss(self.degree + 2)
         xi_q = 0.5 * (gp_ref + 1.0)
         w_q = 0.5 * gw_ref * self._h_panel
         phi_q = _eval_ref_lagrange_1d(xi_q, self.degree)  # (nq, d+1)
+        dphi_q = _eval_ref_lagrange_1d_d1(xi_q, self.degree) / self._h_panel  # d phi / d s_arc
         M_loc = (phi_q.T * w_q[None, :]) @ phi_q  # (d+1, d+1)
+        K_loc = (dphi_q.T * w_q[None, :]) @ dphi_q  # (d+1, d+1)
 
         rows: list[int] = []
         cols: list[int] = []
-        vals: list[float] = []
+        vals_m: list[float] = []
+        vals_k: list[float] = []
         for e in range(self.n_panels):
             dofs = self._panel_dofs[e]
             for a in range(self.degree + 1):
                 for b in range(self.degree + 1):
                     rows.append(int(dofs[a]))
                     cols.append(int(dofs[b]))
-                    vals.append(float(M_loc[a, b]))
+                    vals_m.append(float(M_loc[a, b]))
+                    vals_k.append(float(K_loc[a, b]))
 
+        row_arr = np.asarray(rows, dtype=np.int32)
+        col_arr = np.asarray(cols, dtype=np.int32)
         G_full_raw = sp.coo_matrix(
-            (np.asarray(vals, dtype=np.float64), (np.asarray(rows, dtype=np.int32), np.asarray(cols, dtype=np.int32))),
+            (np.asarray(vals_m, dtype=np.float64), (row_arr, col_arr)),
             shape=(n_full, n_full),
             dtype=np.float64,
         ).tocsr()
         G_full = (0.5 * (G_full_raw + G_full_raw.T)).tocsc()
+        K_full_raw = sp.coo_matrix(
+            (np.asarray(vals_k, dtype=np.float64), (row_arr, col_arr)),
+            shape=(n_full, n_full),
+            dtype=np.float64,
+        ).tocsr()
+        K_full = (0.5 * (K_full_raw + K_full_raw.T)).tocsc()
         # Compute exact b_x = int_Gamma phi_j dS BEFORE dropping endpoint DOFs (since H01 basis does not sum to 1 on end panels)
         b_x_full = np.asarray(G_full @ np.ones(n_full, dtype=np.float64), dtype=np.float64)
         if self.zero_endpoints:
             self._G_x = G_full[1:-1, 1:-1].tocsc()
+            self._K_x = K_full[1:-1, 1:-1].tocsc()
             self._b_x = b_x_full[1:-1].copy()
         else:
             self._G_x = G_full
+            self._K_x = K_full
             self._b_x = b_x_full
 
         # Precompute panel sample points (n_panels, n_samp, 3) for strict support masking
@@ -395,6 +420,11 @@ class GeometricBoundaryBasis:
     @property
     def G_x(self) -> sp.csc_matrix:
         return self._G_x
+
+    @property
+    def K_x(self) -> sp.csc_matrix:
+        """Exact tangential ``H^1(Gamma)`` stiffness matrix ``int_Gamma (d phi_j / ds)(d phi_k / ds) dS``."""
+        return self._K_x
 
     @property
     def b_x(self) -> np.ndarray:

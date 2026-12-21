@@ -129,15 +129,21 @@ All 28 D-to-N staged tests (plus the full 147-test repository suite) pass:
 
 All candidate improvements below remain **100% blind / boundary-only** in the inverse solver and are ordered by expected impact-to-effort ratio to close the remaining accuracy gap between D-to-N (`11–14%` wavespeed RMSE) and N-to-D (`3.5–5%`).
 
-### Investigation 1 — Sobolev ($H^1$) Space–Time Regularization for Order-0 D-to-N *(Priority 1, zero re-recording)*
+### Investigation 1 — Sobolev ($H^1$) Space–Time Regularization for Order-0 D-to-N *(Implemented; ready for cached benchmark)*
 - **Motivation:** In N-to-D, the control map $W_{\text{N2D}}: L^2(\Gamma \times [0,T]) \to L^2(\Omega)$ is compact (order $-1$), so plain $L^2$-Gram Tikhonov regularization ($\alpha G$) naturally acts as a frequency-selective low-pass filter. In D-to-N, $W_{\text{D2N}}: L^2 \to L^2$ is **order $0$** (non-compact), so $\alpha G$ penalizes smooth interior wave-cap modes and oscillatory high-frequency optical/boundary-layer modes almost uniformly—forcing $\alpha \approx 0.01\,\lambda_{\max}$ and blurring sharp lens edges.
-- **Proposed formulation:** Replace $G = G_t \otimes G_x$ in $(\tilde{K} + \alpha G_{\text{reg}}) f = b$ with an $H^1$ space–time Sobolev inner product:
+- **Implemented formulation:** Replace $G = G_t \otimes G_x$ in $(\tilde{K} + \alpha G_{\text{reg}}) f = b$ with an $H^1$ space–time Sobolev inner product:
   $$G_{\text{reg}} = G_t \otimes G_x + \beta_t (K_t \otimes G_x) + \beta_x (G_t \otimes K_x),$$
-  where $[K_t]_{im} = \int_0^T \psi_i'(t)\psi_m'(t)\,dt$ (exact 7-diagonal Toeplitz matrix on `CubicBSplineBasis`) and $[K_x]_{jk} = \int_\Gamma \partial_s \phi_j \partial_s \phi_k\,dS_e$ (tangential stiffness on `GeometricBoundaryBasis` / `BoundaryControlSpace`). Because $W_{\text{D2N}}: H^1 \to L^2$ is compact (order $-1$), $G_{\text{reg}}$ restores compactness and selectively damps high-frequency oscillations while preserving smooth interior wave caps.
-- **Implementation & experiment plan:**
-  1. Add `CubicBSplineBasis.stiffness_matrix()` ($K_t$) in [src/bcm/temporal.py](../src/bcm/temporal.py), tangential `K_x` in [src/bcm/boundary_basis.py](../src/bcm/boundary_basis.py) & [src/bcm/spatial.py](../src/bcm/spatial.py), and `build_spacetime_sobolev_gram(G_t, G_x, K_t, K_x, beta_t=..., beta_x=...)` in [src/bcm/control.py](../src/bcm/control.py).
-  2. Benchmark directly on the existing cached archives (`wavespeed_two_lenses_nondiv_discrete_dton.h5` and `wavespeed_halfspace_nondiv_discrete_dton.h5`) across $(\alpha, \beta_t, \beta_x)$—testing time-only ($\beta_x = 0$), isotropic ($\beta_t = \beta_x$), and scale-normalized ($\beta_t = \Delta t_s^2$, $\beta_x = h_x^2$ vs. $O(1)$) weights—with zero forward re-recording.
-  3. Also evaluate whether $H^1$ regularization improves D-to-N BDF (`demo_bdf_two_lenses.py`) and control-wave smoothness (`demo_bcm_two_lenses_gif.py`).
+  where $[K_t]_{im} = \int_0^T \psi_i'(t)\psi_m'(t)\,dt$ (`CubicBSplineBasis.stiffness_matrix()` in [src/bcm/temporal.py](../src/bcm/temporal.py), exact 7-diagonal rational Toeplitz entries `(2/3, -1/8, -1/5, -1/120) / dt_s`) and $[K_x]_{jk} = \int_\Gamma \partial_s \phi_j \partial_s \phi_k\,dS_e$ (`K_x` on `GeometricBoundaryBasis`, `GeometricAcquisitionSpace`, and `BoundaryControlSpace` in [src/bcm/boundary_basis.py](../src/bcm/boundary_basis.py) & [src/bcm/spatial.py](../src/bcm/spatial.py)), assembled via `build_spacetime_sobolev_gram(...)` in [src/bcm/control.py](../src/bcm/control.py) (retaining the exact sparsity pattern of $G$ and verified in [tests/test_sobolev_regularization.py](../tests/test_sobolev_regularization.py)).
+- **Next step (cached benchmark commands, zero re-recording):**
+  ```bash
+  OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 \
+    .pixi/envs/default/bin/python examples/bcm/demo_wavespeed_two_lenses.py \
+      --bc-type dirichlet --reg-norm h1 --beta-t 1e-2 --beta-x 1e-2 --workers 12
+  OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 \
+    .pixi/envs/default/bin/python examples/bcm/demo_wavespeed_halfspace.py \
+      --bc-type dirichlet --reg-norm h1 --beta-t 1e-2 --beta-x 1e-2 --workers 12
+  ```
+  Sweep $(\alpha, \beta_t, \beta_x)$—testing time-only ($\beta_x = 0$), isotropic ($\beta_t = \beta_x$), and grid-scaled ($\beta_t = \Delta t_s^2, \beta_x = h_x^2$ vs. $O(10^{-2})$) weights—and compare against the $L^2$ baseline plots (`*_dton.png` vs. `*_dton_h1.png`).
 
 ### Investigation 2 — Quartic / Quintic Temporal B-Splines ($C^3$ / $C^4$) *(Fixes P2 optical branch at the source)*
 - **Motivation:** Cubic B-splines ($\psi_0 \in C^2$) have a $C^0$ piecewise-linear $\psi_0''(t)$ with slope discontinuities at every knot (spectrum $\sim \omega^{-2}$), which strongly excites the super-luminal P2 consistent-mass optical dispersion branch ($v_g^{\text{opt}} \approx 1.5\text{–}1.65\,c$). That single mechanism forces `substeps_per_spline = 10`, heavy Gaussian smoothing in `first_arrival.py`, and the deepened synthetic half-space box.

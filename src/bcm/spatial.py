@@ -113,6 +113,26 @@ def _assemble_native_coupling_and_gram(
     return C_csr, G_x
 
 
+def _assemble_native_stiffness(
+    submesh: dmesh.Mesh,
+    V_sub: fem.FunctionSpace,
+    quadrature_degree: int | None = None,
+) -> sp.csc_matrix:
+    """Assemble exact tangential ``H^1(Gamma)`` stiffness matrix ``K_x`` on the boundary submesh."""
+    quad_meta = {"quadrature_degree": int(quadrature_degree)} if quadrature_degree is not None else None
+    dx_sub = ufl.Measure("dx", domain=submesh, metadata=quad_meta)
+    u_s = ufl.TrialFunction(V_sub)
+    v_s = ufl.TestFunction(V_sub)
+    Kx_form = fem.form(ufl.inner(ufl.grad(u_s), ufl.grad(v_s)) * dx_sub)
+    Kx_petsc = fem_petsc.assemble_matrix(Kx_form)
+    Kx_petsc.assemble()
+    try:
+        Kx_csr = _petsc_mat_to_csr(Kx_petsc)
+    finally:
+        Kx_petsc.destroy()
+    return (0.5 * (Kx_csr + Kx_csr.T)).tocsc()
+
+
 def _assemble_native_harmonic_vectors(
     domain: dmesh.Mesh,
     entity_map: Any,
@@ -621,6 +641,7 @@ class BoundaryControlSpace:
     b_x_coords: np.ndarray | None = None
     d_normal: np.ndarray | None = None
     active_ctrl_dofs: np.ndarray | None = None
+    K_x: sp.csc_matrix | None = None
     _ctrl_cell_samples: np.ndarray | None = None
     _ctrl_dof_cells: list[np.ndarray] | None = None
     _fine_cell_samples: np.ndarray | None = None
@@ -661,6 +682,7 @@ class BoundaryControlSpace:
         C, G_x = _assemble_native_coupling_and_gram(
             domain, V_fem, submesh, entity_map, active_facets, V_ctrl, quadrature_degree
         )
+        K_x = _assemble_native_stiffness(submesh, V_ctrl, quadrature_degree)
         b_x_coords, d_normal = _assemble_native_harmonic_vectors(
             domain, entity_map, active_facets, V_ctrl, quadrature_degree
         )
@@ -676,6 +698,7 @@ class BoundaryControlSpace:
                 active_ctrl_dofs = keep
                 C = C[keep, :].tocsr()
                 G_x = G_x[keep, :][:, keep].tocsc()
+                K_x = K_x[keep, :][:, keep].tocsc()
                 b_x = b_x[keep].copy()
                 dof_coords = dof_coords[keep].copy()
                 b_x_coords = b_x_coords[:, keep].copy()
@@ -695,6 +718,7 @@ class BoundaryControlSpace:
             b_x_coords=b_x_coords,
             d_normal=d_normal,
             active_ctrl_dofs=active_ctrl_dofs,
+            K_x=K_x,
             _ctrl_cell_samples=_cell_sample_points(submesh),
             _ctrl_dof_cells=ctrl_dof_cells,
         )
@@ -740,6 +764,7 @@ class BoundaryControlSpace:
         C = (P.T @ C_fine).tocsr()
         G_x_raw = (P.T @ G_x_fine @ P).tocsr()
         G_x = (0.5 * (G_x_raw + G_x_raw.T)).tocsc()
+        K_x = _assemble_native_stiffness(coarse_mesh, V_coarse, quadrature_degree)
         b_x_coords = np.ascontiguousarray((P.T @ b_x_coords_fine.T).T, dtype=np.float64)
         d_normal = np.ascontiguousarray((P.T @ d_normal_fine.T).T, dtype=np.float64)
 
@@ -770,6 +795,7 @@ class BoundaryControlSpace:
                 P = P[:, keep].tocsr()
                 C = C[keep, :].tocsr()
                 G_x = G_x[keep, :][:, keep].tocsc()
+                K_x = K_x[keep, :][:, keep].tocsc()
                 b_x = b_x[keep].copy()
                 dof_coords = dof_coords[keep].copy()
                 b_x_coords = b_x_coords[:, keep].copy()
@@ -790,6 +816,7 @@ class BoundaryControlSpace:
             b_x_coords=b_x_coords,
             d_normal=d_normal,
             active_ctrl_dofs=active_ctrl_dofs,
+            K_x=K_x,
             _ctrl_cell_samples=_cell_sample_points(coarse_mesh),
             _ctrl_dof_cells=ctrl_dof_cells,
             _fine_cell_samples=_cell_sample_points(fine_submesh),
@@ -1187,6 +1214,10 @@ class GeometricAcquisitionSpace:
     @property
     def G_x(self) -> sp.csc_matrix:
         return self.geom_basis.G_x
+
+    @property
+    def K_x(self) -> sp.csc_matrix:
+        return self.geom_basis.K_x
 
     @property
     def b_x(self) -> np.ndarray:

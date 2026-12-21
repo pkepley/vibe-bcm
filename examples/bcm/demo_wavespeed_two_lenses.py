@@ -39,6 +39,7 @@ from bcm import (
     assemble_connecting_matrix,
     build_harmonic_functionals,
     build_spacetime_gram,
+    build_spacetime_sobolev_gram,
     check_discrete_reciprocity,
     check_generalized_spectrum,
     check_harmonic_functional_identity,
@@ -282,6 +283,24 @@ def main() -> None:
         default="first_arrival",
         help="Boundary distance source: 'first_arrival' (blind, default) or 'oracle' (verification).",
     )
+    parser.add_argument(
+        "--reg-norm",
+        choices=("l2", "h1"),
+        default="l2",
+        help="Tikhonov penalty norm: 'l2' (default) or space-time Sobolev 'h1' (recommended experiment for D-to-N).",
+    )
+    parser.add_argument(
+        "--beta-t",
+        type=float,
+        default=1e-2,
+        help="Temporal H^1 derivative weight beta_t (used when --reg-norm h1).",
+    )
+    parser.add_argument(
+        "--beta-x",
+        type=float,
+        default=1e-2,
+        help="Spatial tangential H^1 derivative weight beta_x (used when --reg-norm h1).",
+    )
     parser.add_argument("--force-record", action="store_true", help="Re-record forward traces even if archive exists.")
     parser.add_argument("--output-dir", type=Path, default=Path("outputs"))
     args = parser.parse_args()
@@ -391,7 +410,17 @@ def main() -> None:
 
     rec_rep = check_discrete_reciprocity(ds.D)
     conn = assemble_connecting_matrix(ds.D, ds.basis, ds.grid, quadrature="simpson")
-    G = build_spacetime_gram(ds.basis.gram_matrix(), space.G_x)
+    if args.reg_norm == "h1":
+        G = build_spacetime_sobolev_gram(
+            ds.basis.gram_matrix(),
+            space.G_x,
+            ds.basis.stiffness_matrix(),
+            space.K_x,
+            beta_t=float(args.beta_t),
+            beta_x=float(args.beta_x),
+        )
+    else:
+        G = build_spacetime_gram(ds.basis.gram_matrix(), space.G_x)
     gs = check_generalized_spectrum(conn.K_tilde, G)
     op_noise = estimate_operator_noise_norm(ds.basis, ds.grid, G, D=ds.D, method="from_antisymmetric")
     # For order-0 (non-compact) D-to-N control operators, high-frequency boundary-layer and optical
@@ -510,12 +539,14 @@ def main() -> None:
             flush=True,
         )
 
+        reg_sfx = "_h1" if args.reg_norm == "h1" else ""
         noise_sfx = "" if args.noise_rel == 0.0 else f"_noise{args.noise_rel:.0e}".replace("-", "m")
-        suffix = f"{bc_suffix}{noise_sfx}"
+        suffix = f"{bc_suffix}{reg_sfx}{noise_sfx}"
+        reg_tag = f", H1(bt={args.beta_t:g},bx={args.beta_x:g})" if args.reg_norm == "h1" else ""
         title_tag = (
-            f"{bc_type}, {args.distance_mode}, noise={args.noise_rel:.0e}"
+            f"{bc_type}{reg_tag}, {args.distance_mode}, noise={args.noise_rel:.0e}"
             if args.noise_rel > 0
-            else f"{bc_type}, {args.distance_mode}, clean"
+            else f"{bc_type}{reg_tag}, {args.distance_mode}, clean"
         )
         _plot_results(args.output_dir, suffix, ct, ws, phi_exact, before_cut, c_fn, title_tag)
         print(f"[Saved] Plots written to {args.output_dir}/wavespeed_two_lenses_*{suffix}.png", flush=True)
