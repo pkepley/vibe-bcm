@@ -23,7 +23,11 @@ import scipy.sparse as sp
 from bcm.boundary_basis import DiscreteReceiverArray, GeometricBoundaryBasis
 from bcm.spatial import (
     BoundaryControlSpace,
+    ConsistentBoundaryFluxOperator,
     GeometricAcquisitionSpace,
+    assemble_dirichlet_consistent_flux_operator,
+    assemble_dirichlet_direct_flux_matrix,
+    assemble_dirichlet_discrete_receiver_weights,
     assemble_dirichlet_prolongation,
     assemble_dirichlet_receiver_weights,
     assemble_normal_flux_operator,
@@ -69,6 +73,12 @@ class WaveSolverForwardAdapter:
         self.W_dnu: sp.csr_matrix | None = None
         self.P_dirichlet: sp.csr_matrix | None = None
         self.Phi_R_dirichlet: np.ndarray | None = None
+        self.dirichlet_flux_mode: str = "variational"
+        self.E_dnu_gamma: sp.csr_matrix | None = None
+        self.E_dnu_R: sp.csr_matrix | None = None
+        self.consistent_flux_gamma: ConsistentBoundaryFluxOperator | None = None
+        self.consistent_flux_R: ConsistentBoundaryFluxOperator | None = None
+        self.W_R_dirichlet_discrete: np.ndarray | None = None
 
     @property
     def bc_type(self) -> str:
@@ -283,13 +293,27 @@ class WaveSolverForwardAdapter:
         support_end: float | None = None,
         *,
         time_resampling: str = "auto",
-    ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+        Q_rec: sp.csr_matrix | None = None,
+        E_dnu_gamma: sp.csr_matrix | None = None,
+        E_dnu_R: sp.csr_matrix | None = None,
+        consistent_flux_gamma: ConsistentBoundaryFluxOperator | None = None,
+        consistent_flux_R: ConsistentBoundaryFluxOperator | None = None,
+        W_R_discrete: np.ndarray | None = None,
+        return_raw_receivers: bool = False,
+    ) -> np.ndarray | tuple[Any, ...]:
         """Run one semi-discrete Dirichlet lifting solve for boundary profile ``p_j = P[:, j]``.
 
-        Solves ``M_II u_I'' + K_II u_I = -psi_0''(t) M_IB p_j - psi_0(t) K_IB p_j`` and extracts
-        variational boundary flux ``r_B(t_n) = M_BI u_I'' + M_BB u_B'' + K_BI u_I + K_BB u_B``,
-        returning ``D[:, j, :] = -P_rec^T r_B`` (and ``S_phi[:, j, :] = -Phi_R @ r_B`` when
-        ``Phi_R`` is provided).
+        Supports three boundary-flux extraction modes:
+        - **Variational (default):** extracts ``r_B = M_BI u_I'' + M_BB u_B'' + K_BI u_I + K_BB u_B``
+          and contracts directly into ``D[:, j, :] = -P_rec^T r_B`` and ``S_phi = -Phi_R @ r_B``.
+        - **Consistent pointwise flux (``consistent_flux_gamma`` + ``Q_rec``):** solves the 1D
+          boundary mass system ``M_B g_B = -r_B``, evaluates pointwise sensor readings
+          ``U_rec[:, j, n] = E_rec_B @ g_B``, and integrates ``D = Q_rec @ U_rec`` and
+          ``S_phi = W_R_discrete @ U_rec_R`` strictly from pointwise sensor readings.
+        - **Direct pointwise gradient trace (``E_dnu_gamma`` + ``Q_rec``):** evaluates
+          ``U_rec[:, j, n] = -alpha * (nu . grad u_h(x_m, t_n))`` directly from the adjacent
+          interior FEM element without touching ``r_B``, and integrates ``D = Q_rec @ U_rec`` and
+          ``S_phi = W_R_discrete @ U_rec_R`` strictly from those pointwise gradient readings.
         """
         if self.bc_type != "dirichlet":
             raise RuntimeError(
@@ -300,6 +324,18 @@ class WaveSolverForwardAdapter:
                 f"Unsupported time_resampling {time_resampling!r}; "
                 f"expected 'auto', 'exact_substeps', or 'cubic_spline'."
             )
+        if E_dnu_gamma is not None and consistent_flux_gamma is not None:
+            raise ValueError("Specify at most one of E_dnu_gamma or consistent_flux_gamma.")
+        use_direct = E_dnu_gamma is not None
+        use_consistent = consistent_flux_gamma is not None
+        use_discrete_flux = use_direct or use_consistent
+        if use_discrete_flux and Q_rec is None:
+            raise ValueError("Pointwise D-to-N flux extraction requires Q_rec.")
+        if return_raw_receivers and not use_discrete_flux:
+            raise ValueError(
+                "return_raw_receivers=True for D-to-N requires E_dnu_gamma or consistent_flux_gamma."
+            )
+
         blk = self.solver.dirichlet_blocks
         if blk is None:
             raise RuntimeError("WaveSolver has no assembled dirichlet_blocks.")
@@ -310,6 +346,7 @@ class WaveSolverForwardAdapter:
             p_vec = np.asarray(p_j, dtype=np.float64).reshape(-1)
 
         I_dofs = blk.interior_dofs
+        B_dofs = blk.boundary_dofs
         K_BI = blk.K_BI
         M_BI = blk.M_BI
         k_j = np.asarray(blk.K_IB @ p_vec, dtype=np.float64).reshape(-1)
@@ -330,10 +367,38 @@ class WaveSolverForwardAdapter:
         m_bb_pj = np.asarray(blk.M_BB @ p_vec, dtype=np.float64).reshape(-1)
 
         P_T = P_rec.T.tocsr()
-        n_obs = int(P_T.shape[0])
-        phi_r_arr = np.asarray(Phi_R, dtype=np.float64) if Phi_R is not None else None
-        n_phi = int(phi_r_arr.shape[0]) if phi_r_arr is not None else 0
         t_cut = float(support_end) if support_end is not None else None
+
+        phi_r_arr = np.asarray(Phi_R, dtype=np.float64) if (Phi_R is not None and not use_discrete_flux) else None
+        w_r_arr = np.asarray(W_R_discrete, dtype=np.float64) if (W_R_discrete is not None and use_discrete_flux) else None
+        same_R_direct = False
+        same_R_consistent = False
+        E_g_I: sp.csr_matrix | None = None
+        e_g_B: np.ndarray | None = None
+        W_R_I_dir: np.ndarray | None = None
+        w_r_B_dir: np.ndarray | None = None
+
+        if use_direct:
+            assert E_dnu_gamma is not None
+            n_obs = int(E_dnu_gamma.shape[0])
+            E_g_I = E_dnu_gamma[:, I_dofs].tocsr()
+            e_g_B = np.asarray(E_dnu_gamma[:, B_dofs] @ p_vec, dtype=np.float64).reshape(-1)
+            if w_r_arr is not None:
+                if E_dnu_R is None or E_dnu_R is E_dnu_gamma:
+                    same_R_direct = True
+                else:
+                    W_R_I_dir = np.asarray((sp.csr_matrix(w_r_arr) @ E_dnu_R[:, I_dofs]).toarray(), dtype=np.float64)
+                    w_r_B_dir = np.asarray(w_r_arr @ (E_dnu_R[:, B_dofs] @ p_vec), dtype=np.float64).reshape(-1)
+            n_phi = int(w_r_arr.shape[0]) if (w_r_arr is not None and not same_R_direct) else 0
+        elif use_consistent:
+            assert consistent_flux_gamma is not None
+            n_obs = int(consistent_flux_gamma.n_receivers)
+            if w_r_arr is not None:
+                same_R_consistent = consistent_flux_R is None or consistent_flux_R is consistent_flux_gamma
+            n_phi = int(w_r_arr.shape[0]) if (w_r_arr is not None and not same_R_consistent) else 0
+        else:
+            n_obs = int(P_T.shape[0])
+            n_phi = int(phi_r_arr.shape[0]) if phi_r_arr is not None else 0
 
         def _rhs_fn(t_val: float, out_vec: Any) -> bool:
             if t_val <= 0.0 or (t_cut is not None and t_val >= t_cut):
@@ -363,6 +428,39 @@ class WaveSolverForwardAdapter:
                     r_B = r_B + p2 * m_bb_pj
             return r_B
 
+        def _record_sample(
+            t_val: float, u_owned: np.ndarray, a_owned: np.ndarray | None
+        ) -> tuple[np.ndarray, np.ndarray | None]:
+            if use_direct:
+                assert E_g_I is not None and e_g_B is not None
+                u_I = u_owned[I_dofs]
+                p0 = float(psi_0(t_val)) if (t_val > 0.0 and (t_cut is None or t_val < t_cut)) else 0.0
+                obs = E_g_I @ u_I
+                if p0 != 0.0:
+                    obs = obs + p0 * e_g_B
+                s_val = None
+                if W_R_I_dir is not None and w_r_B_dir is not None:
+                    s_val = W_R_I_dir @ u_I
+                    if p0 != 0.0:
+                        s_val = s_val + p0 * w_r_B_dir
+                return obs, s_val
+
+            r_B = _extract_rB(t_val, u_owned, a_owned)
+            if use_consistent:
+                assert consistent_flux_gamma is not None
+                g_B = consistent_flux_gamma.M_B_lu.solve(-r_B)
+                obs = np.asarray(consistent_flux_gamma.E_rec_B @ g_B, dtype=np.float64)
+                s_val = None
+                if w_r_arr is not None and not same_R_consistent:
+                    assert consistent_flux_R is not None
+                    u_R = np.asarray(consistent_flux_R.E_rec_B @ g_B, dtype=np.float64)
+                    s_val = np.asarray(w_r_arr @ u_R, dtype=np.float64)
+                return obs, s_val
+
+            obs = -(P_T @ r_B)
+            s_val = -(phi_r_arr @ r_B) if phi_r_arr is not None else None
+            return obs, s_val
+
         exact_sub = self._exact_substeps_if_commensurate(grid)
         use_exact = (time_resampling == "exact_substeps") or (
             time_resampling == "auto" and exact_sub is not None
@@ -373,29 +471,42 @@ class WaveSolverForwardAdapter:
             substeps = self._substeps_per_record(grid)
             n_steps_2T = (grid.n_tr - 1) * substeps
             obs_trace = np.zeros((n_obs, grid.n_tr), dtype=np.float64)
-            if phi_r_arr is not None:
+            if n_phi > 0:
                 s_trace = np.zeros((n_phi, grid.n_tr), dtype=np.float64)
             recorded = 0
 
-            def _on_record_exact(
+            def _on_record_exact_accel(
                 rec_idx: int, t_val: float, u_owned: np.ndarray, a_owned: np.ndarray | None
             ) -> None:
                 nonlocal recorded
                 if rec_idx > 0:
-                    r_B = _extract_rB(t_val, u_owned, a_owned)
-                    obs_trace[:, rec_idx] = -(P_T @ r_B)
-                    if s_trace is not None and phi_r_arr is not None:
-                        s_trace[:, rec_idx] = -(phi_r_arr @ r_B)
+                    obs_v, s_v = _record_sample(t_val, u_owned, a_owned)
+                    obs_trace[:, rec_idx] = obs_v
+                    if s_trace is not None and s_v is not None:
+                        s_trace[:, rec_idx] = s_v
                 recorded += 1
 
-            self.solver.solve_with_rhs_callable(
-                rhs_fn=_rhs_fn,
-                n_steps=n_steps_2T,
-                record_every=substeps,
-                on_record_with_accel=_on_record_exact,
-                return_final_u=False,
-                zero_initial_conditions=True,
-            )
+            def _on_record_exact_u(rec_idx: int, t_val: float, u_owned: np.ndarray) -> None:
+                _on_record_exact_accel(rec_idx, t_val, u_owned, None)
+
+            if use_direct:
+                self.solver.solve_with_rhs_callable(
+                    rhs_fn=_rhs_fn,
+                    n_steps=n_steps_2T,
+                    record_every=substeps,
+                    on_record=_on_record_exact_u,
+                    return_final_u=False,
+                    zero_initial_conditions=True,
+                )
+            else:
+                self.solver.solve_with_rhs_callable(
+                    rhs_fn=_rhs_fn,
+                    n_steps=n_steps_2T,
+                    record_every=substeps,
+                    on_record_with_accel=_on_record_exact_accel,
+                    return_final_u=False,
+                    zero_initial_conditions=True,
+                )
             if recorded != grid.n_tr:
                 raise RuntimeError(
                     f"Expected {grid.n_tr} recorded trace samples, got {recorded}."
@@ -413,36 +524,49 @@ class WaveSolverForwardAdapter:
             n_sim_rec = (n_steps_sim // sim_stride) + 1
             t_sim = np.empty(n_sim_rec, dtype=np.float64)
             y_sim = np.zeros((n_obs, n_sim_rec), dtype=np.float64)
-            s_sim = np.zeros((n_phi, n_sim_rec), dtype=np.float64) if phi_r_arr is not None else None
+            s_sim = np.zeros((n_phi, n_sim_rec), dtype=np.float64) if n_phi > 0 else None
             recorded = 0
 
-            def _on_record_spline(
+            def _on_record_spline_accel(
                 rec_idx: int, t_val: float, u_owned: np.ndarray, a_owned: np.ndarray | None
             ) -> None:
                 nonlocal recorded
                 t_sim[rec_idx] = float(t_val)
                 if rec_idx > 0:
-                    r_B = _extract_rB(t_val, u_owned, a_owned)
-                    y_sim[:, rec_idx] = -(P_T @ r_B)
-                    if s_sim is not None and phi_r_arr is not None:
-                        s_sim[:, rec_idx] = -(phi_r_arr @ r_B)
+                    obs_v, s_v = _record_sample(t_val, u_owned, a_owned)
+                    y_sim[:, rec_idx] = obs_v
+                    if s_sim is not None and s_v is not None:
+                        s_sim[:, rec_idx] = s_v
                 recorded += 1
 
-            self.solver.solve_with_rhs_callable(
-                rhs_fn=_rhs_fn,
-                n_steps=n_steps_sim,
-                record_every=sim_stride,
-                on_record_with_accel=_on_record_spline,
-                return_final_u=False,
-                zero_initial_conditions=True,
-            )
+            def _on_record_spline_u(rec_idx: int, t_val: float, u_owned: np.ndarray) -> None:
+                _on_record_spline_accel(rec_idx, t_val, u_owned, None)
+
+            if use_direct:
+                self.solver.solve_with_rhs_callable(
+                    rhs_fn=_rhs_fn,
+                    n_steps=n_steps_sim,
+                    record_every=sim_stride,
+                    on_record=_on_record_spline_u,
+                    return_final_u=False,
+                    zero_initial_conditions=True,
+                )
+            else:
+                self.solver.solve_with_rhs_callable(
+                    rhs_fn=_rhs_fn,
+                    n_steps=n_steps_sim,
+                    record_every=sim_stride,
+                    on_record_with_accel=_on_record_spline_accel,
+                    return_final_u=False,
+                    zero_initial_conditions=True,
+                )
             if recorded != n_sim_rec:
                 t_sim = t_sim[:recorded]
                 y_sim = y_sim[:, :recorded]
                 if s_sim is not None:
                     s_sim = s_sim[:, :recorded]
             y_sim[:, 0] = 0.0
-            # For D-to-N, r_B(t) ~ psi_0''(t) ~ t near t=0 (nonzero slope), so use not-a-knot (not clamped)
+            # For D-to-N, r_B(t) ~ psi_0''(t) ~ t near t=0 (nonzero slope for p=3), so use not-a-knot
             cs_interp = CubicSpline(t_sim, y_sim, axis=1, bc_type="not-a-knot")
             obs_trace = np.asarray(cs_interp(grid.times), dtype=np.float64)
             obs_trace[:, 0] = 0.0
@@ -451,6 +575,21 @@ class WaveSolverForwardAdapter:
                 cs_s = CubicSpline(t_sim, s_sim, axis=1, bc_type="not-a-knot")
                 s_trace = np.asarray(cs_s(grid.times), dtype=np.float64)
                 s_trace[:, 0] = 0.0
+
+        if use_discrete_flux:
+            assert Q_rec is not None
+            proj_trace = np.asarray(Q_rec.tocsr() @ obs_trace, dtype=np.float64)
+            proj_trace[:, 0] = 0.0
+            if w_r_arr is not None and (same_R_direct or same_R_consistent):
+                s_trace = np.asarray(w_r_arr @ obs_trace, dtype=np.float64)
+                s_trace[:, 0] = 0.0
+            if return_raw_receivers:
+                if s_trace is not None:
+                    return proj_trace, obs_trace, s_trace
+                return proj_trace, obs_trace
+            if s_trace is not None:
+                return proj_trace, s_trace
+            return proj_trace
 
         if phi_r_arr is not None:
             assert s_trace is not None
@@ -971,6 +1110,7 @@ class WaveSolverWorkerFactory:
     receiver_aperture_tags: int | Sequence[int] | None = None
     extended_receivers: DiscreteReceiverArray | None = None
     normal_flux_mode: str = "auto"
+    dirichlet_flux_mode: Literal["variational", "consistent_flux", "direct_gradient"] = "variational"
 
     def __post_init__(self) -> None:
         if self.acquisition_mode not in ("discrete_receivers", "exact_galerkin"):
@@ -991,6 +1131,15 @@ class WaveSolverWorkerFactory:
             raise ValueError(
                 f"Unsupported normal_flux_mode {self.normal_flux_mode!r}; "
                 f"expected 'auto', 'galerkin', or 'discrete'."
+            )
+        if self.dirichlet_flux_mode not in ("variational", "consistent_flux", "direct_gradient"):
+            raise ValueError(
+                f"Unsupported dirichlet_flux_mode {self.dirichlet_flux_mode!r}; "
+                f"expected 'variational', 'consistent_flux', or 'direct_gradient'."
+            )
+        if self.dirichlet_flux_mode != "variational" and self.acquisition_mode != "discrete_receivers":
+            raise ValueError(
+                f"dirichlet_flux_mode={self.dirichlet_flux_mode!r} requires acquisition_mode='discrete_receivers'."
             )
         if self.acquisition_mode == "discrete_receivers" and self.geom_basis is None:
             raise ValueError(
@@ -1081,6 +1230,7 @@ class WaveSolverWorkerFactory:
         if self.bc_type == "dirichlet":
             blk = solver.dirichlet_blocks
             assert blk is not None
+            adapter.dirichlet_flux_mode = str(self.dirichlet_flux_mode)
             adapter.P_dirichlet = assemble_dirichlet_prolongation(
                 domain,
                 solver.V,
@@ -1089,20 +1239,83 @@ class WaveSolverWorkerFactory:
                 facet_tags=facet_tags,
                 gamma_tags=self.gamma_tags,
                 enforce_zero_on_partial_endpoints=self.enforce_h01,
+                projection="l2" if self.dirichlet_flux_mode != "variational" else "nodal",
             )
             r_tags = (
                 self.receiver_aperture_tags
                 if self.receiver_aperture_tags is not None
                 else self.gamma_tags
             )
-            adapter.Phi_R_dirichlet = assemble_dirichlet_receiver_weights(
-                domain,
-                solver.V,
-                blk.boundary_dofs,
-                facet_tags=facet_tags,
-                receiver_tags=r_tags,
-                pde_form=self.pde_form,
-            )
+            if self.dirichlet_flux_mode == "variational":
+                adapter.Phi_R_dirichlet = assemble_dirichlet_receiver_weights(
+                    domain,
+                    solver.V,
+                    blk.boundary_dofs,
+                    facet_tags=facet_tags,
+                    receiver_tags=r_tags,
+                    pde_form=self.pde_form,
+                )
+            else:
+                assert isinstance(space_out, GeometricAcquisitionSpace)
+                if self.extended_receivers is not None:
+                    rec_R = self.extended_receivers
+                    same_R = False
+                elif self.receiver_aperture_tags is None or self.receiver_aperture_tags == self.gamma_tags:
+                    rec_R = space_out.receivers
+                    same_R = True
+                else:
+                    raise ValueError(
+                        f"dirichlet_flux_mode={self.dirichlet_flux_mode!r} with extended "
+                        f"receiver_aperture_tags={self.receiver_aperture_tags!r} requires "
+                        f"extended_receivers (DiscreteReceiverArray on R)."
+                    )
+                adapter.W_R_dirichlet_discrete = assemble_dirichlet_discrete_receiver_weights(
+                    rec_R, pde_form=self.pde_form
+                )
+                if self.dirichlet_flux_mode == "direct_gradient":
+                    adapter.E_dnu_gamma, _ = assemble_dirichlet_direct_flux_matrix(
+                        domain,
+                        solver.V,
+                        space_out.receivers.coords,
+                        space_out.receivers.outward_normals,
+                        c=self.c,
+                        pde_form=self.pde_form,
+                        facet_tags=facet_tags,
+                        gamma_tags=self.gamma_tags,
+                    )
+                    if same_R:
+                        adapter.E_dnu_R = adapter.E_dnu_gamma
+                    else:
+                        adapter.E_dnu_R, _ = assemble_dirichlet_direct_flux_matrix(
+                            domain,
+                            solver.V,
+                            rec_R.coords,
+                            rec_R.outward_normals,
+                            c=self.c,
+                            pde_form=self.pde_form,
+                            facet_tags=facet_tags,
+                            gamma_tags=r_tags,
+                        )
+                else:
+                    adapter.consistent_flux_gamma = assemble_dirichlet_consistent_flux_operator(
+                        domain,
+                        solver.V,
+                        blk.boundary_dofs,
+                        space_out.receivers.coords,
+                        facet_tags=facet_tags,
+                        gamma_tags=self.gamma_tags,
+                    )
+                    if same_R:
+                        adapter.consistent_flux_R = adapter.consistent_flux_gamma
+                    else:
+                        adapter.consistent_flux_R = assemble_dirichlet_consistent_flux_operator(
+                            domain,
+                            solver.V,
+                            blk.boundary_dofs,
+                            rec_R.coords,
+                            facet_tags=facet_tags,
+                            gamma_tags=r_tags,
+                        )
         elif self.record_normal_flux:
             r_tags = (
                 self.receiver_aperture_tags
@@ -1244,9 +1457,13 @@ def _worker_record_chunk(
             isinstance(runner, WaveSolverForwardAdapter) and runner.bc_type == "dirichlet"
         )
         if is_dirichlet:
-            if store_receiver_traces:
+            use_disc_flux = (
+                runner.E_dnu_gamma is not None or runner.consistent_flux_gamma is not None
+            )
+            if store_receiver_traces and not use_disc_flux:
                 raise ValueError(
-                    "store_receiver_traces=True (point-sampled U_rec) is only supported for bc_type='neumann'."
+                    "store_receiver_traces=True for bc_type='dirichlet' requires "
+                    "dirichlet_flux_mode='consistent_flux' or 'direct_gradient'."
                 )
             acq_mode = (
                 "discrete_receivers"
@@ -1257,13 +1474,33 @@ def _worker_record_chunk(
             if P_dir is None:
                 raise RuntimeError("Dirichlet runner is missing P_dirichlet prolongation matrix.")
             P_csc = P_dir.tocsc()
-            phi_r = runner.Phi_R_dirichlet
+            phi_r = runner.Phi_R_dirichlet if not use_disc_flux else None
+            w_r_disc = runner.W_R_dirichlet_discrete if use_disc_flux else None
+            q_rec_d = (
+                control_space.Q_rec.tocsr()
+                if (use_disc_flux and isinstance(control_space, GeometricAcquisitionSpace))
+                else None
+            )
             n_xs = control_space.n_xs
             chunk = np.empty((n_xs, source_indices.size, grid.n_tr), dtype=np.float64)
-            raw_chunk = None
+            n_raw_d = (
+                int(control_space.n_receivers)
+                if (store_receiver_traces and isinstance(control_space, GeometricAcquisitionSpace))
+                else 0
+            )
+            raw_chunk = (
+                np.empty((n_raw_d, source_indices.size, grid.n_tr), dtype=np.float64)
+                if n_raw_d > 0
+                else None
+            )
+            n_s_d = (
+                int(w_r_disc.shape[0])
+                if w_r_disc is not None
+                else (int(phi_r.shape[0]) if phi_r is not None else 0)
+            )
             s_chunk = (
-                np.empty((phi_r.shape[0], source_indices.size, grid.n_tr), dtype=np.float64)
-                if phi_r is not None
+                np.empty((n_s_d, source_indices.size, grid.n_tr), dtype=np.float64)
+                if n_s_d > 0
                 else None
             )
             for local_k, j in enumerate(source_indices):
@@ -1276,9 +1513,25 @@ def _worker_record_chunk(
                     Phi_R=phi_r,
                     support_end=basis.support_end_psi0,
                     time_resampling=time_resampling,
+                    Q_rec=q_rec_d,
+                    E_dnu_gamma=runner.E_dnu_gamma,
+                    E_dnu_R=runner.E_dnu_R,
+                    consistent_flux_gamma=runner.consistent_flux_gamma,
+                    consistent_flux_R=runner.consistent_flux_R,
+                    W_R_discrete=w_r_disc,
+                    return_raw_receivers=bool(raw_chunk is not None),
                 )
-                if s_chunk is not None:
-                    assert isinstance(out_d, tuple)
+                if raw_chunk is not None and s_chunk is not None:
+                    assert isinstance(out_d, tuple) and len(out_d) == 3
+                    chunk[:, local_k, :] = out_d[0]
+                    raw_chunk[:, local_k, :] = out_d[1]
+                    s_chunk[:, local_k, :] = out_d[2]
+                elif raw_chunk is not None:
+                    assert isinstance(out_d, tuple) and len(out_d) == 2
+                    chunk[:, local_k, :] = out_d[0]
+                    raw_chunk[:, local_k, :] = out_d[1]
+                elif s_chunk is not None:
+                    assert isinstance(out_d, tuple) and len(out_d) == 2
                     chunk[:, local_k, :] = out_d[0]
                     s_chunk[:, local_k, :] = out_d[1]
                 else:
@@ -1358,6 +1611,11 @@ def _worker_record_chunk(
                 "acquisition_mode": acq_mode,
                 "pde_form": pde_form_val,
                 "bc_type": bc_type_val,
+                "dirichlet_flux_mode": (
+                    str(runner.dirichlet_flux_mode)
+                    if isinstance(runner, WaveSolverForwardAdapter)
+                    else str(getattr(worker_factory, "dirichlet_flux_mode", "variational"))
+                ),
                 "dt_fem": dt_fem,
                 "control_basis_dict": (
                     control_space.geom_basis.to_dict()
@@ -1426,6 +1684,7 @@ def record_response_tensor(
     acq_mode = "exact_galerkin"
     pde_form_val = str(pde_form) if pde_form is not None else "divergence"
     bc_type_val: Any = "neumann"
+    dirichlet_flux_mode_val = "variational"
     dt_fem_val: float | None = None
     n_receivers_val: int | None = None
 
@@ -1443,9 +1702,14 @@ def record_response_tensor(
                 isinstance(runner, WaveSolverForwardAdapter) and runner.bc_type == "dirichlet"
             )
             if is_dirichlet:
-                if store_receiver_traces:
+                use_disc_flux = (
+                    runner.E_dnu_gamma is not None or runner.consistent_flux_gamma is not None
+                )
+                dirichlet_flux_mode_val = str(runner.dirichlet_flux_mode)
+                if store_receiver_traces and not use_disc_flux:
                     raise ValueError(
-                        "store_receiver_traces=True (point-sampled U_rec) is only supported for bc_type='neumann'."
+                        "store_receiver_traces=True for bc_type='dirichlet' requires "
+                        "dirichlet_flux_mode='consistent_flux' or 'direct_gradient'."
                     )
                 acq_mode = (
                     "discrete_receivers"
@@ -1458,11 +1722,26 @@ def record_response_tensor(
                         "Dirichlet runner is missing P_dirichlet prolongation matrix."
                     )
                 P_csc = P_dir.tocsc()
-                phi_r = runner.Phi_R_dirichlet
+                phi_r = runner.Phi_R_dirichlet if not use_disc_flux else None
+                w_r_disc = runner.W_R_dirichlet_discrete if use_disc_flux else None
+                q_rec_d = (
+                    control_space.Q_rec.tocsr()
+                    if (use_disc_flux and isinstance(control_space, GeometricAcquisitionSpace))
+                    else None
+                )
                 n_src = control_space.n_xs
                 D = np.empty((n_src, n_src, grid.n_tr), dtype=np.float64)
-                if phi_r is not None:
-                    S_raw_all = np.empty((phi_r.shape[0], n_src, grid.n_tr), dtype=np.float64)
+                if store_receiver_traces and isinstance(control_space, GeometricAcquisitionSpace):
+                    U_rec_all = np.empty(
+                        (control_space.n_receivers, n_src, grid.n_tr), dtype=np.float64
+                    )
+                n_s_d = (
+                    int(w_r_disc.shape[0])
+                    if w_r_disc is not None
+                    else (int(phi_r.shape[0]) if phi_r is not None else 0)
+                )
+                if n_s_d > 0:
+                    S_raw_all = np.empty((n_s_d, n_src, grid.n_tr), dtype=np.float64)
                 for j in range(n_src):
                     out_d = runner.record_dirichlet_source(
                         p_j=P_csc.getcol(j),
@@ -1473,9 +1752,25 @@ def record_response_tensor(
                         Phi_R=phi_r,
                         support_end=basis.support_end_psi0,
                         time_resampling=time_resampling,
+                        Q_rec=q_rec_d,
+                        E_dnu_gamma=runner.E_dnu_gamma,
+                        E_dnu_R=runner.E_dnu_R,
+                        consistent_flux_gamma=runner.consistent_flux_gamma,
+                        consistent_flux_R=runner.consistent_flux_R,
+                        W_R_discrete=w_r_disc,
+                        return_raw_receivers=bool(U_rec_all is not None),
                     )
-                    if S_raw_all is not None:
-                        assert isinstance(out_d, tuple)
+                    if U_rec_all is not None and S_raw_all is not None:
+                        assert isinstance(out_d, tuple) and len(out_d) == 3
+                        D[:, j, :] = out_d[0]
+                        U_rec_all[:, j, :] = out_d[1]
+                        S_raw_all[:, j, :] = out_d[2]
+                    elif U_rec_all is not None:
+                        assert isinstance(out_d, tuple) and len(out_d) == 2
+                        D[:, j, :] = out_d[0]
+                        U_rec_all[:, j, :] = out_d[1]
+                    elif S_raw_all is not None:
+                        assert isinstance(out_d, tuple) and len(out_d) == 2
                         D[:, j, :] = out_d[0]
                         S_raw_all[:, j, :] = out_d[1]
                     else:
@@ -1660,6 +1955,7 @@ def record_response_tensor(
         max_proj_dist = float(spatial_meta["max_projection_distance"])
         acq_mode = str(spatial_meta.get("acquisition_mode", "exact_galerkin"))
         bc_type_val = str(spatial_meta.get("bc_type", "neumann"))
+        dirichlet_flux_mode_val = str(spatial_meta.get("dirichlet_flux_mode", "variational"))
         if pde_form is None:
             pde_form_val = str(spatial_meta.get("pde_form", "divergence"))
         dt_fem_val = spatial_meta.get("dt_fem")
@@ -1692,6 +1988,7 @@ def record_response_tensor(
             "acquisition_mode": acq_mode,
             "pde_form": pde_form_val,
             "bc_type": bc_type_val,
+            "dirichlet_flux_mode": dirichlet_flux_mode_val if bc_type_val == "dirichlet" else None,
             "time_resampling": time_resampling,
             "n_fem": int(n_fem),
             "n_receivers": int(n_receivers_val) if n_receivers_val is not None else None,

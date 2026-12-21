@@ -190,8 +190,28 @@ def pick_boundary_distances_from_traces(
         sig_pts = max(0.5, 2.5 * float(dt_s) / dt_r)
         traces_kj = gaussian_filter1d(I1, sigma=sig_pts, axis=2, mode="constant", cval=0.0)
         if sigma_est > 0.0:
-            sig_pick = estimate_trace_noise_from_reciprocity(traces_kj)
-            sig_diag = estimate_trace_noise_from_reciprocity(I1_diag)
+            if use_raw:
+                # Avoid artificial asymmetry from nearest_rec spatial shift: estimate noise on
+                # symmetric filtered D_arr and scale by the filtered U_rec / D RMS ratio.
+                I1_D = np.empty_like(D_arr, dtype=np.float64)
+                I1_D[:, :, 0] = 0.0
+                I1_D[:, :, 1:] = (
+                    np.cumsum(0.5 * (D_arr[:, :, :-1] + D_arr[:, :, 1:]), axis=2) * dt_r
+                )
+                D_filt = gaussian_filter1d(I1_D, sigma=sig_pts, axis=2, mode="constant", cval=0.0)
+                rms_df = float(np.sqrt(np.mean(D_filt * D_filt)))
+                rms_uf = float(np.sqrt(np.mean(traces_kj * traces_kj)))
+                sig_pick = estimate_trace_noise_from_reciprocity(D_filt) * (
+                    rms_uf / max(rms_df, 1e-15)
+                )
+                rms_di = float(np.sqrt(np.mean(I1_D * I1_D)))
+                rms_ui = float(np.sqrt(np.mean(I1_diag * I1_diag)))
+                sig_diag = estimate_trace_noise_from_reciprocity(I1_D) * (
+                    rms_ui / max(rms_di, 1e-15)
+                )
+            else:
+                sig_pick = estimate_trace_noise_from_reciprocity(traces_kj)
+                sig_diag = estimate_trace_noise_from_reciprocity(I1_diag)
         else:
             sig_pick = 0.0
             sig_diag = 0.0

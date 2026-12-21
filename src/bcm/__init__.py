@@ -92,7 +92,11 @@ from bcm.noise import (
 )
 from bcm.spatial import (
     BoundaryControlSpace,
+    ConsistentBoundaryFluxOperator,
     GeometricAcquisitionSpace,
+    assemble_dirichlet_consistent_flux_operator,
+    assemble_dirichlet_direct_flux_matrix,
+    assemble_dirichlet_discrete_receiver_weights,
     assemble_dirichlet_prolongation,
     assemble_dirichlet_receiver_weights,
     assemble_geometric_source_matrix,
@@ -176,7 +180,11 @@ __all__ = [
     "DiscreteReceiverArray",
     # spatial
     "BoundaryControlSpace",
+    "ConsistentBoundaryFluxOperator",
     "GeometricAcquisitionSpace",
+    "assemble_dirichlet_consistent_flux_operator",
+    "assemble_dirichlet_direct_flux_matrix",
+    "assemble_dirichlet_discrete_receiver_weights",
     "assemble_dirichlet_prolongation",
     "assemble_dirichlet_receiver_weights",
     "assemble_geometric_source_matrix",

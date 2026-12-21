@@ -31,6 +31,7 @@ from scipy.spatial import cKDTree
 
 from bcm import (
     CubicBSplineBasis,
+    DiscreteReceiverArray,
     FEniCSxEikonalOracle,
     GeometricBoundaryBasis,
     LineSegmentCurve,
@@ -317,6 +318,12 @@ def main() -> None:
         default=None,
         help="Recording substeps per spline interval (default: 10 for D-to-N, 4 for N-to-D).",
     )
+    parser.add_argument(
+        "--flux-mode",
+        choices=("variational", "consistent_flux", "direct_gradient"),
+        default="variational",
+        help="D-to-N boundary flux acquisition mode: 'variational' (default), 'consistent_flux' (3b pointwise Gresho-Sani), or 'direct_gradient' (pointwise nu.grad u).",
+    )
     parser.add_argument("--force-record", action="store_true")
     parser.add_argument("--output-dir", type=Path, default=Path("outputs"))
     args = parser.parse_args()
@@ -324,8 +331,14 @@ def main() -> None:
     t_start = time.perf_counter()
     bc_type: str = args.bc_type
     p_deg: int = int(args.spline_degree)
+    flux_mode: str = str(args.flux_mode) if bc_type == "dirichlet" else "variational"
     bc_suffix = "_dton" if bc_type == "dirichlet" else ""
     deg_suffix = f"_p{p_deg}" if p_deg != 3 else ""
+    flux_suffix = (
+        "_cflux"
+        if flux_mode == "consistent_flux"
+        else ("_dgrad" if flux_mode == "direct_gradient" else "")
+    )
     alpha_arg = float(args.alpha) if args.alpha is not None else None
     c_fn = make_halfspace_paper_speed()
     T = 1.0
@@ -355,7 +368,7 @@ def main() -> None:
 
     is_disc = args.acquisition_mode == "discrete_receivers"
     archive_name = (
-        f"wavespeed_halfspace_nondiv_discrete{bc_suffix}{deg_suffix}.h5"
+        f"wavespeed_halfspace_nondiv_discrete{bc_suffix}{deg_suffix}{flux_suffix}.h5"
         if is_disc
         else f"wavespeed_halfspace_nondiv_galerkin{bc_suffix}{deg_suffix}.h5"
     )
@@ -407,6 +420,20 @@ def main() -> None:
             f"R={receiver_x}, n_workers={args.workers}) -> {archive_path} ...",
             flush=True,
         )
+        rec_ov = 12.0 if (bc_type == "dirichlet" and flux_mode != "variational") else 4.0
+        ext_rec_R = None
+        if bc_type == "dirichlet" and flux_mode != "variational":
+            R_curve = LineSegmentCurve(
+                start=(receiver_x[0], 0.0),
+                end=(receiver_x[1], 0.0),
+                outward_normal_vec=(0.0, 1.0),
+            )
+            n_rec_R = int(round(96.0 * (receiver_x[1] - receiver_x[0])))
+            if n_rec_R % 2 == 1:
+                n_rec_R += 1
+            ext_rec_R = DiscreteReceiverArray.uniform(
+                R_curve, n_receivers=n_rec_R, quadrature="gauss_panel"
+            )
         fac = WaveSolverWorkerFactory(
             mesh_factory=mesh_fn,
             time_config=tc,
@@ -415,21 +442,25 @@ def main() -> None:
             gamma_tags=1,
             acquisition_mode=args.acquisition_mode,
             geom_basis=gb if is_disc else None,
-            receiver_oversampling=4.0,
+            receiver_oversampling=rec_ov,
             receiver_quadrature="gauss_panel",
             control_degree=1,
             pde_form="non_divergence",
             bc_type=bc_type,  # type: ignore[arg-type]
             record_normal_flux=(bc_type == "neumann"),
             receiver_aperture_tags=(1, 3),
+            extended_receivers=ext_rec_R,
             normal_flux_mode="galerkin",
+            dirichlet_flux_mode=flux_mode,  # type: ignore[arg-type]
         )
         ds = record_response_tensor(
             basis,
             grid,
             worker_factory=fac,
             n_workers=args.workers,
-            store_receiver_traces=(is_disc and bc_type == "neumann"),
+            store_receiver_traces=(
+                is_disc and (bc_type == "neumann" or flux_mode != "variational")
+            ),
             archive_path=archive_path,
         )
         ad_chk, sp_chk = fac()
@@ -601,14 +632,15 @@ def main() -> None:
         reg_sfx = "_h1" if args.reg_norm == "h1" else ""
         spl_sfx = "_wspl" if args.robust_spline else ""
         noise_sfx = "" if args.noise_rel == 0.0 else f"_noise{args.noise_rel:.0e}".replace("-", "m")
-        suffix = f"{bc_suffix}{deg_suffix}{reg_sfx}{spl_sfx}{noise_sfx}"
+        suffix = f"{bc_suffix}{deg_suffix}{flux_suffix}{reg_sfx}{spl_sfx}{noise_sfx}"
         deg_tag = f", p={ds.spline_degree}" if ds.spline_degree != 3 else ""
+        flux_tag = f", {flux_mode}" if flux_mode != "variational" else ""
         reg_tag = f", H1(bt={beta_t_eff:.3g},bx={beta_x_eff:.3g})" if args.reg_norm == "h1" else ""
         spl_tag = ", w-spline" if args.robust_spline else ""
         title_tag = (
-            f"{bc_type}{deg_tag}{reg_tag}{spl_tag}, {args.distance_mode}, noise={args.noise_rel:.0e}"
+            f"{bc_type}{deg_tag}{flux_tag}{reg_tag}{spl_tag}, {args.distance_mode}, noise={args.noise_rel:.0e}"
             if args.noise_rel > 0
-            else f"{bc_type}{deg_tag}{reg_tag}{spl_tag}, {args.distance_mode}, clean"
+            else f"{bc_type}{deg_tag}{flux_tag}{reg_tag}{spl_tag}, {args.distance_mode}, clean"
         )
         _plot_halfspace_results(args.output_dir, suffix, ct, ws, phi_exact, before_cut, c_fn, title_tag)
         print(f"[Saved] Plots written to {args.output_dir}/wavespeed_halfspace_*{suffix}.png", flush=True)
