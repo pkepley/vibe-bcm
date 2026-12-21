@@ -237,7 +237,12 @@ def _plot_halfspace_results(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Stage 3: Half-space Eq. (26) Proposition 6 wave speed recovery.")
     parser.add_argument("--workers", type=int, default=8, help="Number of single-core worker processes.")
-    parser.add_argument("--alpha", type=float, default=None, help="Tikhonov regularization parameter (default 8e-5 N-to-D / 5e-3 D-to-N).")
+    parser.add_argument(
+        "--alpha",
+        type=float,
+        default=None,
+        help="Tikhonov regularization parameter (default: 8e-5 N-to-D, or boundary-scaled 0.01*lambda_max for D-to-N).",
+    )
     parser.add_argument("--lam", type=float, default=None, help="Spline smoothing lam (None = GCV).")
     parser.add_argument("--h-mult", type=int, default=4, help="Wave-cap height in multiples of dt_s.")
     parser.add_argument("--noise-rel", type=float, default=0.0, help="Relative Gaussian noise on D and S_*.")
@@ -265,7 +270,7 @@ def main() -> None:
     t_start = time.perf_counter()
     bc_type: str = args.bc_type
     bc_suffix = "_dton" if bc_type == "dirichlet" else ""
-    alpha_cfg = float(args.alpha) if args.alpha is not None else (5e-3 if bc_type == "dirichlet" else 8e-5)
+    alpha_arg = float(args.alpha) if args.alpha is not None else None
     c_fn = make_halfspace_paper_speed()
     T = 1.0
     n_ts = 77  # dt_s = 1.0 / 80 = 0.0125 -> 4*dt_s = 0.05 = s_min
@@ -273,11 +278,23 @@ def main() -> None:
     basis = CubicBSplineBasis(T=T, n_ts=n_ts)
     grid = basis.recording_grid(substeps_per_spline=substeps)
 
-    # Box [-5.5, 5.5] x [-1.8, 0.0]: bottom round-trip >= 2.57 > 2T, side-to-R >= 3.16 > 2T
-    x_bounds = (-5.5, 5.5)
-    y_bounds = (-1.8, 0.0)
+    # Synthetic forward-simulator box sizing (not used by the blind inverse solver):
+    # - Neumann: [-5.5, 5.5] x [-1.8, 0.0] gives physical bottom one-way travel time 1.284 > T=1.0
+    #   (round-trip 2.57 > 2T) and side-to-R >= 3.16 > 2T.
+    # - Dirichlet: the C^0 psi_0''(t) lifting term excites the P2 consistent-mass optical dispersion
+    #   branch (v_g^opt ~ 1.5-1.65 c), which can reach y=-1.8 before t=T and leak into Stage 0
+    #   harmonic functionals (~2.6% error on x_2). Deepening/widening the synthetic forward box to
+    #   [-6.5, 6.5] x [-2.8, 0.0] (physical bottom travel time 1.75 > 1.65 T) with R=(-5.5, 5.5)
+    #   prevents artificial finite-box boundary leakage on [0, T].
+    if bc_type == "dirichlet":
+        x_bounds = (-6.5, 6.5)
+        y_bounds = (-2.8, 0.0)
+        receiver_x = (-5.5, 5.5)
+    else:
+        x_bounds = (-5.5, 5.5)
+        y_bounds = (-1.8, 0.0)
+        receiver_x = (-4.5, 4.5)
     gamma_x = (-3.0, 3.0)
-    receiver_x = (-4.5, 4.5)
 
     is_disc = args.acquisition_mode == "discrete_receivers"
     archive_name = (
@@ -381,11 +398,20 @@ def main() -> None:
     G = build_spacetime_gram(ds.basis.gram_matrix(), space.G_x)
     gs = check_generalized_spectrum(conn.K_tilde, G)
     op_noise = estimate_operator_noise_norm(ds.basis, ds.grid, G, D=ds.D, method="from_antisymmetric")
+    # Order-0 (non-compact) D-to-N control operators require stronger relative regularization
+    # (~1% of boundary-measured lambda_max) to damp oscillatory wave-cap and boundary-layer modes.
+    if alpha_arg is not None:
+        alpha_cfg = alpha_arg
+    elif bc_type == "dirichlet":
+        alpha_cfg = 0.01 * gs.lambda_max
+    else:
+        alpha_cfg = 8e-5
     alpha_eff = max(alpha_cfg, 2.5 * gs.spd_alpha_floor)
     print(
         f"[Diagnostics] N_xs={space.n_xs}, N_ts={ds.n_ts}, N={conn.size:,}, "
-        f"rec={rec_rep.max_rel_error:.3e}, asym={conn.asymmetry_rel:.3e}, "
-        f"spd_floor={gs.spd_alpha_floor:.3e}, delta_op={op_noise.delta_op:.3e}, alpha_used={alpha_eff:.3e}",
+        f"lmax={gs.lambda_max:.3f}, rec={rec_rep.max_rel_error:.3e}, asym={conn.asymmetry_rel:.3e}, "
+        f"spd_floor={gs.spd_alpha_floor:.3e}, delta_op={op_noise.delta_op:.3e}, "
+        f"alpha_used={alpha_eff:.3e} (rel={alpha_eff / max(gs.lambda_max, 1e-15):.2e})",
         flush=True,
     )
 
@@ -418,7 +444,7 @@ def main() -> None:
                 ds.grid.times,
                 ds.dof_coords,
                 ds.dt_s,
-                G_x=ds.G_x,
+                G_x=ds.G_x if ds.G_x is not None else space.G_x,
                 U_rec=ds.U_rec,
                 receiver_coords=ds.receiver_coords,
                 bc_type=ds.bc_type,

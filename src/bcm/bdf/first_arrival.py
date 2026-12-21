@@ -93,17 +93,32 @@ def pick_boundary_distances_from_traces(
 ) -> FirstArrivalResult:
     """Estimate symmetric boundary-to-boundary travel times ``D_gamma[k, j]`` purely from recorded traces.
 
-    Algorithm (zero ground truth):
+    Algorithm (zero ground truth, boundary data only):
     1. Estimates trace noise ``sigma_est`` from ``D - D^T`` (or zero for noise-free symmetric traces).
-    2. Calibrates the pulse delay from the median self-response peak ``t_self`` on diagonal entries
-       ``(j, j)``, adjusting by ``self_peak_offset_dt_s * dt_s`` to account for the sharper 2D
-       far-field Green's function singularity (``1/sqrt(t-d)`` vs ``ln(1/t)`` at ``d=0``).
-    3. Picks the first dominant positive arrival lobe on non-overlapping spatial pairs. When raw
+    2. For ``bc_type == "dirichlet"`` (order +1 D-to-N data), applies two boundary-only preprocessing
+       steps to eliminate the super-luminal P2 consistent-mass FEM optical dispersion branch
+       (``v_g^opt ~ 1.5-1.65 c``, zero-mean oscillation at period ``~6-8 dt_s``) excited by the
+       ``psi_0''(t)`` Dirichlet lifting term:
+       - causal cumulative trapezoidal integration ``I_1[D](t) = int_0^t D(tau) dtau`` (attenuates
+         high-frequency dispersion by ``1/omega`` while preserving exact causality);
+       - zero-padded Gaussian low-pass smoothing along time (``sigma = 2.5 * dt_s``, ``mode='constant'``)
+         to cancel the residual zero-mean optical wavepacket while retaining the physical arrival lobe.
+       Noise ``sig_pick`` is then re-estimated on the preprocessed traces via reciprocity.
+    3. Calibrates the pulse delay from the median self-response peak ``t_self`` on diagonal entries
+       ``(j, j)`` (for Neumann, subtracting ``self_peak_offset_dt_s * dt_s`` to account for the sharper
+       2D far-field Green's function singularity ``1/sqrt(t-d)`` vs ``ln(1/t)`` at ``d=0``; for
+       Dirichlet, using the exact cubic B-spline center ``2.0 * dt_s`` by default since the
+       zero-phase Gaussian filter preserves symmetric peak centers while ``I_1[D_{jj}]`` peaks early
+       at the ``psi_0'`` inflection point ``~1.1 dt_s``).
+    4. Picks the first dominant positive arrival lobe on non-overlapping spatial pairs. When raw
        point-sampled receiver traces ``U_rec`` are available, uses the nearest receiver trace to each
-       target node ``dof_coords[k]`` to minimize receiver-side support-width smearing.
-    4. Fills spatially overlapping pairs (where ``G_x[k, j] != 0`` causes immediate ``t = 0`` overlap)
-       using local midpoint slowness estimated from the nearest clean non-overlapping neighbors.
-    5. Enforces exact symmetry, zero diagonal, and (optionally) Floyd-Warshall triangle-inequality
+       target node ``dof_coords[k]`` to minimize receiver-side support-width smearing. For projected
+       D-to-N traces without raw point receivers (``n_xs >= 20``), also masks 2-panel touching basis
+       supports (``euclid <= 2.35 * h_est``) whose supports meet at a single vertex with zero gap,
+       preventing early touching-edge picks from creating Floyd-Warshall shortcuts.
+    5. Fills spatially overlapping or out-of-horizon pairs using local midpoint slowness estimated
+       from the nearest clean non-overlapping neighbors.
+    6. Enforces exact symmetry, zero diagonal, and (optionally) Floyd-Warshall triangle-inequality
        metric closure.
     """
     D_arr = np.asarray(D, dtype=np.float64)
@@ -121,15 +136,14 @@ def pick_boundary_distances_from_traces(
 
     sigma_est = estimate_trace_noise_from_reciprocity(D_arr)
     euclid = np.linalg.norm(pts[:, None, :] - pts[None, :, :], axis=2)
+    nn_dists = np.sort(euclid, axis=1)[:, 1] if n_xs > 1 else np.array([0.0])
+    h_est = float(np.median(nn_dists))
 
     # Identify spatially overlapping basis pairs whose traces rise immediately at t = 0
     if G_x is not None:
         G_dense = np.abs(G_x.toarray())
         overlap = G_dense > (1e-12 * float(np.max(G_dense)))
     else:
-        # Infer neighbor spacing from nearest-neighbor Euclidean distance along Gamma
-        nn_dists = np.sort(euclid, axis=1)[:, 1] if n_xs > 1 else np.array([0.0])
-        h_est = float(np.median(nn_dists))
         overlap = euclid <= (1.35 * h_est)
     np.fill_diagonal(overlap, True)
 
@@ -157,34 +171,42 @@ def pick_boundary_distances_from_traces(
     if bc_type not in ("neumann", "dirichlet"):
         raise ValueError(f"Unsupported bc_type {bc_type!r}; expected 'neumann' or 'dirichlet'.")
 
-    # For D-to-N (order +1), causal time integration I_1[D](t) = int_0^t D(tau) dtau
-    # suppresses zero-mean high-frequency dispersion precursors while preserving exact causality
-    # and yielding a clean dominant single-lobe arrival (negative on diagonal, positive off-diagonal).
+    # For projected D-to-N traces (no point-sampled receivers), 2-panel-separated hat basis
+    # functions still touch at a shared vertex (zero edge-to-edge gap), causing early picks that
+    # Floyd-Warshall would otherwise chain into global distance underestimates.
+    if bc_type == "dirichlet" and not use_raw and n_xs >= 20:
+        overlap = overlap | (euclid <= (2.35 * h_est))
+        np.fill_diagonal(overlap, True)
+
+    # For D-to-N (order +1), causal time integration I_1[D](t) = int_0^t D(tau) dtau followed by
+    # zero-padded Gaussian low-pass smoothing (sigma = 2.5 * dt_s) suppresses the super-luminal
+    # zero-mean P2 FEM optical dispersion precursor while retaining the physical arrival lobe.
     if bc_type == "dirichlet":
-        dt_r_val = float(t_arr[1] - t_arr[0])
         I1 = np.empty_like(traces_kj, dtype=np.float64)
         I1[:, :, 0] = 0.0
-        I1[:, :, 1:] = np.cumsum(0.5 * (traces_kj[:, :, :-1] + traces_kj[:, :, 1:]), axis=2) * dt_r_val
-        traces_kj = I1
+        I1[:, :, 1:] = np.cumsum(0.5 * (traces_kj[:, :, :-1] + traces_kj[:, :, 1:]), axis=2) * dt_r
+        I1_diag = I1
+        sig_pts = max(0.5, 2.5 * float(dt_s) / dt_r)
+        traces_kj = gaussian_filter1d(I1, sigma=sig_pts, axis=2, mode="constant", cval=0.0)
         if sigma_est > 0.0:
             sig_pick = estimate_trace_noise_from_reciprocity(traces_kj)
+            sig_diag = estimate_trace_noise_from_reciprocity(I1_diag)
         else:
             sig_pick = 0.0
-
-    if self_peak_offset_dt_s is None:
-        offset_dt_s = 1.5
+            sig_diag = 0.0
     else:
-        offset_dt_s = float(self_peak_offset_dt_s)
+        I1_diag = traces_kj
+        sig_diag = sig_pick
 
     self_sign = -1.0 if bc_type == "dirichlet" else 1.0
     t_self_all = np.array(
         [
             _pick_first_positive_peak_time(
-                self_sign * traces_kj[j, j, :],
+                self_sign * I1_diag[j, j, :],
                 t_arr,
                 float(dt_s),
                 dt_r,
-                sig_pick,
+                sig_diag,
                 peak_rel_thresh=peak_rel_thresh,
                 snr_mult=snr_mult,
             )
@@ -193,7 +215,13 @@ def pick_boundary_distances_from_traces(
         dtype=np.float64,
     )
     t_self_peak = float(np.median(t_self_all))
-    t_cal = max(0.0, t_self_peak - offset_dt_s * float(dt_s))
+    if self_peak_offset_dt_s is not None:
+        t_cal = max(0.0, t_self_peak - float(self_peak_offset_dt_s) * float(dt_s))
+    elif bc_type == "dirichlet":
+        # Exact cubic B-spline center (2.0 * dt_s) preserved by zero-phase Gaussian smoothing
+        t_cal = 2.0 * float(dt_s)
+    else:
+        t_cal = max(0.0, t_self_peak - 1.5 * float(dt_s))
 
     D_hat = np.full((n_xs, n_xs), np.nan, dtype=np.float64)
     np.fill_diagonal(D_hat, 0.0)

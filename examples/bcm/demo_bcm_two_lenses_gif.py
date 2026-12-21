@@ -528,7 +528,7 @@ def main() -> None:
         args.output_strip if args.output_strip is not None else _with_bc_suffix(preset["output_strip"])  # type: ignore[arg-type]
     )
     output_mesh: Path = (
-        args.output_mesh if args.output_mesh is not None else preset["output_mesh"]  # type: ignore[assignment]
+        args.output_mesh if args.output_mesh is not None else _with_bc_suffix(preset["output_mesh"])  # type: ignore[arg-type]
     )
     tier_label = "Tier 3" if args.tier == "tier3" else None
     default_n_xs = 81 if args.tier == "tier3" else 59
@@ -774,7 +774,7 @@ def main() -> None:
         )
         if alpha_sel.alphas.size >= 3:
             default_alpha_plot = Path(
-                f"outputs/bcm_two_lenses_{'tier3_' if args.tier == 'tier3' else ''}alpha_{alpha_method}.png"
+                f"outputs/bcm_two_lenses_{'tier3_' if args.tier == 'tier3' else ''}alpha_{alpha_method}{bc_suffix}.png"
             )
             alpha_plot_path = args.output_alpha_plot if args.output_alpha_plot is not None else default_alpha_plot
             plot_alpha_selection_diagnostics(

@@ -427,7 +427,7 @@ def test_stage1_dton_constant_disk_bdf_and_wavespeed() -> None:
 
     y = np.array([1.0, 0.0], dtype=np.float64)
     nu = np.array([-1.0, 0.0], dtype=np.float64)
-    s, h = 0.25, 0.05
+    s, h = 0.25, 0.04
     thetas = np.linspace(-0.55, 0.55, 9)
     z_pts = np.column_stack([np.cos(thetas), np.sin(thetas)])
 
@@ -448,7 +448,21 @@ def test_stage1_dton_constant_disk_bdf_and_wavespeed() -> None:
     assert not np.any(bdf_res.out_of_horizon)
     an = AnalyticalOracle.disk(radius=1.0, arc_angles=(0.0, 2.0 * math.pi), c0=1.0)
     r_true = an.true_bdf(y, nu, s, z_pts, an.c_and_grad)
+    bdf_exact_h = compute_boundary_distance_curve(
+        volume_fn=lambda tau, _a: an.exact_domain_volume(tau),
+        y=y,
+        s=s,
+        h=h,
+        z_pts=z_pts,
+        T=T,
+        dt_s=basis.dt_s,
+        alpha=alpha_bdf,
+        oracle=an,
+        xtol=1e-4,
+    )
+    pure_bc_rmse = float(np.sqrt(np.mean((bdf_res.d_hat - bdf_exact_h.d_hat) ** 2)))
     bdf_rmse = float(np.sqrt(np.mean((bdf_res.d_hat - r_true) ** 2)))
+    assert pure_bc_rmse < 0.025, f"Stage 1 D-to-N pure BC BDF RMSE={pure_bc_rmse:.4f} exceeds 0.025"
     assert bdf_rmse < 0.03, f"Stage 1 D-to-N BDF RMSE={bdf_rmse:.4f} exceeds 0.03"
 
     # 1B. D-to-N Wave Speed (non_divergence)
