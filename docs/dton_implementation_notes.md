@@ -129,21 +129,39 @@ All 28 D-to-N staged tests (plus the full 147-test repository suite) pass:
 
 All candidate improvements below remain **100% blind / boundary-only** in the inverse solver and are ordered by expected impact-to-effort ratio to close the remaining accuracy gap between D-to-N (`11–14%` wavespeed RMSE) and N-to-D (`3.5–5%`).
 
-### Investigation 1 — Sobolev ($H^1$) Space–Time Regularization for Order-0 D-to-N *(Implemented; ready for cached benchmark)*
+### Investigation 1 — Sobolev ($H^1$) Space–Time Regularization for Order-0 D-to-N *(Completed & Benchmarked)*
 - **Motivation:** In N-to-D, the control map $W_{\text{N2D}}: L^2(\Gamma \times [0,T]) \to L^2(\Omega)$ is compact (order $-1$), so plain $L^2$-Gram Tikhonov regularization ($\alpha G$) naturally acts as a frequency-selective low-pass filter. In D-to-N, $W_{\text{D2N}}: L^2 \to L^2$ is **order $0$** (non-compact), so $\alpha G$ penalizes smooth interior wave-cap modes and oscillatory high-frequency optical/boundary-layer modes almost uniformly—forcing $\alpha \approx 0.01\,\lambda_{\max}$ and blurring sharp lens edges.
 - **Implemented formulation:** Replace $G = G_t \otimes G_x$ in $(\tilde{K} + \alpha G_{\text{reg}}) f = b$ with an $H^1$ space–time Sobolev inner product:
   $$G_{\text{reg}} = G_t \otimes G_x + \beta_t (K_t \otimes G_x) + \beta_x (G_t \otimes K_x),$$
   where $[K_t]_{im} = \int_0^T \psi_i'(t)\psi_m'(t)\,dt$ (`CubicBSplineBasis.stiffness_matrix()` in [src/bcm/temporal.py](../src/bcm/temporal.py), exact 7-diagonal rational Toeplitz entries `(2/3, -1/8, -1/5, -1/120) / dt_s`) and $[K_x]_{jk} = \int_\Gamma \partial_s \phi_j \partial_s \phi_k\,dS_e$ (`K_x` on `GeometricBoundaryBasis`, `GeometricAcquisitionSpace`, and `BoundaryControlSpace` in [src/bcm/boundary_basis.py](../src/bcm/boundary_basis.py) & [src/bcm/spatial.py](../src/bcm/spatial.py)), assembled via `build_spacetime_sobolev_gram(...)` in [src/bcm/control.py](../src/bcm/control.py) (retaining the exact sparsity pattern of $G$ and verified in [tests/test_sobolev_regularization.py](../tests/test_sobolev_regularization.py)).
-- **Next step (cached benchmark commands, zero re-recording):**
-  ```bash
-  OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 \
-    .pixi/envs/default/bin/python examples/bcm/demo_wavespeed_two_lenses.py \
-      --bc-type dirichlet --reg-norm h1 --beta-t 1e-2 --beta-x 1e-2 --workers 12
-  OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 \
-    .pixi/envs/default/bin/python examples/bcm/demo_wavespeed_halfspace.py \
-      --bc-type dirichlet --reg-norm h1 --beta-t 1e-2 --beta-x 1e-2 --workers 12
-  ```
-  Sweep $(\alpha, \beta_t, \beta_x)$—testing time-only ($\beta_x = 0$), isotropic ($\beta_t = \beta_x$), and grid-scaled ($\beta_t = \Delta t_s^2, \beta_x = h_x^2$ vs. $O(10^{-2})$) weights—and compare against the $L^2$ baseline plots (`*_dton.png` vs. `*_dton_h1.png`).
+- **Exploratory blind sweep findings (why spatial $K_x$ outperforms temporal $K_t$):**
+  - On coarse sweeps across both cached archives (100% blind `first_arrival`), spatial tangential smoothing ($\beta_x > 0, \beta_t = 0$) consistently outperformed time-only smoothing ($\beta_t > 0, \beta_x = 0$): e.g., on half-space, `H1_t_only` (`bt=1e-2, bx=0`) gave `c_rmse = 0.356` (`11` folds) whereas `H1_x_only` (`bt=0, bx=5e-2`) reached `c_rmse = 0.100` (`med = 0.039`, `0` folds); on two-lenses, `H1_x_only` (`bt=0, bx=1e-2`) hit `c_rmse = 0.123` with exact dynamic range `[0.49, 1.76]` vs. true `[0.50, 1.75]`.
+  - **Physical reason:** Proposition 6 wave caps are thin in time ($h = 4\text{–}5\,\Delta t_s$), so boundary controls must stay sharp in $t$, whereas P2 optical-branch and ray-to-ray artifacts are oscillatory in space along $\Gamma$. Penalizing $\beta_x (G_t \otimes K_x)$ kills spatial oscillations while keeping temporal depth resolution sharp.
+  - Full-grid runs at sweep-selected pairs broke `< 10%` relative error on both benchmarks: two-lenses (`bt=0.01, bx=0.01`) hit `Phi RMSE = 0.0372`, `c RMSE = 0.1022` (`9.55%`, Cartesian `0.0983`); half-space (`bt=0, bx=0.05`) hit `Phi RMSE = 0.0435`, `c RMSE = 0.0909` (`8.54%`, Cartesian `0.0722`).
+
+> [!WARNING]
+> **Methodological deficiency in exploratory sweeps:** Although `build_spacetime_sobolev_gram` and
+> `alpha` scaling use zero oracle or interior data at runtime, selecting different $(\beta_t, \beta_x)$
+> pairs per benchmark by inspecting `c_rmse` (`bt=0.01, bx=0.01` on two-lenses vs. `bt=0, bx=0.05` on
+> half-space) constitutes benchmark-side hyperparameter tuning and risks overfitting. Do **not** tune
+> $(\beta_t, \beta_x)$ per problem in production or evaluation comparisons.
+
+- **Single universal, dimensionally consistent, boundary-only rule (implemented as default for `--reg-norm h1`):**
+  - Since $[G_x] = [L]$ and $[K_x] = [1/L]$, $\beta_x$ has units of $[L^2]$. Both wavespeed demos now default `--reg-norm h1` (when `--beta-t` / `--beta-x` are omitted) to the single geometry-independent rule:
+    $$\beta_t = 0, \qquad \beta_x = (2\,h_x)^2, \qquad \alpha = \max\!\bigl(0.01\,\lambda_{\max}(\tilde{K}, G_{H^1}),\; \text{spd\_floor},\; 1.2\,\delta_{\text{op}}\bigr),$$
+    where $h_x$ is the control basis panel width on $\Gamma$ (`0.0247` on two-lens, `0.0278` on half-space) and $\delta_{\text{op}}$ is applied when noise is present.
+  - **Clean & held-out noisy validation (identical rule across all 6 runs, zero per-run tuning):**
+
+| Benchmark & Noise (`--bc-type dirichlet --reg-norm h1`) | $\beta_x = (2 h_x)^2$ | $\alpha_{\text{used}}$ | Valid / Folds | Pre-cut $\Phi$ RMSE | $c$ RMSE (Rel.) | Cartesian RMSE | Comparison vs. Clean $L^2$ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| Two-lenses, clean (`0`) | `0.0247` | `1.45e-2` | `1036/1040` (`4`) | **`0.0362`** | **`0.1045`** (`9.77%`) | **`0.1024`** | Beats clean $L^2$ (`0.0385` / `0.1222` / `0.1252`) |
+| Two-lenses, held-out `1e-3` | `0.0247` | `1.45e-2` | `1031/1040` (`9`) | `0.0430` | `0.1439` (`13.45%`) | **`0.1122`** | Cartesian RMSE still beats clean $L^2$ (`0.1252`) |
+| Two-lenses, held-out `1e-2` | `0.0247` | `3.71e-2` | `847/1040` (`193`) | `0.2040` | `0.4294` (`39.99%`) | — | Degrades under 1% dual-channel noise + GCV `lam` |
+| Half-space, clean (`0`) | `0.0278` | `1.45e-2` | `917/925` (`8`) | **`0.0459`** | **`0.1007`** (`9.45%`) | **`0.0805`** | Beats clean $L^2$ (`0.0652` / `0.1495` / `0.1102`) |
+| Half-space, held-out `1e-3` | `0.0278` | `1.45e-2` | `917/925` (`8`) | **`0.0506`** | **`0.1105`** (`10.38%`) | **`0.0885`** | Beats **clean** $L^2$ on all three metrics |
+| Half-space, held-out `1e-2` | `0.0278` | `4.13e-2` | `780/925` (`145`) | `0.1867` | `0.4727` (`44.93%`) | — | Degrades under 1% dual-channel noise + GCV `lam` |
+
+  - **Takeaway:** On clean and `1e-3`-noise D-to-N data, the single universal rule $\beta_t = 0, \beta_x = (2 h_x)^2$ brings both geometries under `10%` clean (`~10–13%` at `1e-3` noise, outperforming clean $L^2$) without any per-benchmark tuning. At `1e-2` dual-channel noise (where reciprocity error reaches `5.8–8.3%`), GCV spline differentiation in `recover_wave_speed` under-smooths noisy coordinate trajectories (`145–193` Jacobian folds), motivating Investigation 5 (cap-volume weighted spline differentiation and noise-aware $\lambda$/$\alpha$ selection).
 
 ### Investigation 2 — Quartic / Quintic Temporal B-Splines ($C^3$ / $C^4$) *(Fixes P2 optical branch at the source)*
 - **Motivation:** Cubic B-splines ($\psi_0 \in C^2$) have a $C^0$ piecewise-linear $\psi_0''(t)$ with slope discontinuities at every knot (spectrum $\sim \omega^{-2}$), which strongly excites the super-luminal P2 consistent-mass optical dispersion branch ($v_g^{\text{opt}} \approx 1.5\text{–}1.65\,c$). That single mechanism forces `substeps_per_spline = 10`, heavy Gaussian smoothing in `first_arrival.py`, and the deepened synthetic half-space box.

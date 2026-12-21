@@ -273,14 +273,14 @@ def main() -> None:
     parser.add_argument(
         "--beta-t",
         type=float,
-        default=1e-2,
-        help="Temporal H^1 derivative weight beta_t (used when --reg-norm h1).",
+        default=None,
+        help="Temporal H^1 derivative weight beta_t (default 0.0 when --reg-norm h1 to preserve sharp temporal wave caps).",
     )
     parser.add_argument(
         "--beta-x",
         type=float,
-        default=1e-2,
-        help="Spatial tangential H^1 derivative weight beta_x (used when --reg-norm h1).",
+        default=None,
+        help="Spatial tangential H^1 derivative weight beta_x (default (2*h_x)^2 from boundary panel spacing when --reg-norm h1).",
     )
     parser.add_argument("--force-record", action="store_true")
     parser.add_argument("--output-dir", type=Path, default=Path("outputs"))
@@ -414,30 +414,44 @@ def main() -> None:
 
     rec_rep = check_discrete_reciprocity(ds.D)
     conn = assemble_connecting_matrix(ds.D, ds.basis, ds.grid, quadrature="simpson")
+    beta_t_eff = 0.0
+    beta_x_eff = 0.0
     if args.reg_norm == "h1":
+        if hasattr(space, "h_panel"):
+            h_x_ctrl = float(space.h_panel)
+        else:
+            pts_b = np.asarray(space.dof_coords[:, :2], dtype=np.float64)
+            dists_b = np.linalg.norm(pts_b[:, None, :] - pts_b[None, :, :], axis=2)
+            h_x_ctrl = float(np.median(np.sort(dists_b, axis=1)[:, 1]))
+        # Dimensionally consistent boundary-only H^1 rule ([beta_x] = L^2):
+        # beta_t = 0 preserves sharp temporal wave caps (width 4-5 dt_s), while
+        # beta_x = (2 * h_x)^2 suppresses spatial checkerboard/optical-branch modes on Gamma.
+        beta_t_eff = 0.0 if args.beta_t is None else float(args.beta_t)
+        beta_x_eff = (2.0 * h_x_ctrl) ** 2 if args.beta_x is None else float(args.beta_x)
         G = build_spacetime_sobolev_gram(
             ds.basis.gram_matrix(),
             space.G_x,
             ds.basis.stiffness_matrix(),
             space.K_x,
-            beta_t=float(args.beta_t),
-            beta_x=float(args.beta_x),
+            beta_t=beta_t_eff,
+            beta_x=beta_x_eff,
         )
     else:
         G = build_spacetime_gram(ds.basis.gram_matrix(), space.G_x)
     gs = check_generalized_spectrum(conn.K_tilde, G)
     op_noise = estimate_operator_noise_norm(ds.basis, ds.grid, G, D=ds.D, method="from_antisymmetric")
-    # Order-0 (non-compact) D-to-N control operators require stronger relative regularization
-    # (~1% of boundary-measured lambda_max) to damp oscillatory wave-cap and boundary-layer modes.
+    # Order-0 (non-compact) D-to-N control operators require relative regularization
+    # (~1% of boundary-measured lambda_max), floored by boundary reciprocity noise and SPD floor.
     if alpha_arg is not None:
         alpha_cfg = alpha_arg
     elif bc_type == "dirichlet":
         alpha_cfg = 0.01 * gs.lambda_max
     else:
         alpha_cfg = 8e-5
-    alpha_eff = max(alpha_cfg, 2.5 * gs.spd_alpha_floor)
+    alpha_eff = max(alpha_cfg, 2.5 * gs.spd_alpha_floor, 1.2 * op_noise.delta_op if args.noise_rel > 0.0 else 0.0)
+    reg_desc = f"H1(bt={beta_t_eff:.3g},bx={beta_x_eff:.3g})" if args.reg_norm == "h1" else "L2"
     print(
-        f"[Diagnostics] N_xs={space.n_xs}, N_ts={ds.n_ts}, N={conn.size:,}, "
+        f"[Diagnostics] N_xs={space.n_xs}, N_ts={ds.n_ts}, N={conn.size:,}, reg={reg_desc}, "
         f"lmax={gs.lambda_max:.3f}, rec={rec_rep.max_rel_error:.3e}, asym={conn.asymmetry_rel:.3e}, "
         f"spd_floor={gs.spd_alpha_floor:.3e}, delta_op={op_noise.delta_op:.3e}, "
         f"alpha_used={alpha_eff:.3e} (rel={alpha_eff / max(gs.lambda_max, 1e-15):.2e})",
@@ -544,7 +558,7 @@ def main() -> None:
         reg_sfx = "_h1" if args.reg_norm == "h1" else ""
         noise_sfx = "" if args.noise_rel == 0.0 else f"_noise{args.noise_rel:.0e}".replace("-", "m")
         suffix = f"{bc_suffix}{reg_sfx}{noise_sfx}"
-        reg_tag = f", H1(bt={args.beta_t:g},bx={args.beta_x:g})" if args.reg_norm == "h1" else ""
+        reg_tag = f", H1(bt={beta_t_eff:.3g},bx={beta_x_eff:.3g})" if args.reg_norm == "h1" else ""
         title_tag = (
             f"{bc_type}{reg_tag}, {args.distance_mode}, noise={args.noise_rel:.0e}"
             if args.noise_rel > 0
