@@ -125,9 +125,37 @@ All 28 D-to-N staged tests (plus the full 147-test repository suite) pass:
 
 ---
 
-## 4. Open Directions for Future Iterations
+## 4. Investigation Roadmap for Future D-to-N Improvements
 
-1. **Higher-regularity temporal B-splines (quartic / quintic):** Upgrading $\psi_0$ from cubic ($C^2$, $\psi_0'' \in C^0$) to quartic ($C^3$, $\psi_0'' \in C^1$) would reduce high-frequency excitation of the P2 optical dispersion branch by an extra factor of $\omega^{-1}$, simultaneously tightening Stage 0 consistent-mass reciprocity, shrinking the required half-space box margin, and sharpening D-to-N first-arrival picks.
-2. **Unclamped $t = T$ boundary spline:** Adding a temporal basis function with $\psi(T) \neq 0$ (or using a softer target window near $\partial\Omega$) would eliminate the $O(\Delta t_s)$ Dirichlet boundary layer responsible for the ~3% full-disk volume deficit.
-3. **Point-sampled normal-derivative receiver storage (`U_rec` for D-to-N):** Currently `store_receiver_traces` only stores point-sampled `u` for Neumann. Recording point-sampled $\partial_\nu u$ (or local boundary flux densities) at oversampled discrete receivers would avoid basis-support touching on 2-panel pairs and bring D-to-N `D_gamma` picking even closer to N-to-D precision.
-4. **Automatic boundary-driven $\alpha$ selection for Proposition 6 wave speed recovery:** Extending L-curve / generalized-discrepancy selection (currently used in BDF/GIF demos) to the wave-cap difference operator in `reconstruct_coordinate_transform` would remove the remaining fixed relative factor (`0.008–0.01 * lambda_max`) across arbitrary meshes and noise levels.
+All candidate improvements below remain **100% blind / boundary-only** in the inverse solver and are ordered by expected impact-to-effort ratio to close the remaining accuracy gap between D-to-N (`11–14%` wavespeed RMSE) and N-to-D (`3.5–5%`).
+
+### Investigation 1 — Sobolev ($H^1$) Space–Time Regularization for Order-0 D-to-N *(Priority 1, zero re-recording)*
+- **Motivation:** In N-to-D, the control map $W_{\text{N2D}}: L^2(\Gamma \times [0,T]) \to L^2(\Omega)$ is compact (order $-1$), so plain $L^2$-Gram Tikhonov regularization ($\alpha G$) naturally acts as a frequency-selective low-pass filter. In D-to-N, $W_{\text{D2N}}: L^2 \to L^2$ is **order $0$** (non-compact), so $\alpha G$ penalizes smooth interior wave-cap modes and oscillatory high-frequency optical/boundary-layer modes almost uniformly—forcing $\alpha \approx 0.01\,\lambda_{\max}$ and blurring sharp lens edges.
+- **Proposed formulation:** Replace $G = G_t \otimes G_x$ in $(\tilde{K} + \alpha G_{\text{reg}}) f = b$ with an $H^1$ space–time Sobolev inner product:
+  $$G_{\text{reg}} = G_t \otimes G_x + \beta_t (K_t \otimes G_x) + \beta_x (G_t \otimes K_x),$$
+  where $[K_t]_{im} = \int_0^T \psi_i'(t)\psi_m'(t)\,dt$ (exact 7-diagonal Toeplitz matrix on `CubicBSplineBasis`) and $[K_x]_{jk} = \int_\Gamma \partial_s \phi_j \partial_s \phi_k\,dS_e$ (tangential stiffness on `GeometricBoundaryBasis` / `BoundaryControlSpace`). Because $W_{\text{D2N}}: H^1 \to L^2$ is compact (order $-1$), $G_{\text{reg}}$ restores compactness and selectively damps high-frequency oscillations while preserving smooth interior wave caps.
+- **Implementation & experiment plan:**
+  1. Add `CubicBSplineBasis.stiffness_matrix()` ($K_t$) in [src/bcm/temporal.py](../src/bcm/temporal.py), tangential `K_x` in [src/bcm/boundary_basis.py](../src/bcm/boundary_basis.py) & [src/bcm/spatial.py](../src/bcm/spatial.py), and `build_spacetime_sobolev_gram(G_t, G_x, K_t, K_x, beta_t=..., beta_x=...)` in [src/bcm/control.py](../src/bcm/control.py).
+  2. Benchmark directly on the existing cached archives (`wavespeed_two_lenses_nondiv_discrete_dton.h5` and `wavespeed_halfspace_nondiv_discrete_dton.h5`) across $(\alpha, \beta_t, \beta_x)$—testing time-only ($\beta_x = 0$), isotropic ($\beta_t = \beta_x$), and scale-normalized ($\beta_t = \Delta t_s^2$, $\beta_x = h_x^2$ vs. $O(1)$) weights—with zero forward re-recording.
+  3. Also evaluate whether $H^1$ regularization improves D-to-N BDF (`demo_bdf_two_lenses.py`) and control-wave smoothness (`demo_bcm_two_lenses_gif.py`).
+
+### Investigation 2 — Quartic / Quintic Temporal B-Splines ($C^3$ / $C^4$) *(Fixes P2 optical branch at the source)*
+- **Motivation:** Cubic B-splines ($\psi_0 \in C^2$) have a $C^0$ piecewise-linear $\psi_0''(t)$ with slope discontinuities at every knot (spectrum $\sim \omega^{-2}$), which strongly excites the super-luminal P2 consistent-mass optical dispersion branch ($v_g^{\text{opt}} \approx 1.5\text{–}1.65\,c$). That single mechanism forces `substeps_per_spline = 10`, heavy Gaussian smoothing in `first_arrival.py`, and the deepened synthetic half-space box.
+- **Proposed formulation:** Generalize [src/bcm/temporal.py](../src/bcm/temporal.py) to degree $p \in \{3, 4, 5\}$ cardinal B-splines so $\psi_0'' \in C^1$ ($p=4$, spectrum $\sim \omega^{-3}$) or $\psi_0'' \in C^2$ ($p=5$, spectrum $\sim \omega^{-4}$), with exact analytical $G_t$, $K_t$, $b_t$, and $\psi_0''$.
+- **Expected payoff:** Much weaker optical-branch precursors, tighter Stage 0 consistent-mass reciprocity at smaller `substeps_per_spline`, smaller half-space box margins, and cleaner D-to-N first-arrival waveforms.
+
+### Investigation 3 — Point-Sampled Boundary Flux Traces (`U_rec` for D-to-N) *(Sharpens blind `D_gamma`)*
+- **Motivation:** N-to-D stores point-sampled receiver traces `U_rec`, giving `first_arrival.py` zero receiver-side support width (`D_gamma` RMSE $\sim 0.02$). D-to-N currently picks distances from the doubly-projected Galerkin matrix `D` (where both source and receiver are 2-panel hats, forcing us to mask touching pairs $\le 2.35\,h_x$ and yielding `D_gamma` RMSE $\sim 0.09$).
+- **Proposed formulation:** Record oversampled point-sampled $\partial_\nu u$ (or element-local boundary flux densities along $\Gamma$) into `U_rec` during `WaveSolverForwardAdapter.record_dirichlet_source`, and feed `U_rec` into `pick_boundary_distances_from_traces`.
+- **Expected payoff:** Removes the 2-panel touching-support blind zone and closes the remaining `D_gamma` accuracy gap between D-to-N and N-to-D.
+
+### Investigation 4 — Unclamped $t = T$ Temporal Spline *(Closes the ~3% Dirichlet volume boundary layer)*
+- **Motivation:** Clamping $\psi_m(T) = 0$ enforces $u^f(T)|_\Gamma = 0$, introducing the implementation-level $\sim 1\text{–}2\,\Delta t_s$ standoff against $\Gamma$ documented in Section 2.3 (causing the ~3% full-disk volume deficit and weakening very shallow $s \lesssim 2\Delta t_s$ wave caps).
+- **Proposed formulation:** Append right-unclamped splines (e.g., open knot vector at $t = T$ so $\psi(T) \neq 0$, while keeping $\psi(0) = \psi'(0) = 0$ for causal zero initial data), allowing $u^f(T)|_\Gamma \approx 1$ on $\Gamma$ without introducing initial-time jumps.
+- **Expected payoff:** Eliminates the ~3% plateau in full-domain D-to-N volume recovery and sharpens shallow wave caps near $\Gamma$.
+
+### Investigation 5 — Inversion & Solver Refinements
+- **Cap-volume weighted spline differentiation** ([src/bcm/inversion/wavespeed.py](../src/bcm/inversion/wavespeed.py)): Weight the smoothing-spline fit of $\Phi_{c,h}(y, s)$ by cap volume $B(\boldsymbol{\psi}, 1)$ (or relative cap SNR) to down-weight noisy small-volume and near-cut-locus wave caps.
+- **Automatic boundary-driven $\alpha$ selection for Proposition 6** ([src/bcm/inversion/coord_transform.py](../src/bcm/inversion/coord_transform.py)): Extend L-curve / generalized-discrepancy selection (currently used in BDF/GIF demos) to the wave-cap difference operator so D-to-N wavespeed recovery requires no fixed relative factor (`0.008–0.01 * lambda_max`) across meshes and noise levels.
+- **Mass-lumped quad/SEM meshes (GLL-P2):** With $M_{IB} = 0$, discrete reciprocity is machine-exact ($\sim 10^{-15}$) across all time steppers and explicit `verlet`/`rk4` runs with zero linear solves per time step.
+- **Default BLAS/OpenMP thread guard in demo entry points:** Prevent accidental 30× OpenMP spin-lock slowdowns when multiple demos or worker processes run concurrently (Section 2.6).
