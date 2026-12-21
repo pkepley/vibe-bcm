@@ -40,6 +40,7 @@ from bcm import (
     WaveSolverWorkerFactory,
     assemble_connecting_matrix,
     build_spacetime_gram,
+    build_spacetime_sobolev_gram,
     build_volume_rhs_from_dataset,
     check_discrete_reciprocity,
     check_generalized_spectrum,
@@ -164,10 +165,15 @@ def _run_test_scenario(
     noise_level_rel: float = 0.0,
     noise_seed: int = 0,
     bc_type: str = "neumann",
+    right_unclamped: int = 0,
+    reg_norm: str = "l2",
 ) -> dict[str, Any]:
     alphas = (1e-4, 1e-3, 1e-2) if bc_type == "dirichlet" else (1e-5, 1e-4, 1e-3)
     alpha_mid = alphas[1]
     bc_suffix = "_dton" if bc_type == "dirichlet" else ""
+    extra_sfx = (f"_u{right_unclamped}" if right_unclamped > 0 else "") + (
+        "_h1" if reg_norm == "h1" else ""
+    )
     if test_id == 1:
         name = "Test 1: Flat Constant"
         T, dt_s = 1.0, 0.0125
@@ -328,6 +334,10 @@ def _run_test_scenario(
         ds, cs = _load_or_record(
             cache_path, basis, grid, factory, n_workers, metadata={"test_id": test_id, "name": name}
         )
+        if right_unclamped != 0:
+            ds = ds.with_right_unclamped(int(right_unclamped))
+            basis = ds.basis
+            grid = ds.grid
 
         # Optional noise injection (0.0 -> exact noise-free copy, injects into D, U_rec, and S_*)
         ds_use, _ = inject_dataset_noise(ds, noise_level_rel, seed=noise_seed)
@@ -335,7 +345,16 @@ def _run_test_scenario(
         U_use = ds_use.U_rec
         recip = check_discrete_reciprocity(D_use)
         conn = assemble_connecting_matrix(D_use, basis, grid, quadrature="simpson")
-        G = build_spacetime_gram(basis.gram_matrix(), cs.G_x)
+        if reg_norm == "h1":
+            h_x_c = float(cs.h_panel) if hasattr(cs, "h_panel") else float(
+                np.median(np.sort(np.linalg.norm(cs.dof_coords[:, None, :2] - cs.dof_coords[None, :, :2], axis=2), axis=1)[:, 1])
+            )
+            G = build_spacetime_sobolev_gram(
+                basis.gram_matrix(), cs.G_x, basis.stiffness_matrix(), cs.K_x,
+                beta_t=0.0, beta_x=(2.0 * h_x_c) ** 2,
+            )
+        else:
+            G = build_spacetime_gram(basis.gram_matrix(), cs.G_x)
         b = build_volume_rhs_from_dataset(ds_use, quadrature="simpson")
         spec_full = check_generalized_spectrum(conn.K_tilde, G)
         est_op = estimate_operator_noise_norm(
@@ -493,9 +512,11 @@ def _run_test_scenario(
         axes[1].legend(fontsize=8)
         axes[1].grid(True, alpha=0.3)
 
-        fig.suptitle(f"{name} ({bc_type}, {mode_desc}, {noise_desc})", fontsize=11.5)
+        unc_tag = f", r={right_unclamped}" if right_unclamped > 0 else ""
+        reg_tag = f", {reg_norm.upper()}" if reg_norm == "h1" else ""
+        fig.suptitle(f"{name} ({bc_type}{unc_tag}{reg_tag}, {mode_desc}, {noise_desc})", fontsize=11.5)
         fig.tight_layout()
-        fig_path = out_dir / f"bdf_curves_test{test_id}{bc_suffix}.png"
+        fig_path = out_dir / f"bdf_curves_test{test_id}{bc_suffix}{extra_sfx}.png"
         fig.savefig(fig_path, dpi=150)
         plt.close(fig)
         print(f"  Saved BDF plot: {fig_path}")
@@ -520,6 +541,7 @@ def _plot_overlap_diagnostics(
     acquisition_mode: str = "discrete_receivers",
     noise_level_rel: float = 0.0,
     bc_type: str = "neumann",
+    extra_sfx: str = "",
 ) -> None:
     n_rows = len(results)
     if n_rows == 0:
@@ -546,7 +568,7 @@ def _plot_overlap_diagnostics(
                 ax.legend(fontsize=7.5)
     fig.suptitle(f"Check 4: Normalized Overlap Diagnostics ({bc_type}, {mode_desc}, {noise_desc})", fontsize=11.5)
     fig.tight_layout()
-    out_path = out_dir / f"bdf_overlap_diagnostics{bc_suffix}.png"
+    out_path = out_dir / f"bdf_overlap_diagnostics{bc_suffix}{extra_sfx}.png"
     fig.savefig(out_path, dpi=150)
     plt.close(fig)
     print(f"\nSaved Check 4 overlap diagnostics: {out_path}")
@@ -577,6 +599,18 @@ def main() -> None:
         default=0.0,
         help="Relative trace noise level injected before inversion (0.0 = noise-free)",
     )
+    parser.add_argument(
+        "--right-unclamped",
+        type=int,
+        default=0,
+        help="Number of right-endpoint temporal splines crossing t=T (0=clamped default; peak-at-T sweet spot is (p+1)//2, e.g. 2 for cubic).",
+    )
+    parser.add_argument(
+        "--reg-norm",
+        choices=("l2", "h1"),
+        default="l2",
+        help="Tikhonov penalty norm: 'l2' (default) or space-time Sobolev 'h1'.",
+    )
     parser.add_argument("--noise-seed", type=int, default=0, help="PRNG seed for trace noise injection")
     args = parser.parse_args()
 
@@ -597,15 +631,21 @@ def main() -> None:
             noise_level_rel=args.noise_level_rel,
             noise_seed=args.noise_seed,
             bc_type=args.bc_type,
+            right_unclamped=args.right_unclamped,
+            reg_norm=args.reg_norm,
         )
         for tid in args.tests
     ]
+    extra_sfx_top = (f"_u{args.right_unclamped}" if args.right_unclamped > 0 else "") + (
+        "_h1" if args.reg_norm == "h1" else ""
+    )
     _plot_overlap_diagnostics(
         results,
         out_dir,
         acquisition_mode=args.acquisition_mode,
         noise_level_rel=args.noise_level_rel,
         bc_type=args.bc_type,
+        extra_sfx=extra_sfx_top,
     )
 
 

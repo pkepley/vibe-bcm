@@ -65,6 +65,7 @@ from bcm import (
     WaveSolverWorkerFactory,
     assemble_connecting_matrix,
     build_spacetime_gram,
+    build_spacetime_sobolev_gram,
     build_volume_rhs_from_dataset,
     check_discrete_reciprocity,
     check_generalized_spectrum,
@@ -149,6 +150,8 @@ def _load_or_record_tier(
     noise_seed: int = 0,
     morozov_tau: float = 1.05,
     bc_type: str = "neumann",
+    right_unclamped: int = 0,
+    reg_norm: str = "l2",
 ) -> _TierData:
     preset = TIER_PRESETS[tier_key]
     is_disc = acquisition_mode == "discrete_receivers"
@@ -241,6 +244,8 @@ def _load_or_record_tier(
             },
         )
 
+    if right_unclamped != 0:
+        ds = ds.with_right_unclamped(int(right_unclamped))
     ds_use, _ = inject_dataset_noise(ds, noise_level_rel, seed=noise_seed)
     D_use = ds_use.D
     U_use = ds_use.U_rec
@@ -277,7 +282,16 @@ def _load_or_record_tier(
             )
 
     conn = assemble_connecting_matrix(D_use, basis, grid, quadrature="simpson")
-    G = build_spacetime_gram(basis.gram_matrix(), cs.G_x)
+    if reg_norm == "h1":
+        h_x_c = float(cs.h_panel) if hasattr(cs, "h_panel") else float(
+            np.median(np.sort(np.linalg.norm(cs.dof_coords[:, None, :2] - cs.dof_coords[None, :, :2], axis=2), axis=1)[:, 1])
+        )
+        G = build_spacetime_sobolev_gram(
+            basis.gram_matrix(), cs.G_x, basis.stiffness_matrix(), cs.K_x,
+            beta_t=0.0, beta_x=(2.0 * h_x_c) ** 2,
+        )
+    else:
+        G = build_spacetime_gram(basis.gram_matrix(), cs.G_x)
     b = build_volume_rhs_from_dataset(ds_use, quadrature="simpson")
     spec_full = check_generalized_spectrum(conn.K_tilde, G)
     est_op = estimate_operator_noise_norm(
@@ -894,6 +908,18 @@ def main() -> None:
     parser.add_argument("--n-receivers", type=int, default=13, help="Number of receiver points along Q1 arc Gamma")
     parser.add_argument("--support-mode", choices=("centered", "nodal", "strict"), default="centered")
     parser.add_argument("--xtol", type=float, default=2e-3, help="1D bisection tolerance")
+    parser.add_argument(
+        "--right-unclamped",
+        type=int,
+        default=0,
+        help="Number of right-endpoint temporal splines crossing t=T (0=clamped default; peak-at-T sweet spot is (p+1)//2, e.g. 2 for cubic).",
+    )
+    parser.add_argument(
+        "--reg-norm",
+        choices=("l2", "h1"),
+        default="l2",
+        help="Tikhonov penalty norm: 'l2' (default) or space-time Sobolev 'h1'.",
+    )
     parser.add_argument("--workers", type=int, default=min(14, max(1, os.cpu_count() or 1)))
     parser.add_argument("--output-dir", type=Path, default=Path("outputs"))
     parser.add_argument(
@@ -913,8 +939,12 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     bc_type: str = args.bc_type
     bc_suffix = "_dton" if bc_type == "dirichlet" else ""
+    extra_sfx = (f"_u{args.right_unclamped}" if args.right_unclamped > 0 else "") + (
+        "_h1" if args.reg_norm == "h1" else ""
+    )
+    out_sfx = f"{bc_suffix}{extra_sfx}"
     results_npz: Path = (
-        args.results_npz if args.results_npz is not None else out_dir / f"bdf_two_lenses{bc_suffix}_results.npz"
+        args.results_npz if args.results_npz is not None else out_dir / f"bdf_two_lenses{out_sfx}_results.npz"
     )
 
     if args.plot_only:
@@ -924,7 +954,7 @@ def main() -> None:
             theta_y=theta_y,
             h_cap=h_cap,
             alpha_method=alpha_method,
-            out_path=out_dir / f"bdf_two_lenses{bc_suffix}_tier_comparison.png",
+            out_path=out_dir / f"bdf_two_lenses{out_sfx}_tier_comparison.png",
             acquisition_mode=acq_mode_saved,
             trace_noise_rel=noise_saved,
         )
@@ -933,7 +963,7 @@ def main() -> None:
             theta_y=theta_y,
             h_cap=h_cap,
             alpha_method=alpha_method,
-            out_path=out_dir / f"bdf_two_lenses{bc_suffix}_polar.png",
+            out_path=out_dir / f"bdf_two_lenses{out_sfx}_polar.png",
             acquisition_mode=acq_mode_saved,
             trace_noise_rel=noise_saved,
         )
@@ -954,6 +984,8 @@ def main() -> None:
             noise_seed=args.noise_seed,
             morozov_tau=args.morozov_tau,
             bc_type=bc_type,
+            right_unclamped=args.right_unclamped,
+            reg_norm=args.reg_norm,
         )
         for key in ("baseline", "tier3")
     }
@@ -1124,7 +1156,7 @@ def main() -> None:
                     first_depth_sel,
                     s_ref=s_val,
                     alpha_method=args.alpha_method,
-                    out_path=out_dir / f"bdf_two_lenses{bc_suffix}_alpha_selection.png",
+                    out_path=out_dir / f"bdf_two_lenses{out_sfx}_alpha_selection.png",
                     acquisition_mode=args.acquisition_mode,
                     trace_noise_rel=args.trace_noise_rel,
                 )
@@ -1156,7 +1188,7 @@ def main() -> None:
         theta_y=theta_y,
         h_cap=float(args.h),
         alpha_method=args.alpha_method,
-        out_path=out_dir / f"bdf_two_lenses{bc_suffix}_tier_comparison.png",
+        out_path=out_dir / f"bdf_two_lenses{out_sfx}_tier_comparison.png",
         acquisition_mode=args.acquisition_mode,
         trace_noise_rel=args.trace_noise_rel,
     )
@@ -1165,7 +1197,7 @@ def main() -> None:
         theta_y=theta_y,
         h_cap=float(args.h),
         alpha_method=args.alpha_method,
-        out_path=out_dir / f"bdf_two_lenses{bc_suffix}_polar.png",
+        out_path=out_dir / f"bdf_two_lenses{out_sfx}_polar.png",
         acquisition_mode=args.acquisition_mode,
         trace_noise_rel=args.trace_noise_rel,
     )

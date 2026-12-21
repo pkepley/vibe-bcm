@@ -46,6 +46,7 @@ from bcm import (
     assemble_dirichlet_prolongation,
     assemble_geometric_source_matrix,
     build_spacetime_gram,
+    build_spacetime_sobolev_gram,
     build_volume_rhs_from_dataset,
     check_discrete_reciprocity,
     check_generalized_spectrum,
@@ -467,6 +468,20 @@ def main() -> None:
     parser.add_argument("--output-alpha-plot", type=Path, default=None, help="Output PNG path for alpha-selection diagnostic plot")
     parser.add_argument("--solver", choices=("direct", "cg"), default=None, help="Control linear solver")
     parser.add_argument("--eikonal-grid", type=int, default=None, help="Grid resolution for 2D eikonal reference")
+    parser.add_argument(
+        "--right-unclamped",
+        type=int,
+        default=0,
+        help="Number of right-endpoint temporal splines crossing t=T (0=clamped default; peak-at-T sweet spot is (p+1)//2, e.g. 2 for cubic).",
+    )
+    parser.add_argument(
+        "--reg-norm",
+        choices=("l2", "h1"),
+        default="l2",
+        help="Tikhonov penalty norm: 'l2' (default) or space-time Sobolev 'h1'.",
+    )
+    parser.add_argument("--beta-t", type=float, default=None, help="Temporal H^1 derivative weight (default 0.0 for --reg-norm h1).")
+    parser.add_argument("--beta-x", type=float, default=None, help="Spatial H^1 derivative weight (default (2*h_x)^2 for --reg-norm h1).")
     parser.add_argument("--tau", type=float, default=None, help="Optional partial support constraint tau <= T")
     parser.add_argument("--workers", type=int, default=14, help="Single-core subprocess workers")
     parser.add_argument("--fps", type=int, default=18, help="GIF frames per second")
@@ -518,14 +533,22 @@ def main() -> None:
         stem_tag = ("_discrete" if is_disc else "") + bc_suffix + "_traces"
         h5_path = base_h5.with_name(base_h5.stem.replace("_traces", stem_tag) + base_h5.suffix)
 
+    extra_sfx = (f"_u{args.right_unclamped}" if args.right_unclamped > 0 else "") + (
+        "_h1" if args.reg_norm == "h1" else ""
+    )
+
+    def _with_out_suffix(p: Path) -> Path:
+        sfx = bc_suffix + extra_sfx
+        return p.with_name(p.stem + sfx + p.suffix) if sfx else p
+
     def _with_bc_suffix(p: Path) -> Path:
         return p.with_name(p.stem + bc_suffix + p.suffix) if bc_suffix else p
 
     output_gif: Path = (
-        args.output_gif if args.output_gif is not None else _with_bc_suffix(preset["output_gif"])  # type: ignore[arg-type]
+        args.output_gif if args.output_gif is not None else _with_out_suffix(preset["output_gif"])  # type: ignore[arg-type]
     )
     output_strip: Path = (
-        args.output_strip if args.output_strip is not None else _with_bc_suffix(preset["output_strip"])  # type: ignore[arg-type]
+        args.output_strip if args.output_strip is not None else _with_out_suffix(preset["output_strip"])  # type: ignore[arg-type]
     )
     output_mesh: Path = (
         args.output_mesh if args.output_mesh is not None else _with_bc_suffix(preset["output_mesh"])  # type: ignore[arg-type]
@@ -651,6 +674,14 @@ def main() -> None:
             flush=True,
         )
 
+    if args.right_unclamped != 0:
+        ds = ds.with_right_unclamped(int(args.right_unclamped))
+        print(
+            f"Temporal basis re-interpreted with right_unclamped={ds.right_unclamped} "
+            f"(N_ts={ds.n_ts}, min_active_tau={ds.basis.min_active_tau:.4f})",
+            flush=True,
+        )
+
     ds_use, _ = inject_dataset_noise(ds, args.trace_noise_rel, seed=args.noise_seed)
     D_use = ds_use.D
     recip = check_discrete_reciprocity(D_use)
@@ -694,7 +725,25 @@ def main() -> None:
         assert inv_basis.n_xs == ds.n_xs, f"Mesh DOF mismatch ({inv_basis.n_xs} vs {ds.n_xs})."
 
     conn = assemble_connecting_matrix(D_use, basis, grid, quadrature="simpson")
-    G = build_spacetime_gram(basis.gram_matrix(), inv_basis.G_x)
+    if args.reg_norm == "h1":
+        if hasattr(inv_basis, "h_panel"):
+            h_x_ctrl = float(inv_basis.h_panel)
+        else:
+            pts_b = np.asarray(inv_basis.dof_coords[:, :2], dtype=np.float64)
+            dists_b = np.linalg.norm(pts_b[:, None, :] - pts_b[None, :, :], axis=2)
+            h_x_ctrl = float(np.median(np.sort(dists_b, axis=1)[:, 1]))
+        beta_t_eff = 0.0 if args.beta_t is None else float(args.beta_t)
+        beta_x_eff = (2.0 * h_x_ctrl) ** 2 if args.beta_x is None else float(args.beta_x)
+        G = build_spacetime_sobolev_gram(
+            basis.gram_matrix(),
+            inv_basis.G_x,
+            basis.stiffness_matrix(),
+            inv_basis.K_x,
+            beta_t=beta_t_eff,
+            beta_x=beta_x_eff,
+        )
+    else:
+        G = build_spacetime_gram(basis.gram_matrix(), inv_basis.G_x)
     b = build_volume_rhs_from_dataset(ds_use, quadrature="simpson")
     spec_g = check_generalized_spectrum(conn.K_tilde, G)
     est_op = estimate_operator_noise_norm(
@@ -936,6 +985,11 @@ def main() -> None:
             zero_initial_conditions=True,
         )
         assert u_final is not None
+        if ds.bc_type == "dirichlet":
+            idx0_T, vals0_T = basis.eval_active(T)
+            if idx0_T.size > 0:
+                u_final = u_final.astype(np.float64, copy=True)
+                u_final[B_dofs] = P_replay @ (vals0_T @ F_mat[idx0_T, :])
         if abs(times_rec[-1] - T) > 1e-12:
             times_rec.append(T)
             snaps_rec.append(u_final)
