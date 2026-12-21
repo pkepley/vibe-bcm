@@ -37,6 +37,7 @@ from bcm.connecting import (
     ConnectingLinearOperator,
     ConnectingMatrixResult,
     assemble_connecting_matrix,
+    assemble_subhorizon_connecting_matrix,
 )
 from bcm.control import (
     AlphaSelectionResult,
@@ -55,10 +56,12 @@ from bcm.control import (
 )
 from bcm.forward import (
     ForwardRunnerProtocol,
+    InteriorSourceResult,
     TraceDataset,
     WaveSolverForwardAdapter,
     WaveSolverWorkerFactory,
     record_response_tensor,
+    solve_interior_source,
 )
 from bcm.geometries import (
     AffineGaussianSpeed,
@@ -89,6 +92,25 @@ from bcm.noise import (
     inject_normal_trace_noise,
     inject_scalar_trace_noise,
     inject_trace_noise,
+)
+from bcm.redatuming import (
+    CollarControlFactor,
+    CollarGrid,
+    LocalCollarPropagator,
+    assemble_mixed_blagoveshchenskii_rhs,
+    build_collar_grid,
+    build_moving_receivers_operator,
+    build_point_eval_matrix,
+    create_local_rectangle_collar_mesh,
+    exact_linear_depth_distance,
+    factor_collar_system,
+    move_receiver_snapshot,
+    move_source_snapshot,
+    project_boundary_source,
+    shift_control_coefficients,
+    shift_source_snapshots,
+    solve_collar_control,
+    synthesize_boundary_trace,
 )
 from bcm.spatial import (
     BoundaryControlSpace,
@@ -211,13 +233,16 @@ __all__ = [
     "interpolate_to_cartesian",
     # forward
     "ForwardRunnerProtocol",
+    "InteriorSourceResult",
     "WaveSolverForwardAdapter",
     "WaveSolverWorkerFactory",
     "TraceDataset",
     "record_response_tensor",
+    "solve_interior_source",
     # connecting
     "ConnectingMatrixResult",
     "assemble_connecting_matrix",
+    "assemble_subhorizon_connecting_matrix",
     "ConnectingLinearOperator",
     # control
     "AlphaSelectionResult",
@@ -272,6 +297,24 @@ __all__ = [
     "estimate_trace_noise_from_reciprocity",
     "compute_generalized_operator_norm",
     "estimate_operator_noise_norm",
+    # redatuming
+    "CollarGrid",
+    "build_collar_grid",
+    "build_point_eval_matrix",
+    "exact_linear_depth_distance",
+    "LocalCollarPropagator",
+    "create_local_rectangle_collar_mesh",
+    "CollarControlFactor",
+    "factor_collar_system",
+    "solve_collar_control",
+    "shift_control_coefficients",
+    "project_boundary_source",
+    "move_receiver_snapshot",
+    "build_moving_receivers_operator",
+    "shift_source_snapshots",
+    "synthesize_boundary_trace",
+    "assemble_mixed_blagoveshchenskii_rhs",
+    "move_source_snapshot",
     # validation
     "ReciprocityReport",
     "BlagoveshchenskiiReport",

@@ -21,6 +21,12 @@ from bcm.redatuming.moving_receivers import (
     shift_control_coefficients,
     solve_collar_control,
 )
+from bcm.redatuming.moving_sources import (
+    assemble_mixed_blagoveshchenskii_rhs,
+    move_source_snapshot,
+    shift_source_snapshots,
+    synthesize_boundary_trace,
+)
 
 __all__ = [
     "CollarGrid",
@@ -36,4 +42,8 @@ __all__ = [
     "project_boundary_source",
     "move_receiver_snapshot",
     "build_moving_receivers_operator",
+    "shift_source_snapshots",
+    "synthesize_boundary_trace",
+    "assemble_mixed_blagoveshchenskii_rhs",
+    "move_source_snapshot",
 ]

@@ -20,6 +20,7 @@ from bcm.forward import (
 from bcm.geometries import AffineGaussianSpeed, create_adapted_rectangle_with_active_top_2d
 from bcm.redatuming import (
     LocalCollarPropagator,
+    assemble_mixed_blagoveshchenskii_rhs,
     build_collar_grid,
     build_moving_receivers_operator,
     build_point_eval_matrix,
@@ -27,9 +28,12 @@ from bcm.redatuming import (
     exact_linear_depth_distance,
     factor_collar_system,
     move_receiver_snapshot,
+    move_source_snapshot,
     project_boundary_source,
     shift_control_coefficients,
+    shift_source_snapshots,
     solve_collar_control,
+    synthesize_boundary_trace,
 )
 from bcm.spatial import (
     BoundaryControlSpace,
@@ -641,3 +645,324 @@ def test_stage1_moving_receivers_bottom_reflection(pde_form: str) -> None:
             basis_T=basis_T, factor=fac_T,
         )
         assert np.linalg.norm(u_from_L - u_snap) / np.linalg.norm(u_snap) < 1e-11
+
+
+# ---------------------------------------------------------------------------
+# Stage 0.4 & Stage 2: Mixed Blagoveshchenskii Identity & Moving Sources (L_cal)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("pde_form", ["divergence", "non_divergence"])
+@pytest.mark.parametrize("right_unclamped", [0, 3])
+def test_mixed_blagoveshchenskii_identity(pde_form: str, right_unclamped: int) -> None:
+    """Stage 0.4: Mixed Blagoveshchenskii RHS b_t @ h == w^{F_t}(T/2)^T M u^h(T/2) for both pde_forms."""
+    c_speed = _linear_depth_speed()
+    T = 1.0
+    dt_s = 0.025
+    N_T = round(T / dt_s)
+    N_half = N_T // 2
+    r = 0.45
+    basis_T = BSplineBasis.from_dt_s(T=T, dt_s=dt_s, degree=3, right_unclamped=0)
+    basis_half = BSplineBasis.from_dt_s(T=0.5 * T, dt_s=dt_s, degree=3, right_unclamped=right_unclamped)
+    t_grid_half = np.linspace(0.0, 0.5 * T, N_half + 1)
+    dt_fem = dt_s / 2.0
+
+    bundle = create_adapted_rectangle_with_active_top_2d(
+        x_bounds=(-1.2, 1.2),
+        y_bounds=(-0.8, 0.0),
+        gamma_x=(-1.0, 1.0),
+        c_func=c_speed,
+        h_scale=0.10,
+        mesh_order=1,
+        comm=MPI.COMM_SELF,
+    )
+    prob = WaveProblem(mesh=bundle.mesh, c=c_speed, pde_form=pde_form)  # type: ignore[arg-type]
+    tc = TimeStepperConfig.suzuki4(dt=dt_fem, t_end=T)
+    sc = SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0)
+
+    t_c, x_c, y_c, sigma_t, sigma_x = 0.25, 0.05, -0.25, 0.08, 0.12
+
+    def g_t(t: float) -> float:
+        return math.exp(-((t - t_c) / sigma_t) ** 2) if t > 0.0 else 0.0
+
+    def s_x(x: np.ndarray) -> np.ndarray:
+        return np.exp(-((x[0] - x_c) ** 2 + (x[1] - y_c) ** 2) / (sigma_x ** 2))
+
+    collar = build_collar_grid(
+        r=r,
+        c=c_speed,
+        pde_form=pde_form,  # type: ignore[arg-type]
+        x_coords=np.linspace(-0.7, 0.7, 29),
+        y_coords=np.linspace(-0.55, 0.0, 23),
+        quadrature="simpson",
+        distance_fn=lambda p: exact_linear_depth_distance(p, (-1.0, 1.0), c0=1.0, slope=1.0),
+    )
+
+    with WaveSolver(prob, tc, sc) as solver:
+        solver.assemble()
+        adapter = WaveSolverForwardAdapter(solver)
+        cs = BoundaryControlSpace.from_domain(
+            bundle.mesh, solver.V, facet_tags=bundle.facet_tags, gamma_tags=1, control_degree=1
+        )
+        E_collar = build_point_eval_matrix(bundle.mesh, solver.V, collar.points)
+
+        res_int = solve_interior_source(
+            adapter, t_grid_half, g_t=g_t, s_x=s_x, C=cs.C, E_collar=E_collar, return_final_u=True
+        )
+        assert res_int.W_gamma is not None and res_int.u_final is not None
+
+        # Ground-truth L_true on [0, T] for all spatial basis functions
+        prop_true = LocalCollarPropagator.precompute(adapter, cs.C, E_collar, basis_T, r=T)
+        L_true = prop_true.U_loc  # (n_xs, N_T + 1, N_p)
+
+        s_collar = np.exp(-((collar.points[:, 0] - x_c) ** 2 + (collar.points[:, 1] - y_c) ** 2) / (sigma_x ** 2))
+        F_half_vals = np.array([g_t(float(t)) for t in t_grid_half], dtype=np.float64)[:, None] * s_collar[None, :]
+
+        b_t = assemble_mixed_blagoveshchenskii_rhs(
+            F_half_vals,
+            None,
+            L_true,
+            collar,
+            cs.G_x,
+            basis_half,
+            T,
+            quadrature="trapezoidal",
+            W_gamma_weak_t=res_int.W_gamma,
+        )
+
+        rng = np.random.default_rng(19 + right_unclamped)
+        tau_norm = np.linspace(0.0, 1.0, basis_half.n_ts)
+        t_modes = np.column_stack([np.ones_like(tau_norm), np.cos(math.pi * tau_norm), np.sin(math.pi * tau_norm)])
+        x_norm = cs.dof_coords[:, 0]
+        x_modes = np.column_stack([np.ones_like(x_norm), np.cos(0.5 * math.pi * x_norm), np.sin(0.5 * math.pi * x_norm)])
+        for trial in range(2):
+            W = rng.standard_normal((t_modes.shape[1], x_modes.shape[1]))
+            W[0, 0] += 1.5 * (1.0 if trial == 0 else -1.0)
+            h_vec = (t_modes @ W @ x_modes.T).reshape(-1).astype(np.float64)
+            u_h_half = adapter.run_control_to_T(h_vec, basis_half, cs.C)
+            direct_ip = adapter.mass_inner_product(res_int.u_final, u_h_half)
+            mixed_ip = float(np.dot(b_t, h_vec))
+            rel_err = abs(direct_ip - mixed_ip) / abs(direct_ip)
+            assert rel_err < 5e-3, (
+                f"Mixed Blagoveshchenskii error ({pde_form}, ru={right_unclamped}): "
+                f"{rel_err:.3e} (direct={direct_ip:.6e}, mixed={mixed_ip:.6e})"
+            )
+
+
+@pytest.mark.parametrize("pde_form", ["divergence", "non_divergence"])
+def test_stage2_moving_sources_benchmark(pde_form: str) -> None:
+    """Stage 2 benchmark (Paper Sec. 4.5): anti-inverse-crime Eq. (40) trace synthesis & Eq. (42) redatuming."""
+    c_speed = _linear_depth_speed()
+    T = 2.0
+    dt_s = 0.05
+    N_T = round(T / dt_s)  # 40
+    N_half = N_T // 2      # 20
+    r = 0.5
+    gamma_x = (-2.0, 2.0)
+    x_bounds_full = (-2.4, 2.4)
+    y_bounds_full = (-1.0, 0.0)
+
+    basis_rec = BSplineBasis.from_dt_s(T=T, dt_s=dt_s, degree=3, right_unclamped=0)
+    grid_rec = basis_rec.recording_grid(substeps_per_spline=4)
+    dt_fem_full = grid_rec.dt_r / 2.0
+
+    curve = LineSegmentCurve((gamma_x[0], 0.0), (gamma_x[1], 0.0))
+    geom_basis = GeometricBoundaryBasis.uniform(curve, n_xs=21, degree=1)
+    receivers = DiscreteReceiverArray.uniform(
+        curve, n_receivers=4 * geom_basis.n_panels, quadrature="gauss_panel"
+    )
+
+    # Mesh-independent collar quadrature grid covering source support and interior region of M(Gamma, r)
+    collar = build_collar_grid(
+        r=r,
+        c=c_speed,
+        pde_form=pde_form,  # type: ignore[arg-type]
+        x_coords=np.linspace(-1.2, 1.2, 17),
+        y_coords=np.linspace(-0.56, -0.02, 13),
+        quadrature="trapezoidal",
+        distance_fn=lambda p: exact_linear_depth_distance(p, gamma_x, c0=1.0, slope=1.0),
+    )
+
+    bundle_full = create_adapted_rectangle_with_active_top_2d(
+        x_bounds=x_bounds_full,
+        y_bounds=y_bounds_full,
+        gamma_x=gamma_x,
+        c_func=c_speed,
+        h_scale=0.15,
+        mesh_order=1,
+        comm=MPI.COMM_SELF,
+    )
+    prob_full = WaveProblem(mesh=bundle_full.mesh, c=c_speed, pde_form=pde_form)  # type: ignore[arg-type]
+    tc_full = TimeStepperConfig.suzuki4(dt=dt_fem_full, t_end=2.0 * T, n_steps=(grid_rec.n_tr - 1) * 2)
+    sc_full = SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0)
+
+    # Independent truncated local collar mesh strictly above bottom reflector y = -1.0
+    bundle_loc = create_local_rectangle_collar_mesh(
+        x_bounds_full=x_bounds_full,
+        y_bounds_full=y_bounds_full,
+        gamma_x=gamma_x,
+        r=r,
+        c_func=c_speed,
+        h_scale=0.17,
+        y_loc=-0.82,
+        slope_linear=1.0,
+        mesh_order=1,
+        comm=MPI.COMM_SELF,
+    )
+    dt_fem_loc = dt_s / 3.0
+    prob_loc = WaveProblem(mesh=bundle_loc.mesh, c=c_speed, pde_form=pde_form)  # type: ignore[arg-type]
+    tc_loc = TimeStepperConfig.suzuki4(dt=dt_fem_loc, t_end=r + dt_s)
+    sc_loc = SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0)
+
+    # Separable Gaussian interior source inside M(Gamma, r) centered at (0, -0.25)
+    t_c, x_c, y_c, sigma_t, sigma_x = 0.15, 0.0, -0.25, 0.08, 0.14
+
+    def g_t(t: float) -> float:
+        return math.exp(-((t - t_c) / sigma_t) ** 2) if t > 0.0 else 0.0
+
+    def s_x(x: np.ndarray) -> np.ndarray:
+        return np.exp(-((x[0] - x_c) ** 2 + (x[1] - y_c) ** 2) / (sigma_x ** 2))
+
+    with WaveSolver(prob_full, tc_full, sc_full) as s_full, WaveSolver(prob_loc, tc_loc, sc_loc) as s_loc:
+        s_full.assemble()
+        s_loc.assemble()
+        ad_full = WaveSolverForwardAdapter(s_full)
+        ad_loc = WaveSolverForwardAdapter(s_loc)
+
+        acq_full = GeometricAcquisitionSpace.build(
+            bundle_full.mesh,
+            s_full.V,
+            geom_basis,
+            receivers=receivers,
+            facet_tags=bundle_full.facet_tags,
+            gamma_tags=1,
+        )
+        dataset = record_response_tensor(
+            basis_rec, grid_rec, runner=ad_full, control_space=acq_full, n_workers=1
+        )
+
+        # Full-horizon K_tilde^T and sub-horizon K_tilde^{T/2} from the SAME [0, 2T] TraceDataset
+        basis_T = dataset.basis
+        grid_T = dataset.grid
+        conn_T = assemble_connecting_matrix(dataset.D, basis_T, grid_T, quadrature="simpson")
+        G_T = build_spacetime_gram(basis_T.gram_matrix(), geom_basis.G_x)
+        active_idx_T = compute_support_mask(basis_T, geom_basis, r)
+
+        conn_half, basis_half, _ = assemble_subhorizon_connecting_matrix(
+            dataset, T_sub=0.5 * T, right_unclamped=0, quadrature="simpson"
+        )
+        G_half = build_spacetime_gram(basis_half.gram_matrix(), geom_basis.G_x)
+        active_idx_half = compute_support_mask(basis_half, geom_basis, r)
+
+        # Local propagator on independent truncated Omega_loc
+        C_loc = assemble_geometric_source_matrix(
+            bundle_loc.mesh, s_loc.V, geom_basis, facet_tags=bundle_loc.facet_tags, gamma_tags=1
+        )
+        E_loc = build_point_eval_matrix(bundle_loc.mesh, s_loc.V, collar.points)
+        local_prop = LocalCollarPropagator.precompute(ad_loc, C_loc, E_loc, basis_T, r=r)
+
+        # Step 1: Build moving receivers operator L_tensor
+        alpha_L = 1e-4
+        L_tensor = build_moving_receivers_operator(
+            conn_T.K_tilde,
+            G_T,
+            active_idx_T,
+            local_prop,
+            alpha_L,
+            basis_T=basis_T,
+            use_exact_local_for_early_times=True,
+        )
+
+        # Validation oracle: full-domain interior-source forward solve on [0, T]
+        t_grid_T = np.linspace(0.0, T, N_T + 1)
+        E_full = build_point_eval_matrix(bundle_full.mesh, s_full.V, collar.points)
+        oracle_res = solve_interior_source(
+            ad_full,
+            t_grid_T,
+            g_t=g_t,
+            s_x=s_x,
+            C=acq_full.C_rec,
+            E_collar=E_full,
+            return_final_u=False,
+        )
+        assert oracle_res.W_gamma is not None and oracle_res.W_collar is not None
+
+        # Sample F on (t_grid_T, collar.points)
+        s_collar = np.exp(-((collar.points[:, 0] - x_c) ** 2 + (collar.points[:, 1] - y_c) ** 2) / (sigma_x ** 2))
+        F_vals = np.array([g_t(float(t)) for t in t_grid_T], dtype=np.float64)[:, None] * s_collar[None, :]
+
+        # Step 2a: Synthesize boundary trace w^F|_{[0, T] x Gamma} via Eq. (40)
+        W_spatial_F, _ = synthesize_boundary_trace(
+            F_vals, L_tensor, collar, geom_basis.G_x, basis_T, quadrature="trapezoidal"
+        )
+        W_gamma_syn = geom_basis.G_x @ W_spatial_F.T  # (n_xs, N_T + 1)
+
+        # Compare synthesized vs oracle boundary trace on [0, T/2] and [0, T - 4*dt_s]
+        for end_idx, max_err, label in [
+            (N_half + 1, 0.12, "[0, T/2]"),
+            (N_T - 4, 0.20, "[0, T-4*dt_s]"),
+        ]:
+            syn_sl = W_gamma_syn[:, :end_idx]
+            ref_sl = oracle_res.W_gamma[:, :end_idx]
+            tr_err = np.linalg.norm(syn_sl - ref_sl) / np.linalg.norm(ref_sl)
+            tr_corr = float(np.sum(syn_sl * ref_sl)) / (
+                float(np.linalg.norm(syn_sl)) * float(np.linalg.norm(ref_sl))
+            )
+            assert tr_err < max_err, f"Eq. (40) trace error on {label} ({pde_form}): {tr_err:.3e}"
+            assert tr_corr > 0.96, f"Eq. (40) trace corr on {label} ({pde_form}): {tr_corr:.4f}"
+
+        # Step 2b & 2c: Reconstruct redatumed interior wavefield w^F(t, p_k) for t in [0, T/2]
+        alpha_src = 1e-4
+        fac_half = factor_collar_system(conn_half.K_tilde, G_half, active_idx_half, alpha_src)
+
+        eval_times = [0.35, 0.50, 0.75, 1.00]
+        rel_errs: dict[float, float] = {}
+        corrs: dict[float, float] = {}
+        for t_eval in eval_times:
+            l_idx = round(t_eval / dt_s)
+            w_rec, _ = move_source_snapshot(
+                F_vals,
+                l_idx,
+                L_tensor,
+                collar,
+                conn_half.K_tilde,
+                G_half,
+                geom_basis.G_x,
+                active_idx_half,
+                local_prop,
+                alpha_src,
+                basis_T=basis_T,
+                basis_half=basis_half,
+                factor_half=fac_half,
+                W_spatial_F=W_spatial_F,
+            )
+            w_ref = oracle_res.W_collar[:, l_idx]
+            rel_errs[t_eval] = collar.norm(w_rec - w_ref) / collar.norm(w_ref)
+            corrs[t_eval] = collar.inner_product(w_rec, w_ref) / (
+                collar.norm(w_rec) * collar.norm(w_ref)
+            )
+
+        for t_eval in eval_times:
+            assert rel_errs[t_eval] < 0.30, (
+                f"Stage 2 moving sources rel_err too large at t={t_eval} ({pde_form}): "
+                f"{rel_errs[t_eval]:.3e} (all={rel_errs})"
+            )
+            assert corrs[t_eval] > 0.94, (
+                f"Stage 2 moving sources corr too low at t={t_eval} ({pde_form}): "
+                f"{corrs[t_eval]:.4f} (all={corrs})"
+            )
+
+        # Verify direct Eq. (40) synthesis on F_t agrees with shifted W_spatial_F
+        l_chk = round(0.75 / dt_s)
+        w_cached, _ = move_source_snapshot(
+            F_vals, l_chk, L_tensor, collar, conn_half.K_tilde, G_half, geom_basis.G_x,
+            active_idx_half, local_prop, alpha_src, basis_T=basis_T, basis_half=basis_half,
+            factor_half=fac_half, W_spatial_F=W_spatial_F,
+        )
+        w_direct, _ = move_source_snapshot(
+            F_vals, l_chk, L_tensor, collar, conn_half.K_tilde, G_half, geom_basis.G_x,
+            active_idx_half, local_prop, alpha_src, basis_T=basis_T, basis_half=basis_half,
+            factor_half=fac_half, W_spatial_F=None,
+        )
+        diff_rel = collar.norm(w_cached - w_direct) / collar.norm(w_direct)
+        assert diff_rel < 0.05, f"Cached vs direct Eq. (40) shift mismatch ({pde_form}): {diff_rel:.3e}"
