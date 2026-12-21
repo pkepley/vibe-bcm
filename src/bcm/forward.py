@@ -716,6 +716,289 @@ class WaveSolverForwardAdapter:
         """Compute ``u1^T M_Omega u2`` using the underlying ``WaveSolver`` mass matrix."""
         return float(self.solver.mass_inner_product(u1, u2))
 
+    def solve_interior_source(
+        self,
+        times: np.ndarray,
+        *,
+        g_t: Callable[[float], float] | None = None,
+        s_x: Callable[[np.ndarray], np.ndarray] | np.ndarray | None = None,
+        F_fn: Callable[[float, np.ndarray], np.ndarray] | None = None,
+        rhs_nodal_fn: Callable[[float], np.ndarray] | None = None,
+        C: sp.spmatrix | None = None,
+        E_collar: sp.spmatrix | None = None,
+        support_end: float | None = None,
+        time_resampling: str = "auto",
+        return_final_u: bool = True,
+    ) -> InteriorSourceResult:
+        """Solve the homogeneous-Neumann wave equation driven by an interior source ``F(t, x)``.
+
+        Solves ``d_t^2 w - A w = F`` with ``N w|_{dM} = 0`` and zero initial data, reusing the
+        pre-assembled ``(M, K)`` operators and time stepper of ``self.solver`` in a
+        ``pde_form``-agnostic way (``f_int(t) = M F_nodal(t)`` carries ``dV(x)`` automatically).
+
+        Specify exactly one of:
+        - Separable fast path: ``(g_t, s_x)`` where ``F(t, x) = g_t(t) * s_x(x)`` (precomputes
+          ``b_s = M s_nodal`` once before the time loop).
+        - Non-separable callable: ``F_fn(t, x) -> np.ndarray`` (DOLFINx ``(3, M) -> (M,)``).
+        - Pre-nodalized callable: ``rhs_nodal_fn(t) -> np.ndarray`` returning ``F_nodal(t)``.
+        """
+        from dolfinx import fem
+        from petsc4py import PETSc
+
+        if self.bc_type != "neumann":
+            raise RuntimeError(
+                f"solve_interior_source requires bc_type='neumann', got {self.bc_type!r}."
+            )
+        if time_resampling not in ("auto", "exact_substeps", "cubic_spline"):
+            raise ValueError(
+                f"Unsupported time_resampling {time_resampling!r}; "
+                f"expected 'auto', 'exact_substeps', or 'cubic_spline'."
+            )
+
+        has_sep = (g_t is not None) or (s_x is not None)
+        if has_sep and (g_t is None or s_x is None):
+            raise ValueError("Separable interior source requires both g_t and s_x.")
+        n_modes = int(has_sep) + int(F_fn is not None) + int(rhs_nodal_fn is not None)
+        if n_modes != 1:
+            raise ValueError(
+                "Specify exactly one of (g_t, s_x), F_fn, or rhs_nodal_fn."
+            )
+
+        t_arr = np.asarray(times, dtype=np.float64).reshape(-1)
+        if t_arr.size < 2 or abs(float(t_arr[0])) > 1e-14 or np.any(np.diff(t_arr) <= 0.0):
+            raise ValueError(
+                "times must be a strictly increasing 1D array of length >= 2 starting at 0.0."
+            )
+        diffs = np.diff(t_arr)
+        dt_out = float(diffs[0])
+        is_uniform = bool(np.allclose(diffs, dt_out, rtol=1e-9, atol=1e-12))
+
+        V = self.solver.V
+        n_owned = int(V.dofmap.index_map.size_local * V.dofmap.index_map_bs)
+        is_mpi = self._is_parallel_comm
+        t_cut = float(support_end) if support_end is not None else None
+
+        if has_sep:
+            assert g_t is not None and s_x is not None
+            if callable(s_x):
+                s_fn = fem.Function(V)
+                s_fn.interpolate(s_x)
+                s_nodal = np.asarray(s_fn.x.array[:n_owned], dtype=np.float64).copy()
+            else:
+                s_nodal = np.asarray(s_x, dtype=np.float64).reshape(-1)
+                if s_nodal.size != n_owned:
+                    raise ValueError(
+                        f"Expected s_x nodal vector of length {n_owned}, got {s_nodal.size}."
+                    )
+            b_s = self.solver.apply_mass_vector(s_nodal)
+            nz_idx = np.flatnonzero(b_s)
+            nz_vals = b_s[nz_idx]
+
+            def _rhs_fn(t_val: float, out_vec: Any) -> bool:
+                if t_val < 0.0 or (t_cut is not None and t_val >= t_cut):
+                    return False
+                scale = float(g_t(t_val))
+                if scale == 0.0 or nz_idx.size == 0:
+                    return False
+                with out_vec.localForm() as loc:
+                    loc.set(0.0)
+                    loc.array[nz_idx] = scale * nz_vals
+                if is_mpi:
+                    out_vec.ghostUpdate(
+                        addv=PETSc.InsertMode.INSERT, mode=PETSc.ScatterMode.FORWARD
+                    )
+                return True
+        elif F_fn is not None:
+            f_tmp = fem.Function(V)
+
+            def _rhs_fn(t_val: float, out_vec: Any) -> bool:
+                if t_val < 0.0 or (t_cut is not None and t_val >= t_cut):
+                    return False
+                f_tmp.interpolate(lambda x: F_fn(t_val, x))
+                f_nodal = np.asarray(f_tmp.x.array[:n_owned], dtype=np.float64)
+                if not np.any(f_nodal):
+                    return False
+                load = self.solver.apply_mass_vector(f_nodal)
+                with out_vec.localForm() as loc:
+                    loc.array[:n_owned] = load
+                if is_mpi:
+                    out_vec.ghostUpdate(
+                        addv=PETSc.InsertMode.INSERT, mode=PETSc.ScatterMode.FORWARD
+                    )
+                return True
+        else:
+            assert rhs_nodal_fn is not None
+
+            def _rhs_fn(t_val: float, out_vec: Any) -> bool:
+                if t_val < 0.0 or (t_cut is not None and t_val >= t_cut):
+                    return False
+                f_nodal = np.asarray(rhs_nodal_fn(t_val), dtype=np.float64).reshape(-1)
+                if f_nodal.size != n_owned:
+                    raise ValueError(
+                        f"rhs_nodal_fn returned length {f_nodal.size}, expected {n_owned}."
+                    )
+                if not np.any(f_nodal):
+                    return False
+                load = self.solver.apply_mass_vector(f_nodal)
+                with out_vec.localForm() as loc:
+                    loc.array[:n_owned] = load
+                if is_mpi:
+                    out_vec.ghostUpdate(
+                        addv=PETSc.InsertMode.INSERT, mode=PETSc.ScatterMode.FORWARD
+                    )
+                return True
+
+        C_csr = C.tocsr() if C is not None else None
+        E_csr = E_collar.tocsr() if E_collar is not None else None
+
+        dt_fem = float(self.solver.time_config.dt)
+        exact_sub: int | None = None
+        if is_uniform:
+            ratio = dt_out / dt_fem
+            cand = round(ratio)
+            if cand >= 1 and abs(cand * dt_fem - dt_out) <= 1e-9 * dt_out:
+                exact_sub = int(cand)
+
+        if time_resampling == "exact_substeps" and exact_sub is None:
+            raise ValueError(
+                f"time_resampling='exact_substeps' requires uniform times with dt_out an integer "
+                f"multiple of dt_fem={dt_fem:.6g}."
+            )
+        use_exact = (time_resampling == "exact_substeps") or (
+            time_resampling == "auto" and exact_sub is not None
+        )
+
+        n_out = int(t_arr.size)
+        W_gamma: np.ndarray | None = (
+            np.zeros((int(C_csr.shape[0]), n_out), dtype=np.float64) if C_csr is not None else None
+        )
+        W_collar: np.ndarray | None = (
+            np.zeros((int(E_csr.shape[0]), n_out), dtype=np.float64) if E_csr is not None else None
+        )
+
+        if use_exact:
+            assert exact_sub is not None
+            n_steps = (n_out - 1) * exact_sub
+            recorded = 0
+
+            def _on_rec_exact(rec_idx: int, _t_val: float, u_owned: np.ndarray) -> None:
+                nonlocal recorded
+                if W_gamma is not None and C_csr is not None:
+                    W_gamma[:, rec_idx] = C_csr @ u_owned
+                if W_collar is not None and E_csr is not None:
+                    W_collar[:, rec_idx] = E_csr @ u_owned
+                recorded += 1
+
+            u_final = self.solver.solve_with_rhs_callable(
+                rhs_fn=_rhs_fn,
+                n_steps=n_steps,
+                record_every=exact_sub,
+                on_record=_on_rec_exact,
+                return_final_u=return_final_u,
+                zero_initial_conditions=True,
+            )
+            if recorded != n_out:
+                raise RuntimeError(f"Expected {n_out} recorded snapshots, got {recorded}.")
+        else:
+            t_end_req = float(t_arr[-1])
+            n_steps_sim = max(2, int(math.ceil(t_end_req / dt_fem - 1e-12)))
+            if n_steps_sim * dt_fem < t_end_req - 1e-12:
+                n_steps_sim += 1
+            sim_stride = max(1, int(math.floor(dt_out / (2.0 * dt_fem)))) if is_uniform else 1
+            rem = n_steps_sim % sim_stride
+            if rem != 0:
+                n_steps_sim += sim_stride - rem
+            n_sim_rec = (n_steps_sim // sim_stride) + 1
+            t_sim = np.empty(n_sim_rec, dtype=np.float64)
+            wg_sim = (
+                np.empty((int(C_csr.shape[0]), n_sim_rec), dtype=np.float64)
+                if C_csr is not None
+                else None
+            )
+            wc_sim = (
+                np.empty((int(E_csr.shape[0]), n_sim_rec), dtype=np.float64)
+                if E_csr is not None
+                else None
+            )
+            recorded = 0
+
+            def _on_rec_spline(rec_idx: int, t_val: float, u_owned: np.ndarray) -> None:
+                nonlocal recorded
+                t_sim[rec_idx] = float(t_val)
+                if wg_sim is not None and C_csr is not None:
+                    wg_sim[:, rec_idx] = C_csr @ u_owned
+                if wc_sim is not None and E_csr is not None:
+                    wc_sim[:, rec_idx] = E_csr @ u_owned
+                recorded += 1
+
+            u_final = self.solver.solve_with_rhs_callable(
+                rhs_fn=_rhs_fn,
+                n_steps=n_steps_sim,
+                record_every=sim_stride,
+                on_record=_on_rec_spline,
+                return_final_u=return_final_u,
+                zero_initial_conditions=True,
+            )
+            t_sim = t_sim[:recorded]
+            if wg_sim is not None:
+                wg_sim = wg_sim[:, :recorded]
+                wg_sim[:, 0] = 0.0
+                cs_g = CubicSpline(t_sim, wg_sim, axis=1, bc_type=("clamped", "not-a-knot"))
+                W_gamma = np.asarray(cs_g(t_arr), dtype=np.float64)
+                W_gamma[:, 0] = 0.0
+            if wc_sim is not None:
+                wc_sim = wc_sim[:, :recorded]
+                wc_sim[:, 0] = 0.0
+                cs_c = CubicSpline(t_sim, wc_sim, axis=1, bc_type=("clamped", "not-a-knot"))
+                W_collar = np.asarray(cs_c(t_arr), dtype=np.float64)
+                W_collar[:, 0] = 0.0
+
+        return InteriorSourceResult(
+            times=t_arr.copy(),
+            W_gamma=W_gamma,
+            W_collar=W_collar,
+            u_final=u_final,
+        )
+
+
+@dataclass
+class InteriorSourceResult:
+    """Result of an interior-source forward solve (for Stage 0 / Stage 2 redatuming validation)."""
+
+    times: np.ndarray
+    W_gamma: np.ndarray | None = None
+    W_collar: np.ndarray | None = None
+    u_final: np.ndarray | None = None
+
+
+def solve_interior_source(
+    adapter: WaveSolverForwardAdapter,
+    times: np.ndarray,
+    *,
+    g_t: Callable[[float], float] | None = None,
+    s_x: Callable[[np.ndarray], np.ndarray] | np.ndarray | None = None,
+    F_fn: Callable[[float, np.ndarray], np.ndarray] | None = None,
+    rhs_nodal_fn: Callable[[float], np.ndarray] | None = None,
+    C: sp.spmatrix | None = None,
+    E_collar: sp.spmatrix | None = None,
+    support_end: float | None = None,
+    time_resampling: str = "auto",
+    return_final_u: bool = True,
+) -> InteriorSourceResult:
+    """Module-level convenience wrapper around ``WaveSolverForwardAdapter.solve_interior_source``."""
+    return adapter.solve_interior_source(
+        times,
+        g_t=g_t,
+        s_x=s_x,
+        F_fn=F_fn,
+        rhs_nodal_fn=rhs_nodal_fn,
+        C=C,
+        E_collar=E_collar,
+        support_end=support_end,
+        time_resampling=time_resampling,
+        return_final_u=return_final_u,
+    )
+
 
 def _json_default(obj: Any) -> Any:
     if isinstance(obj, np.integer):

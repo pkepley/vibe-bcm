@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import time
+from typing import Any
 
 import numpy as np
 from scipy.fft import irfft, next_fast_len, rfft
 from scipy.sparse.linalg import LinearOperator
 
 from bcm.temporal import (
+    BSplineBasis,
     CubicBSplineBasis,
     RecordingGrid,
     build_blagoveshchenskii_kernels,
@@ -94,6 +96,41 @@ def assemble_connecting_matrix(
         quadrature=quadrature,
         assembly_time=elapsed,
     )
+
+
+def assemble_subhorizon_connecting_matrix(
+    dataset: Any,
+    T_sub: float,
+    *,
+    right_unclamped: int | None = None,
+    quadrature: str = "simpson",
+) -> tuple[ConnectingMatrixResult, BSplineBasis, RecordingGrid]:
+    """Assemble the connecting matrix ``K_tilde^{T_sub}`` directly from the ``[0, 2 * T_sub]`` slice of a ``[0, 2T]`` ``TraceDataset``.
+
+    Avoids running a second full-domain forward simulation when assembling sub-horizon
+    operators such as ``K_tilde^{T/2}`` for exact redatuming Step 2.
+    """
+    tau = float(T_sub)
+    if tau <= 0.0 or tau > float(dataset.T) + 1e-12:
+        raise ValueError(
+            f"Require 0 < T_sub <= dataset.T ({dataset.T}), got T_sub={T_sub}."
+        )
+    ru = int(dataset.right_unclamped) if right_unclamped is None else int(right_unclamped)
+    basis_sub = BSplineBasis.from_dt_s(
+        T=tau,
+        dt_s=float(dataset.dt_s),
+        degree=int(dataset.spline_degree),
+        right_unclamped=ru,
+    )
+    grid_sub = basis_sub.recording_grid(substeps_per_spline=int(dataset.substeps_per_spline))
+    if grid_sub.n_tr > int(dataset.D.shape[2]):
+        raise ValueError(
+            f"Sub-horizon grid requires {grid_sub.n_tr} recording samples, "
+            f"but dataset.D only has {dataset.D.shape[2]}."
+        )
+    D_sub = np.asarray(dataset.D[:, :, : grid_sub.n_tr], dtype=np.float64)
+    conn_sub = assemble_connecting_matrix(D_sub, basis_sub, grid_sub, quadrature=quadrature)
+    return conn_sub, basis_sub, grid_sub
 
 
 class ConnectingLinearOperator(LinearOperator):

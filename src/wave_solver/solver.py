@@ -191,6 +191,8 @@ class WaveSolver:
         self._u_tilde: PETSc.Vec | None = None
         self._v_tilde: PETSc.Vec | None = None
         self._work: PETSc.Vec | None = None
+        self._mass_in: PETSc.Vec | None = None
+        self._mass_out: PETSc.Vec | None = None
         self._rk_u0: PETSc.Vec | None = None
         self._rk_v0: PETSc.Vec | None = None
         self._rk_kv: PETSc.Vec | None = None
@@ -686,6 +688,8 @@ class WaveSolver:
         self._u_tilde = fem_petsc.create_vector(self.V)
         self._v_tilde = fem_petsc.create_vector(self.V)
         self._work = fem_petsc.create_vector(self.V)
+        self._mass_in = fem_petsc.create_vector(self.V)
+        self._mass_out = fem_petsc.create_vector(self.V)
         if tc.method == "rk4":
             self._rk_u0 = fem_petsc.create_vector(self.V)
             self._rk_v0 = fem_petsc.create_vector(self.V)
@@ -745,6 +749,30 @@ class WaveSolver:
         potential = 0.5 * float(u_v.dot(self._work).real)
 
         return kinetic + potential
+
+    def apply_mass_vector(self, u_owned: np.ndarray) -> np.ndarray:
+        """Compute owned entries of ``M u`` (consistent or lumped, matching ``problem.pde_form``).
+
+        Safe to call inside ``rhs_fn`` callbacks during ``solve_with_rhs_callable`` (uses dedicated
+        scratch vectors that do not alias time-stepping predictor/residual buffers).
+        """
+        if not self._assembled:
+            raise RuntimeError("WaveSolver must be assembled before calling apply_mass_vector().")
+
+        assert self._mass_in is not None and self._mass_out is not None
+        n_owned = self.V.dofmap.index_map.size_local * self.V.dofmap.index_map_bs
+        arr = np.asarray(u_owned, dtype=np.float64).reshape(-1)
+        if arr.shape[0] != n_owned:
+            raise ValueError(
+                f"Expected owned DOF vector of length {n_owned}, got {arr.shape[0]}."
+            )
+
+        with self._mass_in.localForm() as loc:
+            loc.array[:n_owned] = arr
+        self._mass_in.ghostUpdate(addv=PETSc.InsertMode.INSERT, mode=PETSc.ScatterMode.FORWARD)
+        self._apply_M(self._mass_in, self._mass_out)
+        with self._mass_out.localForm() as loc:
+            return np.asarray(loc.array[:n_owned], dtype=np.float64).copy()
 
     def mass_inner_product(self, u1: np.ndarray, u2: np.ndarray) -> float:
         """Compute the discrete mass inner product ``u1^T M u2`` for owned DOF arrays."""
@@ -1213,6 +1241,8 @@ class WaveSolver:
         _destroy_petsc(self._u_tilde)
         _destroy_petsc(self._v_tilde)
         _destroy_petsc(self._work)
+        _destroy_petsc(self._mass_in)
+        _destroy_petsc(self._mass_out)
         _destroy_petsc(self._rk_u0)
         _destroy_petsc(self._rk_v0)
         _destroy_petsc(self._rk_kv)
@@ -1235,6 +1265,8 @@ class WaveSolver:
         self._u_tilde = None
         self._v_tilde = None
         self._work = None
+        self._mass_in = None
+        self._mass_out = None
         self._rk_u0 = None
         self._rk_v0 = None
         self._rk_kv = None
