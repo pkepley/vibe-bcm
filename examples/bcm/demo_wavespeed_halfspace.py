@@ -313,6 +313,12 @@ def main() -> None:
         help="Temporal cardinal B-spline degree p (3=cubic default, 4=quartic, 5=quintic).",
     )
     parser.add_argument(
+        "--right-unclamped",
+        type=int,
+        default=0,
+        help="Number of right-endpoint splines crossing t=T (0=clamped default; recommended peak-at-T sweet spot is (p+1)//2, i.e. 2 for p=3,4 or 3 for p=5).",
+    )
+    parser.add_argument(
         "--substeps",
         type=int,
         default=None,
@@ -504,6 +510,14 @@ def main() -> None:
             ad_chk.close()
         space = ds.control_basis if (is_disc and ds.control_basis is not None) else sp_chk
 
+    if args.right_unclamped != 0:
+        ds = ds.with_right_unclamped(int(args.right_unclamped))
+        print(
+            f"[Temporal] Re-interpreted traces with right_unclamped={ds.right_unclamped} "
+            f"(N_ts={ds.n_ts}, min_active_tau={ds.basis.min_active_tau:.4f})",
+            flush=True,
+        )
+
     if args.noise_rel > 0.0:
         ds, noise_res = inject_dataset_noise(ds, noise_level_rel=args.noise_rel, seed=args.noise_seed)
         print(f"[Noise] Injected rel={args.noise_rel:.2e} (sigma_D={noise_res.sigma_abs:.3e})", flush=True)
@@ -605,7 +619,7 @@ def main() -> None:
         y_cand = all_xy[in_win]
         y_coords = y_cand[np.argsort(y_cand[:, 0])]
 
-        s_min = max(0.05, ds.basis.support_end_psi0)
+        s_min = max(0.05, ds.basis.min_active_tau)
         n_s_grid = max(16, int(round((0.65 - s_min) / 0.025)) + 1)
         s_grid = np.linspace(s_min, 0.65, n_s_grid)
         h = float(args.h_mult) * ds.dt_s
@@ -658,16 +672,18 @@ def main() -> None:
 
         reg_sfx = "_h1" if args.reg_norm == "h1" else ""
         spl_sfx = "_wspl" if args.robust_spline else ""
+        unc_sfx = f"_u{ds.right_unclamped}" if ds.right_unclamped > 0 else ""
         noise_sfx = "" if args.noise_rel == 0.0 else f"_noise{args.noise_rel:.0e}".replace("-", "m")
-        suffix = f"{bc_suffix}{deg_suffix}{flux_suffix}{reg_sfx}{spl_sfx}{noise_sfx}"
+        suffix = f"{bc_suffix}{deg_suffix}{flux_suffix}{reg_sfx}{spl_sfx}{unc_sfx}{noise_sfx}"
         deg_tag = f", p={ds.spline_degree}" if ds.spline_degree != 3 else ""
+        unc_tag = f", r={ds.right_unclamped}" if ds.right_unclamped > 0 else ""
         flux_tag = f", {flux_mode}" if flux_mode != "variational" else ""
         reg_tag = f", H1(bt={beta_t_eff:.3g},bx={beta_x_eff:.3g})" if args.reg_norm == "h1" else ""
         spl_tag = ", w-spline" if args.robust_spline else ""
         title_tag = (
-            f"{bc_type}{deg_tag}{flux_tag}{reg_tag}{spl_tag}, {args.distance_mode}, noise={args.noise_rel:.0e}"
+            f"{bc_type}{deg_tag}{unc_tag}{flux_tag}{reg_tag}{spl_tag}, {args.distance_mode}, noise={args.noise_rel:.0e}"
             if args.noise_rel > 0
-            else f"{bc_type}{deg_tag}{flux_tag}{reg_tag}{spl_tag}, {args.distance_mode}, clean"
+            else f"{bc_type}{deg_tag}{unc_tag}{flux_tag}{reg_tag}{spl_tag}, {args.distance_mode}, clean"
         )
         _plot_halfspace_results(args.output_dir, suffix, ct, ws, phi_exact, before_cut, c_fn, title_tag)
         print(f"[Saved] Plots written to {args.output_dir}/wavespeed_halfspace_*{suffix}.png", flush=True)

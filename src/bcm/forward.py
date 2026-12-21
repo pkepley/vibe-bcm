@@ -672,6 +672,11 @@ class WaveSolverForwardAdapter:
                 zero_initial_conditions=True,
             )
             assert u_T is not None
+            # For right-unclamped splines where f(T) != 0, reconstruct the physical boundary lift u_B(T)
+            idx0_T, vals0_T = basis.eval_active(basis.T)
+            if idx0_T.size > 0:
+                u_T = u_T.copy()
+                u_T[blk.boundary_dofs] = P_csr @ (vals0_T @ F_mat[idx0_T, :])
             return u_T
 
         if C is None:
@@ -751,6 +756,7 @@ class TraceDataset:
     b_x_coords: np.ndarray | None = None
     d_normal: np.ndarray | None = None
     spline_degree: int = 3
+    right_unclamped: int = 0
 
     @property
     def n_xs(self) -> int:
@@ -762,11 +768,35 @@ class TraceDataset:
 
     @property
     def basis(self) -> CubicBSplineBasis:
-        return CubicBSplineBasis(T=self.T, n_ts=self.n_ts, degree=int(self.spline_degree))
+        return CubicBSplineBasis(
+            T=self.T,
+            n_ts=self.n_ts,
+            degree=int(self.spline_degree),
+            right_unclamped=int(self.right_unclamped),
+        )
 
     @property
     def grid(self) -> RecordingGrid:
         return self.basis.recording_grid(substeps_per_spline=self.substeps_per_spline)
+
+    def with_right_unclamped(self, right_unclamped: int) -> TraceDataset:
+        """Return a shallow view re-interpreting the ``[0, 2T]`` traces with ``right_unclamped`` splines crossing ``t = T``."""
+        from dataclasses import replace
+
+        new_basis = CubicBSplineBasis.from_dt_s(
+            self.T,
+            self.dt_s,
+            degree=int(self.spline_degree),
+            right_unclamped=int(right_unclamped),
+        )
+        meta = dict(self.metadata)
+        meta["right_unclamped"] = int(new_basis.right_unclamped)
+        return replace(
+            self,
+            n_ts=int(new_basis.n_ts),
+            right_unclamped=int(new_basis.right_unclamped),
+            metadata=meta,
+        )
 
     def save(self, path: str | Path, compression: str | None = "lzf") -> Path:
         """Save dataset to HDF5 (``.h5``/``.hdf5``, primary) or NumPy ``.npz``."""
@@ -801,6 +831,7 @@ class TraceDataset:
                 "pde_form": np.array(str(self.pde_form)),
                 "bc_type": np.array(str(self.bc_type)),
                 "spline_degree": np.int64(self.spline_degree),
+                "right_unclamped": np.int64(self.right_unclamped),
             }
             if self.U_rec is not None:
                 payload["U_rec"] = np.asarray(self.U_rec, dtype=np.float64)
@@ -907,6 +938,7 @@ class TraceDataset:
                 hf.attrs["pde_form"] = str(self.pde_form)
                 hf.attrs["bc_type"] = str(self.bc_type)
                 hf.attrs["spline_degree"] = int(self.spline_degree)
+                hf.attrs["right_unclamped"] = int(self.right_unclamped)
                 hf.attrs["metadata_json"] = meta_json
                 if basis_json:
                     hf.attrs["control_basis_json"] = basis_json
@@ -974,6 +1006,11 @@ class TraceDataset:
                     if "spline_degree" in data
                     else int(meta.get("spline_degree", 3))
                 )
+                right_unclamped = (
+                    int(data["right_unclamped"])
+                    if "right_unclamped" in data
+                    else int(meta.get("right_unclamped", 0))
+                )
                 return cls(
                     D=np.asarray(data["D"], dtype=np.float64),
                     T=float(data["T"]),
@@ -998,6 +1035,7 @@ class TraceDataset:
                     b_x_coords=b_x_coords,
                     d_normal=d_normal,
                     spline_degree=spline_degree,
+                    right_unclamped=right_unclamped,
                 )
 
         if suffix in (".h5", ".hdf5"):
@@ -1048,6 +1086,9 @@ class TraceDataset:
                 pde_form = str(hf.attrs.get("pde_form", meta.get("pde_form", "divergence")))
                 bc_type_h5: Any = str(hf.attrs.get("bc_type", meta.get("bc_type", "neumann")))
                 spline_degree_h5 = int(hf.attrs.get("spline_degree", meta.get("spline_degree", 3)))
+                right_unclamped_h5 = int(
+                    hf.attrs.get("right_unclamped", meta.get("right_unclamped", 0))
+                )
                 return cls(
                     D=D,
                     T=float(hf.attrs["T"]),
@@ -1072,6 +1113,7 @@ class TraceDataset:
                     b_x_coords=b_x_coords,
                     d_normal=d_normal,
                     spline_degree=spline_degree_h5,
+                    right_unclamped=right_unclamped_h5,
                 )
 
         raise ValueError(f"Unsupported archive suffix {suffix!r}; use '.h5', '.hdf5', or '.npz'.")
@@ -2004,6 +2046,7 @@ def record_response_tensor(
         "n_xs": int(D.shape[0]),
         "n_ts": int(basis.n_ts),
         "spline_degree": int(basis.degree),
+        "right_unclamped": int(basis.right_unclamped),
         "T": float(basis.T),
         "dt_s": float(basis.dt_s),
         "dt_r": float(grid.dt_r),
@@ -2016,6 +2059,7 @@ def record_response_tensor(
             "n_fem": int(n_fem),
             "n_tr": int(grid.n_tr),
             "spline_degree": int(basis.degree),
+            "right_unclamped": int(basis.right_unclamped),
             "n_workers": int(n_workers),
             "record_wall_time": float(elapsed),
             "max_projection_distance": float(max_proj_dist),
@@ -2051,6 +2095,7 @@ def record_response_tensor(
         b_x_coords=b_x_coords_val,
         d_normal=d_normal_val,
         spline_degree=int(basis.degree),
+        right_unclamped=int(basis.right_unclamped),
     )
     if archive_path is not None:
         dataset.save(archive_path, compression=compression)

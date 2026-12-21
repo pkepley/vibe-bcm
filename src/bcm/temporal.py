@@ -444,8 +444,17 @@ class BSplineBasis:
     """Uniformly shifted cardinal B-spline control basis of degree ``p`` on ``[0, T]``.
 
     Defines ``n_ts`` basis functions ``psi_i(t) = B_p((t - t_i) / dt_s)`` with
-    ``t_i = i * dt_s`` and ``dt_s = T / (n_ts + p)`` so every basis function satisfies
-    ``supp(psi_i) = [t_i, t_i + (p + 1) * dt_s] subset [0, T]`` and lies in ``H_0^p(0, T)``.
+    ``t_i = i * dt_s`` and ``dt_s = T / n_intervals``, where
+    ``n_intervals = n_ts + degree - right_unclamped``.
+
+    - When ``right_unclamped == 0`` (default), every basis function satisfies
+      ``supp(psi_i) = [t_i, t_i + (p + 1) * dt_s] subset [0, T]`` and lies in ``H_0^p(0, T)``.
+    - When ``0 < right_unclamped <= degree``, the last ``right_unclamped`` splines cross ``t = T``
+      and ramp smoothly to zero on ``(T, T + right_unclamped * dt_s] subset (T, 2T]``, while all
+      splines still vanish smoothly at ``t = 0`` (quiescent initial data). At
+      ``right_unclamped == degree``, the basis forms an exact partition of unity right up to
+      ``t = T`` (eliminating the ``t = T`` boundary-layer standoff in D-to-N volume recovery and
+      enabling shallow wave caps down to ``tau = dt_s``).
 
     Defaults to ``degree=3`` (cubic, ``C^2``, piecewise-linear ``psi_0''``); setting
     ``degree=4`` (quartic, ``C^3``, ``C^1`` ``psi_0''``) or ``degree=5`` (quintic, ``C^4``,
@@ -456,18 +465,37 @@ class BSplineBasis:
     T: float
     n_ts: int
     degree: int = 3
+    right_unclamped: int = 0
 
     def __post_init__(self) -> None:
         if self.T <= 0.0:
             raise ValueError(f"T must be strictly positive, got {self.T}")
         if self.n_ts < 1:
             raise ValueError(f"n_ts must be >= 1, got {self.n_ts}")
-        _validate_spline_degree(self.degree)
+        p = _validate_spline_degree(self.degree)
+        r = int(self.right_unclamped)
+        if r < 0 or r > p:
+            raise ValueError(
+                f"right_unclamped must satisfy 0 <= right_unclamped <= degree ({p}), got {self.right_unclamped}"
+            )
+        n_int = self.n_ts + p - r
+        if n_int < p + 1:
+            raise ValueError(
+                f"Need n_intervals = n_ts + degree - right_unclamped >= {p + 1} so psi_0 fits in [0, T] "
+                f"and ramp-down tails fit in [0, 2T], got {n_int}."
+            )
 
     @classmethod
-    def from_dt_s(cls, T: float, dt_s: float, degree: int = 3) -> BSplineBasis:
+    def from_dt_s(
+        cls, T: float, dt_s: float, degree: int = 3, right_unclamped: int = 0
+    ) -> BSplineBasis:
         """Construct from knot spacing ``dt_s`` (must divide ``T`` with ``T / dt_s >= degree + 1``)."""
         p = _validate_spline_degree(degree)
+        r = int(right_unclamped)
+        if r < 0 or r > p:
+            raise ValueError(
+                f"right_unclamped must satisfy 0 <= right_unclamped <= degree ({p}), got {right_unclamped}"
+            )
         if dt_s <= 0.0:
             raise ValueError(f"dt_s must be positive, got {dt_s}")
         ratio = T / dt_s
@@ -480,15 +508,15 @@ class BSplineBasis:
             raise ValueError(
                 f"Need T / dt_s >= {p + 1} for at least one degree-{p} spline, got {n_intervals}."
             )
-        return cls(T=float(T), n_ts=int(n_intervals - p), degree=p)
+        return cls(T=float(T), n_ts=int(n_intervals - p + r), degree=p, right_unclamped=r)
 
     @property
     def dt_s(self) -> float:
-        return self.T / float(self.n_ts + self.degree)
+        return self.T / float(self.n_intervals)
 
     @property
     def n_intervals(self) -> int:
-        return self.n_ts + self.degree
+        return self.n_ts + self.degree - self.right_unclamped
 
     @property
     def knots(self) -> np.ndarray:
@@ -499,6 +527,11 @@ class BSplineBasis:
     def support_end_psi0(self) -> float:
         """End of compact support ``(degree + 1) * dt_s`` of the reference spline ``psi_0``."""
         return float(self.degree + 1) * self.dt_s
+
+    @property
+    def min_active_tau(self) -> float:
+        """Minimum support duration ``(degree + 1 - right_unclamped) * dt_s`` activating >= 1 spline."""
+        return float(self.degree + 1 - self.right_unclamped) * self.dt_s
 
     @property
     def pulse_center(self) -> float:
@@ -575,7 +608,7 @@ class BSplineBasis:
         )
 
     def gram_matrix(self) -> sp.csc_matrix:
-        """Assemble the exact sparse ``(2p + 1)``-diagonal symmetric temporal Gram matrix ``G_t``."""
+        """Assemble the exact sparse ``(2p + 1)``-diagonal symmetric SPD temporal Gram matrix ``G_t`` on ``[0, T]``."""
         n = self.n_ts
         dt_s = self.dt_s
         gram_diags = cardinal_bspline_gram_diags(self.degree)
@@ -590,14 +623,40 @@ class BSplineBasis:
             if d > 0:
                 diags.append(entry)
                 offsets.append(-d)
-        return sp.diags(diags, offsets=offsets, shape=(n, n), format="csc", dtype=np.float64)
+        G_mat = sp.diags(diags, offsets=offsets, shape=(n, n), format="lil", dtype=np.float64)
+        if self.right_unclamped > 0:
+            # Only the bottom-right r x r block (splines crossing t = T) is truncated at T.
+            # On each unit knot subinterval [k, k+1], B_p(xi-i) B_p(xi-m) has degree 2p,
+            # so (p + 1)-point Gauss-Legendre integrates it exactly to machine precision.
+            r = self.right_unclamped
+            i_start = n - r
+            n_int = self.n_intervals
+            xq, wq = np.polynomial.legendre.leggauss(self.degree + 1)
+            uq = 0.5 * (xq + 1.0)
+            wq = 0.5 * wq
+            for i in range(i_start, n):
+                for m in range(i, n):
+                    acc = 0.0
+                    for k in range(m, n_int):
+                        bi = np.asarray(
+                            eval_cardinal_bspline((k - i) + uq, degree=self.degree), dtype=np.float64
+                        )
+                        bm = np.asarray(
+                            eval_cardinal_bspline((k - m) + uq, degree=self.degree), dtype=np.float64
+                        )
+                        acc += float(np.dot(wq, bi * bm))
+                    val_im = acc * dt_s
+                    G_mat[i, m] = val_im
+                    if i != m:
+                        G_mat[m, i] = val_im
+        return G_mat.tocsc()
 
     def stiffness_matrix(self) -> sp.csc_matrix:
-        """Assemble the exact sparse ``(2p + 1)``-diagonal SPD temporal ``H^1`` stiffness matrix ``K_t``.
+        """Assemble the exact sparse ``(2p + 1)``-diagonal SPD temporal ``H^1`` stiffness matrix ``K_t`` on ``[0, T]``.
 
-        Entry ``(i, m)`` equals ``int_0^T psi_i'(t) psi_m'(t) dt = (1 / dt_s) * int_R B_p'(xi) B_p'(xi - |i-m|) dxi``.
-        Because every spline vanishes at ``t = 0`` and ``t = T`` (``H_0^p(0, T)``), ``K_t`` is
-        strictly symmetric positive definite.
+        Entry ``(i, m)`` equals ``int_0^T psi_i'(t) psi_m'(t) dt``. Because every spline vanishes at
+        ``t = 0`` (and the basis is linearly independent on ``[0, T]``), ``K_t`` is strictly SPD
+        for both clamped and right-unclamped bases.
         """
         n = self.n_ts
         inv_dt = 1.0 / self.dt_s
@@ -613,11 +672,57 @@ class BSplineBasis:
             if d > 0:
                 diags.append(entry)
                 offsets.append(-d)
-        return sp.diags(diags, offsets=offsets, shape=(n, n), format="csc", dtype=np.float64)
+        K_mat = sp.diags(diags, offsets=offsets, shape=(n, n), format="lil", dtype=np.float64)
+        if self.right_unclamped > 0:
+            r = self.right_unclamped
+            i_start = n - r
+            n_int = self.n_intervals
+            xq, wq = np.polynomial.legendre.leggauss(self.degree + 1)
+            uq = 0.5 * (xq + 1.0)
+            wq = 0.5 * wq
+            for i in range(i_start, n):
+                for m in range(i, n):
+                    acc = 0.0
+                    for k in range(m, n_int):
+                        di = np.asarray(
+                            eval_cardinal_bspline_d1((k - i) + uq, degree=self.degree), dtype=np.float64
+                        )
+                        dm = np.asarray(
+                            eval_cardinal_bspline_d1((k - m) + uq, degree=self.degree), dtype=np.float64
+                        )
+                        acc += float(np.dot(wq, di * dm))
+                    val_im = acc * inv_dt
+                    K_mat[i, m] = val_im
+                    if i != m:
+                        K_mat[m, i] = val_im
+        return K_mat.tocsc()
 
     def volume_rhs(self) -> np.ndarray:
-        """Exact temporal RHS vector ``int_0^T (T - t) psi_i(t) dt = dt_s * (T - t_i - 0.5*(p+1)*dt_s)``."""
-        return self.dt_s * (self.T - self.knots - self.pulse_center)
+        """Exact temporal RHS vector ``b_t[i] = int_0^T (T - t) psi_i(t) dt``.
+
+        Equals ``dt_s * (T - t_i - 0.5*(p+1)*dt_s)`` for splines supported in ``[0, T]``, and
+        truncates the integral exactly at ``t = T`` for the last ``right_unclamped`` splines.
+        """
+        out = self.dt_s * (self.T - self.knots - self.pulse_center)
+        if self.right_unclamped > 0:
+            r = self.right_unclamped
+            n = self.n_ts
+            i_start = n - r
+            n_int = self.n_intervals
+            dt2 = self.dt_s * self.dt_s
+            xq, wq = np.polynomial.legendre.leggauss(self.degree + 1)
+            uq = 0.5 * (xq + 1.0)
+            wq = 0.5 * wq
+            for i in range(i_start, n):
+                acc = 0.0
+                for k in range(i, n_int):
+                    xi_q = float(k) + uq
+                    bi = np.asarray(
+                        eval_cardinal_bspline(xi_q - float(i), degree=self.degree), dtype=np.float64
+                    )
+                    acc += float(np.dot(wq, (float(n_int) - xi_q) * bi))
+                out[i] = acc * dt2
+        return out
 
     def recording_grid(self, substeps_per_spline: int = 10) -> RecordingGrid:
         """Create a uniform recording grid on ``[0, 2T]`` with ``dt_r = dt_s / substeps_per_spline``."""
@@ -706,10 +811,21 @@ def build_blagoveshchenskii_kernels(
     w_2T = quadrature_weights(grid.n_tr, grid.dt_r, rule=quadrature)
     Psi = psi_raw * w_2T.reshape(1, -1)
 
-    # Term 2 kernel on [0, T]: 0.5 * int_t^T psi_i(s) ds = 0.5 * dt_s * (1 - I_p((t - t_i)/dt_s))
+    # Term 2 kernel on [0, T]: 0.5 * int_t^{2T - t} psi_i(s) ds
+    #   = 0.5 * dt_s * (I_p((2T - t - t_i)/dt_s) - I_p((t - t_i)/dt_s))
+    # Reduces identically to 1.0 - I_p((t - t_i)/dt_s) when supp(psi_i) subset [0, T].
     t_T = grid.times_T.reshape(1, -1)
+    if basis.right_unclamped == 0:
+        upper_term: float | np.ndarray = 1.0
+    else:
+        upper_term = np.asarray(
+            eval_cardinal_bspline_antiderivative(
+                (2.0 * basis.T - t_T - t_i) / dt_s, degree=basis.degree
+            ),
+            dtype=np.float64,
+        )
     phi_raw = 0.5 * dt_s * (
-        1.0
+        upper_term
         - np.asarray(
             eval_cardinal_bspline_antiderivative((t_T - t_i) / dt_s, degree=basis.degree),
             dtype=np.float64,

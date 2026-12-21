@@ -214,11 +214,45 @@ All candidate improvements below remain **100% blind / boundary-only** in the in
 | Half-space `p = 5`, clean (`0`) | **`2.22e-3`** | `9.27e-3` / `8.7e-5` | **`0.0309`** | **`0.0632`** (**`5.95%`**) | **`0.0565`** | **`0`** |
 | Half-space `p = 5`, `1e-3` (60 dB) | — | `9.88e-3` / `1.4e-4` | **`0.0341`** | **`0.0635`** (**`5.98%`**) | **`0.0579`** | **`0`** |
 
-### Investigation 4 — Unclamped $t = T$ Temporal Spline *(Closes the ~3% Dirichlet volume boundary layer)*
-- **Motivation:** Clamping $\psi_m(T) = 0$ enforces $u^f(T)|_\Gamma = 0$, introducing the implementation-level $\sim 1\text{–}2\,\Delta t_s$ standoff against $\Gamma$ documented in Section 2.3 (causing the ~3% full-disk volume deficit and weakening very shallow $s \lesssim 2\Delta t_s$ wave caps).
-- **Proposed formulation:** Append right-unclamped splines nonzero at $t = T$ (while keeping $\psi(0) = \psi'(0) = 0$ for causal zero initial data), allowing $u^f(T)|_\Gamma \approx 1$ on $\Gamma$.
-- **Critical caveat ($\operatorname{supp}(f) \subset [0, T]$ constraint):** If the experiment strictly forbids driving the boundary after $t = T$ ($f \equiv 0$ on $(T, 2T]$), then **unclamping at $t = T$ is not valid for D-to-N**: dropping discontinuously from $f(T) \neq 0$ to $0$ at $t = T^+$ produces a singular $\delta'(t - T)$ spike in the Neumann reaction $\Lambda_{\text{D2N}} f$ (unlike N-to-D, where a step drop in Neumann flux is well-posed in $L^2$). Unclamping at $t = T$ is only valid when the $[0, 2T]$ boundary map may be probed with a smooth ramp-down on $(T, T + \delta) \subset (T, 2T]$ (relying on causality so $u^{\tilde{f}}(T)$ still depends only on $\tilde{f}|_{[0, T]}$, and extending Term 2 of Blagoveshchenskii in `connecting.py` to integrate $t \in (T, 2T - s]$). Under strict $\operatorname{supp}(f) \subset [0, T]$ driving, the $t = T$ Dirichlet boundary layer is inherent to smooth Dirichlet controls and simply shrinks as $O(\Delta t_s)$ under temporal refinement.
-- **Expected payoff (when $(T, 2T]$ smooth ramp-down is permitted):** Eliminates the ~3% plateau in full-domain D-to-N volume recovery and sharpens shallow wave caps near $\Gamma$.
+### Investigation 4 — Right-Unclamped $t = T$ Temporal B-Splines *(Completed & Benchmarked)*
+- **Motivation & validity under $[0, 2T]$ data collection:** Clamping $\psi_m(T) = 0$ enforces $u^f(T)|_\Gamma = 0$, introducing the implementation-level $\sim 1\text{–}2\,\Delta t_s$ standoff against $\Gamma$ documented in Section 2.3 (causing the ~3–4% full-disk volume deficit and raising the shallow depth floor to $(p+1)\Delta t_s$ for higher-order splines). While discontinuously dropping $f(T^+) = 0$ would produce a singular $\delta'(t-T)$ spike in $\Lambda_{\text{D2N}} f$, **smoothly ramping the last $r$ splines down on $(T, T + r\Delta t_s] \subset (T, 2T]$** is completely smooth and valid whenever the $[0, 2T]$ boundary map is collected — in fact, it requires **zero forward re-recording** because the $[0, 2T]$ response tensor $D$ of $\psi_0$ already contains the smooth ramp-down tail!
+- **Implemented formulation ([src/bcm/temporal.py](../src/bcm/temporal.py), [src/bcm/forward.py](../src/bcm/forward.py), [tests/test_unclamped_splines.py](../tests/test_unclamped_splines.py)):**
+  - Added `right_unclamped: int = 0` (`0 <= r <= degree`, default `0`) to `BSplineBasis` (`n_intervals = n_ts + degree - right_unclamped`, `min_active_tau = (degree + 1 - right_unclamped) * dt_s`), leaving all splines strictly clamped at $t = 0$ (quiescent initial data).
+  - Truncated the bottom-right $r \times r$ block of `gram_matrix()`, `stiffness_matrix()`, and the last $r$ entries of `volume_rhs()` exactly at $t = T$ via $(p+1)$-point Gauss–Legendre quadrature per active knot subinterval (exact to machine precision, verified vs `scipy.integrate.quad` to `< 1e-12`).
+  - Generalized Term 2 of `build_blagoveshchenskii_kernels` from $1 - I_p((t - t_i)/\Delta t_s)$ to the exact characteristic-triangle formula $\Phi_i(t) = \frac{1}{2}\int_t^{2T-t} \psi_i(s)\,ds = \frac{1}{2}\Delta t_s [I_p((2T - t - t_i)/\Delta t_s) - I_p((t - t_i)/\Delta t_s)]$ (bit-for-bit identical for clamped splines, exact when $\operatorname{supp}(\psi_i)$ extends into $(T, 2T]$).
+  - Updated `WaveSolverForwardAdapter.run_control_to_T` to restore the nonzero physical boundary lift $u_B(T) = P_{\text{dir}} f(T)$ when $f(T) \neq 0$, added `TraceDataset.with_right_unclamped(r)` + HDF5/NPZ persistence, and wired `--right-unclamped` (with `s_min = max(0.05, ds.basis.min_active_tau)`) into both wavespeed demos.
+- **Stage 0 & full-disk D-to-N volume closure ([tests/test_unclamped_splines.py](../tests/test_unclamped_splines.py)):**
+  - **Stage 0 with $f(T) = 1 \neq 0$ (curved $P_2$ disk, $p = 3$):** Blagoveshchenskii mismatch `2.86e-6`, all harmonic functionals (`1, x1, x2`) `< 5e-4`.
+  - **Full-disk volume recovery ($\tau = 1.2$, exact $\pi$):**
+    - Test disk (`p = 3`, `alpha = 1e-4`): clamped `3.867%` deficit $\to$ **`0.009%`** (`r = 2`, $L^2$) — a **430×** reduction!
+    - Cached [bcm_disk_discrete_dton_traces.h5](../outputs/bcm_disk_discrete_dton_traces.h5) (`p = 3`, zero re-recording): clamped `-2.865%` $\to$ **`-0.212%`** (`r = 2`, **13.5×** reduction, identical `spd_floor = 4.43e-4`).
+- **The Peak-at-$T$ sweet spot ($r = \lfloor(p + 1)/2\rfloor$) vs. full-unclamping sliver instability ([outputs/temporal_basis_clamping_comparison.png](../outputs/temporal_basis_clamping_comparison.png)):**
+  - Choosing **`r = (p + 1) // 2`** (`r = 2` for $p = 3, 4$; `r = 3` for $p = 5$) places the peak of the final spline right at $t = T$, keeping **50%** of its $L^2$ energy inside $[0, T]$ (`G_last / G_int = 0.50`) — eliminating the clamped standoff zone with **zero conditioning penalty** (analogous to stopping Gaussian basis centers at $t = T$).
+  - By contrast, full unclamping (`r = p`) includes tiny outer slivers whose $L^2(0, T)$ Gram diagonal drops by **120×** (`8.3e-3` for $p = 3$) to **62,500×** (`1.6e-5` for $p = 5$), blowing up `spd_floor` (`4.46e-1` on half-space $p = 5$, `1.18e-2` on 60 dB two-lenses $p = 4$) and degrading noisy recovery.
+- **100% blind wavespeed benchmark on cached refined-boundary 3b `consistent_flux` archives (`--reg-norm h1 --robust-spline`, zero re-recording):**
+
+| Benchmark & Noise | `r` (`beta_t`, `s_min`) | `spd_floor` | Pre-cut $\Phi$ RMSE | $c$ RMSE (Rel.) | Cart RMSE | Folds |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| Half-space `p = 5`, clean (`0`) | `r = 0` (`0`, `0.075`) | `8.74e-5` | `0.0309` | `0.0632` (`5.95%`) | `0.0491` | `0` |
+| **Half-space `p = 5`, clean (`0`)** | **`r = 3` (`0`, `0.075`)** | **`7.69e-5`** | **`0.0270`** | **`0.0511` (`4.80%`)** | **`0.0404`** | **`0`** |
+| **Half-space `p = 5`, clean (`0`)** | **`r = 3` (`0`, `0.050`)** | **`7.69e-5`** | **`0.0268`** | **`0.0539` (`5.09%`)** | **`0.0427`** | **`0`** |
+| Half-space `p = 5`, clean (`0`) | `r = 5` (`dt_s^2`, `0.050`) | `4.46e-1` | `0.0485` | `0.1507` (`14.32%`) | `0.1141` | `0` |
+| Half-space `p = 5`, `1e-3` (60 dB) | `r = 0` (`0`, `0.075`) | `1.45e-4` | `0.0341` | `0.0635` (`5.98%`) | `0.0484` | `0` |
+| **Half-space `p = 5`, `1e-3` (60 dB)** | **`r = 3` (`0`, `0.075`)** | **`1.26e-4`** | **`0.0308`** | **`0.0582` (`5.48%`)** | **`0.0438`** | **`0`** |
+| **Half-space `p = 5`, `1e-3` (60 dB)** | **`r = 3` (`0`, `0.050`)** | **`1.26e-4`** | **`0.0304`** | **`0.0608` (`5.75%`)** | **`0.0460`** | **`0`** |
+| Two-lenses `p = 4`, clean (`0`) | `r = 0` (`0`, `0.050`) | `0.0` | `0.0318` | `0.0796` (`7.42%`) | `0.0980` | `0` |
+| **Two-lenses `p = 4`, clean (`0`)** | **`r = 2` (`0`, `0.050`)** | **`0.0`** | **`0.0304`** | **`0.0780` (`7.27%`)** | **`0.0966`** | **`0`** |
+| Two-lenses `p = 4`, clean (`0`) | `r = 3` (`0`, `0.025`) | `0.0` | `0.0301` | `0.0771` (`7.20%`) | `0.0953` | `0` |
+| Two-lenses `p = 4`, clean (`0`) | `r = 0` (`dt_s^2`, `0.050`) | `0.0` | `0.0315` | **`0.0737` (`6.87%`)** | `0.0929` | `0` |
+| Two-lenses `p = 4`, clean (`0`) | `r = 4` (`dt_s^2`, `0.050`) | `0.0` | **`0.0300`** | `0.0746` (`6.95%`) | **`0.0925`** | `0` |
+| Two-lenses `p = 4`, `1e-3` (60 dB) | `r = 0` (`0`, `0.050`) | `0.0` | `0.0376` | **`0.0897` (`8.36%`)** | **`0.1102`** | **`1`** |
+| Two-lenses `p = 4`, `1e-3` (60 dB) | `r = 2` (`0`, `0.050`) | `0.0` | **`0.0365`** | `0.0910` (`8.48%`) | `0.1111` | `2` |
+| Two-lenses `p = 4`, `1e-3` (60 dB) | `r = 4` (`dt_s^2`, `0.050`) | `1.18e-2` | `0.0405` | `0.0979` (`9.12%`) | `0.1063` | `4` |
+
+- **Takeaways:**
+  - **Half-space (`p = 5`) breakthrough:** Peak-at-$T$ (`r = 3`) breaks **sub-5% (`4.80%`**, Cart `0.0404`, `0` folds) on clean data at matched `s_min = 0.075` (**−19.3%** reduction in `c RMSE`), restores the shallow `s = 0.050` band (`5.09%`, `0` folds), and even at **60 dB noise** (`5.48%` at `0.075` / `5.75%` at `0.050`, lower `spd_floor`) beats **clean clamped `r = 0`** (`5.95%`) on every metric.
+  - **Two-lenses (`p = 4`) & bonus `beta_t` finding:** Peak-at-$T$ (`r = 2`) yields a clean gain (`7.42% -> 7.27%`, `Phi 0.0318 -> 0.0304`, zero conditioning penalty) and `r = 3` pushes down to `s_min = 0.025` (`7.20%`, `0` folds), while at 60 dB `r = 0` and `r = 2` are nearly tied (`8.36%` vs `8.48%`, `Phi` better for `r = 2`). Incidentally, the ablation also showed that adding mild temporal $H^1$ (`beta_t = dt_s^2`) on refined-3b meshes drops clean clamped Two-Lenses all the way to **`6.87%`** while keeping 60 dB flat (`8.37%`, `1` fold).
+  - **Recommended default:** Keep `right_unclamped = 0` as the backwards-compatible library default, and use **`--right-unclamped $(( (p + 1) / 2 ))`** (`2` for $p=3, 4$; `3` for $p=5$) whenever smooth $(T, 2T]$ ramp-down is allowed — especially for full-domain D-to-N volume recovery and higher-order (`p = 5`) shallow wave-cap recovery.
 
 ### Investigation 5 — Inversion & Solver Refinements
 - **5a. Cap-volume weighted & discrepancy-guarded spline differentiation *(Completed & Benchmarked)* ([src/bcm/inversion/wavespeed.py](../src/bcm/inversion/wavespeed.py)):**
