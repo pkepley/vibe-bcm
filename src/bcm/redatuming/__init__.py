@@ -12,6 +12,15 @@ from bcm.redatuming.local_solver import (
     LocalCollarPropagator,
     create_local_rectangle_collar_mesh,
 )
+from bcm.redatuming.moving_receivers import (
+    CollarControlFactor,
+    build_moving_receivers_operator,
+    factor_collar_system,
+    move_receiver_snapshot,
+    project_boundary_source,
+    shift_control_coefficients,
+    solve_collar_control,
+)
 
 __all__ = [
     "CollarGrid",
@@ -20,4 +29,11 @@ __all__ = [
     "exact_linear_depth_distance",
     "LocalCollarPropagator",
     "create_local_rectangle_collar_mesh",
+    "CollarControlFactor",
+    "factor_collar_system",
+    "solve_collar_control",
+    "shift_control_coefficients",
+    "project_boundary_source",
+    "move_receiver_snapshot",
+    "build_moving_receivers_operator",
 ]

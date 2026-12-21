@@ -9,9 +9,9 @@ from mpi4py import MPI
 import numpy as np
 import pytest
 
-from bcm.boundary_basis import GeometricBoundaryBasis, LineSegmentCurve
-from bcm.connecting import assemble_subhorizon_connecting_matrix
-from bcm.control import compute_support_mask
+from bcm.boundary_basis import DiscreteReceiverArray, GeometricBoundaryBasis, LineSegmentCurve
+from bcm.connecting import assemble_connecting_matrix, assemble_subhorizon_connecting_matrix
+from bcm.control import build_spacetime_gram, compute_support_mask
 from bcm.forward import (
     WaveSolverForwardAdapter,
     record_response_tensor,
@@ -21,11 +21,21 @@ from bcm.geometries import AffineGaussianSpeed, create_adapted_rectangle_with_ac
 from bcm.redatuming import (
     LocalCollarPropagator,
     build_collar_grid,
+    build_moving_receivers_operator,
     build_point_eval_matrix,
     create_local_rectangle_collar_mesh,
     exact_linear_depth_distance,
+    factor_collar_system,
+    move_receiver_snapshot,
+    project_boundary_source,
+    shift_control_coefficients,
+    solve_collar_control,
 )
-from bcm.spatial import BoundaryControlSpace, assemble_geometric_source_matrix
+from bcm.spatial import (
+    BoundaryControlSpace,
+    GeometricAcquisitionSpace,
+    assemble_geometric_source_matrix,
+)
 from bcm.temporal import BSplineBasis, quadrature_weights
 from bcm.validation import check_blagoveshchenskii_identity
 from wave_solver.config import SolverConfig, TimeStepperConfig
@@ -398,3 +408,236 @@ def test_interior_source_reciprocity_eq40(pde_form: str) -> None:
         lhs_sel = lhs_all[:, test_js]
         rel_err = np.linalg.norm(lhs_sel - rhs_sel) / np.linalg.norm(lhs_sel)
         assert rel_err < 5e-3, f"Eq. (40) reciprocity error ({pde_form}): {rel_err:.3e}"
+
+
+# ---------------------------------------------------------------------------
+# Stage 1: Moving Receivers (L) — Unit Primitives & Anti-Inverse-Crime Benchmark
+# ---------------------------------------------------------------------------
+
+
+def test_moving_receivers_unit_primitives() -> None:
+    """Verify shift_control_coefficients, factor/solve_collar_control, and project_boundary_source."""
+    # 1. Shifting and right-edge truncation warning
+    F = np.arange(1, 13, dtype=np.float64).reshape(6, 2)
+    shifted = shift_control_coefficients(F, shift_steps=2, n_ts_tau=6, n_intervals_tau=6)
+    assert np.array_equal(shifted[:2], np.zeros((2, 2)))
+    assert np.array_equal(shifted[2:], F[:4])
+
+    with pytest.warns(RuntimeWarning, match="truncated"):
+        shift_control_coefficients(F, shift_steps=2, n_ts_tau=6, n_intervals_tau=9)
+
+    # 2. Batched Cholesky collar solve matches dense direct solve to < 1e-13
+    rng = np.random.default_rng(7)
+    n_full = 20
+    A_tmp = rng.standard_normal((n_full, n_full))
+    K = A_tmp.T @ A_tmp
+    B_tmp = rng.standard_normal((n_full, n_full))
+    G = B_tmp.T @ B_tmp + np.eye(n_full)
+    idx = np.array([2, 5, 7, 11, 14, 15, 19], dtype=np.int64)
+    alpha = 1e-3
+    rhs_batch = rng.standard_normal((n_full, 4))
+
+    fac = factor_collar_system(K, G, idx, alpha)
+    h_batch = solve_collar_control(K, G, idx, rhs_batch, alpha, factor=fac)
+    h_single = solve_collar_control(K, G, idx, rhs_batch[:, 1], alpha, factor=fac)
+    assert np.max(np.abs(h_batch[:, 1] - h_single)) < 1e-14
+
+    A_ref = K[np.ix_(idx, idx)] + alpha * G[np.ix_(idx, idx)]
+    h_ref = np.linalg.solve(A_ref, rhs_batch[idx, :])
+    assert np.max(np.abs(h_batch[idx, :] - h_ref)) < 1e-13
+    inactive = np.setdiff1d(np.arange(n_full), idx)
+    assert np.max(np.abs(h_batch[inactive, :])) == 0.0
+
+    # 3. Separable vs general project_boundary_source agree to < 1e-13
+    basis = BSplineBasis.from_dt_s(T=1.0, dt_s=0.05, degree=3, right_unclamped=3)
+    geom_basis = GeometricBoundaryBasis.uniform(LineSegmentCurve((-1.0, 0.0), (1.0, 0.0)), n_xs=11, degree=1)
+    g_t = lambda t: math.exp(-((t - 0.3) / 0.12) ** 2)
+    s_x = lambda pts: np.exp(-(pts[:, 0] / 0.25) ** 2)
+    c_sep = project_boundary_source(g_t=g_t, s_x=s_x, basis=basis, control_space=geom_basis)
+    c_gen = project_boundary_source(
+        f_fn=lambda t, pts: g_t(t) * s_x(pts), basis=basis, control_space=geom_basis
+    )
+    assert np.max(np.abs(c_sep - c_gen)) < 1e-13
+
+
+@pytest.mark.parametrize("pde_form", ["divergence", "non_divergence"])
+def test_stage1_moving_receivers_bottom_reflection(pde_form: str) -> None:
+    """Stage 1 benchmark (Paper Sec. 4.1 & 4.3): anti-inverse-crime moving receivers with bottom reflection."""
+    c_speed = _linear_depth_speed()
+    T = 2.0
+    dt_s = 0.05
+    N_T = round(T / dt_s)  # 40
+    r = 0.5
+    gamma_x = (-2.0, 2.0)
+    x_bounds_full = (-2.4, 2.4)
+    y_bounds_full = (-1.0, 0.0)
+
+    # Full-domain discrete-receiver acquisition (zero FEM-boundary inverse crime)
+    basis_rec = BSplineBasis.from_dt_s(T=T, dt_s=dt_s, degree=3, right_unclamped=0)
+    grid_rec = basis_rec.recording_grid(substeps_per_spline=4)
+    dt_fem_full = grid_rec.dt_r / 2.0
+
+    curve = LineSegmentCurve((gamma_x[0], 0.0), (gamma_x[1], 0.0))
+    geom_basis = GeometricBoundaryBasis.uniform(curve, n_xs=21, degree=1)
+    receivers = DiscreteReceiverArray.uniform(
+        curve, n_receivers=4 * geom_basis.n_panels, quadrature="gauss_panel"
+    )
+
+    collar = build_collar_grid(
+        r=r,
+        c=c_speed,
+        pde_form=pde_form,  # type: ignore[arg-type]
+        x_coords=np.linspace(-1.2, 1.2, 13),
+        y_coords=np.linspace(-0.50, -0.06, 9),
+        distance_fn=lambda p: exact_linear_depth_distance(p, gamma_x, c0=1.0, slope=1.0),
+    )
+
+    bundle_full = create_adapted_rectangle_with_active_top_2d(
+        x_bounds=x_bounds_full,
+        y_bounds=y_bounds_full,
+        gamma_x=gamma_x,
+        c_func=c_speed,
+        h_scale=0.15,
+        mesh_order=1,
+        comm=MPI.COMM_SELF,
+    )
+    prob_full = WaveProblem(mesh=bundle_full.mesh, c=c_speed, pde_form=pde_form)  # type: ignore[arg-type]
+    tc_full = TimeStepperConfig.suzuki4(dt=dt_fem_full, t_end=2.0 * T, n_steps=(grid_rec.n_tr - 1) * 2)
+    sc_full = SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0)
+
+    # Independent truncated local collar mesh strictly above bottom reflector y = -1.0
+    bundle_loc = create_local_rectangle_collar_mesh(
+        x_bounds_full=x_bounds_full,
+        y_bounds_full=y_bounds_full,
+        gamma_x=gamma_x,
+        r=r,
+        c_func=c_speed,
+        h_scale=0.17,
+        y_loc=-0.82,
+        slope_linear=1.0,
+        mesh_order=1,
+        comm=MPI.COMM_SELF,
+    )
+    dt_fem_loc = dt_s / 3.0
+    prob_loc = WaveProblem(mesh=bundle_loc.mesh, c=c_speed, pde_form=pde_form)  # type: ignore[arg-type]
+    tc_loc = TimeStepperConfig.suzuki4(dt=dt_fem_loc, t_end=r + dt_s)
+    sc_loc = SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0)
+
+    with WaveSolver(prob_full, tc_full, sc_full) as s_full, WaveSolver(prob_loc, tc_loc, sc_loc) as s_loc:
+        s_full.assemble()
+        s_loc.assemble()
+        ad_full = WaveSolverForwardAdapter(s_full)
+        ad_loc = WaveSolverForwardAdapter(s_loc)
+
+        acq_full = GeometricAcquisitionSpace.build(
+            bundle_full.mesh,
+            s_full.V,
+            geom_basis,
+            receivers=receivers,
+            facet_tags=bundle_full.facet_tags,
+            gamma_tags=1,
+        )
+        dataset = record_response_tensor(
+            basis_rec, grid_rec, runner=ad_full, control_space=acq_full, n_workers=1
+        )
+
+        # Clamped [0, T] basis keeps discrete-receiver K_tilde strictly SPD (spd_alpha_floor == 0)
+        basis_T = dataset.basis
+        grid_T = dataset.grid
+        conn_T = assemble_connecting_matrix(dataset.D, basis_T, grid_T, quadrature="simpson")
+        G_T = build_spacetime_gram(basis_T.gram_matrix(), geom_basis.G_x)
+        active_idx_T = compute_support_mask(basis_T, geom_basis, r)
+
+        # Local propagator on independent truncated Omega_loc (never sees y < -0.82)
+        C_loc = assemble_geometric_source_matrix(
+            bundle_loc.mesh, s_loc.V, geom_basis, facet_tags=bundle_loc.facet_tags, gamma_tags=1
+        )
+        E_loc = build_point_eval_matrix(bundle_loc.mesh, s_loc.V, collar.points)
+        local_prop = LocalCollarPropagator.precompute(ad_loc, C_loc, E_loc, basis_T, r=r)
+
+        # Smooth Gaussian boundary source f(t, x) = exp(-((t - 0.25)^2 + x^2) / 0.12^2)
+        f_coeffs = project_boundary_source(
+            g_t=lambda t: math.exp(-((t - 0.25) / 0.12) ** 2),
+            s_x=lambda pts: np.exp(-(pts[:, 0] / 0.15) ** 2),
+            basis=basis_T,
+            control_space=geom_basis,
+        )
+
+        # Ground-truth full-domain wavefield snapshots on collar points at t_l = l * dt_s
+        E_full = build_point_eval_matrix(bundle_full.mesh, s_full.V, collar.points)
+        n_steps_T = N_T * 8  # substeps_per_spline=4, 2 fem steps per record -> 8 fem steps per dt_s
+        u_ref_all = np.zeros((N_T + 1, collar.n_points), dtype=np.float64)
+        CT_full = acq_full.C_src.T.tocsr()
+        n_owned_full = s_full.V.dofmap.index_map.size_local
+
+        def _rhs_f(t_val: float, out_vec: object) -> bool:
+            idx_a, vals_a = basis_T.eval_active(t_val)
+            if idx_a.size == 0:
+                return False
+            sw = vals_a @ f_coeffs[idx_a, :]
+            with out_vec.localForm() as loc:  # type: ignore[attr-defined]
+                loc.array[:n_owned_full] = CT_full @ sw
+            return True
+
+        def _rec_ref(rec_idx: int, _t_val: float, u_owned: np.ndarray) -> None:
+            u_ref_all[rec_idx, :] = E_full @ u_owned
+
+        s_full.solve_with_rhs_callable(
+            rhs_fn=_rhs_f,
+            n_steps=n_steps_T,
+            record_every=8,
+            on_record=_rec_ref,
+            return_final_u=False,
+            zero_initial_conditions=True,
+        )
+
+        alpha = 5e-5
+        fac_T = factor_collar_system(conn_T.K_tilde, G_T, active_idx_T, alpha)
+
+        # Reconstruct snapshots at t in {0.5, 1.0, 1.25, 1.5, 1.75} (bottom reflection arrives >= 1.25)
+        eval_times = [0.5, 1.0, 1.25, 1.5, 1.75]
+        rel_errors: dict[float, float] = {}
+        corrs: dict[float, float] = {}
+        for t_eval in eval_times:
+            l_idx = round(t_eval / dt_s)
+            u_rec, _ = move_receiver_snapshot(
+                f_coeffs, l_idx, conn_T.K_tilde, G_T, active_idx_T, local_prop, alpha,
+                basis_T=basis_T, factor=fac_T,
+            )
+            u_ref = u_ref_all[l_idx]
+            rel_errors[t_eval] = collar.norm(u_rec - u_ref) / collar.norm(u_ref)
+            corrs[t_eval] = collar.inner_product(u_rec, u_ref) / (
+                collar.norm(u_rec) * collar.norm(u_ref)
+            )
+
+        # Verify direct wave and bottom-reflected wave (t=1.5, 1.75) are accurately reconstructed
+        for t_eval in eval_times:
+            assert rel_errors[t_eval] < 0.25, (
+                f"Stage 1 moving receivers rel_err too large at t={t_eval} ({pde_form}): "
+                f"{rel_errors[t_eval]:.3e} (all={rel_errors})"
+            )
+            assert corrs[t_eval] > 0.96, (
+                f"Stage 1 moving receivers correlation too low at t={t_eval} ({pde_form}): "
+                f"{corrs[t_eval]:.4f} (all={corrs})"
+            )
+        assert rel_errors[1.75] < 0.15, (
+            f"Bottom-boundary reflection error at t=1.75 ({pde_form}): {rel_errors[1.75]:.3e}"
+        )
+
+        # Verify build_moving_receivers_operator matches move_receiver_snapshot by linearity (< 1e-11)
+        # Note: for clamped basis_T, f_coeffs[i] for i >= l_check - 3 are truncated on shift;
+        # here f(t) is negligible for t >= 1.35 so both paths agree to < 1e-6.
+        L_tensor = build_moving_receivers_operator(
+            conn_T.K_tilde, G_T, active_idx_T, local_prop, alpha,
+            basis_T=basis_T, factor=fac_T, use_exact_local_for_early_times=False,
+        )
+        assert L_tensor.shape == (geom_basis.n_xs, N_T + 1, collar.n_points)
+        l_check = round(1.5 / dt_s)
+        u_from_L = np.zeros(collar.n_points, dtype=np.float64)
+        for i in range(min(basis_T.n_ts, l_check - basis_T.degree)):
+            u_from_L += f_coeffs[i, :] @ L_tensor[:, l_check - i, :]
+        u_snap, _ = move_receiver_snapshot(
+            f_coeffs, l_check, conn_T.K_tilde, G_T, active_idx_T, local_prop, alpha,
+            basis_T=basis_T, factor=fac_T,
+        )
+        assert np.linalg.norm(u_from_L - u_snap) / np.linalg.norm(u_snap) < 1e-11
