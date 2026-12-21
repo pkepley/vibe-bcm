@@ -10,7 +10,11 @@ import numpy as np
 import pytest
 
 from bcm.boundary_basis import DiscreteReceiverArray, GeometricBoundaryBasis, LineSegmentCurve
-from bcm.connecting import assemble_connecting_matrix, assemble_subhorizon_connecting_matrix
+from bcm.connecting import (
+    assemble_collar_connecting_blocks,
+    assemble_connecting_matrix,
+    assemble_subhorizon_connecting_matrix,
+)
 from bcm.control import build_spacetime_gram, compute_support_mask
 from bcm.forward import (
     WaveSolverForwardAdapter,
@@ -313,6 +317,14 @@ def test_subhorizon_connecting_matrix(pde_form: str) -> None:
             adapter, cs, basis_half, conn_half.K_tilde, grid=grid_half, n_trials=2, seed=5
         )
         assert blag.max_rel_error < 1e-3, f"Sub-horizon Blagoveshchenskii error {blag.max_rel_error:.3e}"
+
+        # Also verify assemble_collar_connecting_blocks matches full dense K_tilde[I_act, :] to < 1e-14
+        act_t = np.arange(basis_half.n_ts - 4, basis_half.n_ts, dtype=np.int64)
+        K_act, K_act_full, act_flat = assemble_collar_connecting_blocks(
+            dataset.D[:, :, : grid_half.n_tr], basis_half, grid_half, act_t, quadrature="simpson"
+        )
+        assert np.max(np.abs(K_act_full - conn_half.K_tilde[act_flat, :])) < 1e-14
+        assert np.max(np.abs(K_act - conn_half.K_tilde[np.ix_(act_flat, act_flat)])) < 1e-14
 
 
 @pytest.mark.parametrize("pde_form", ["divergence", "non_divergence"])

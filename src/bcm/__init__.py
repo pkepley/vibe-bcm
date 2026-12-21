@@ -36,6 +36,7 @@ from bcm.boundary_basis import (
 from bcm.connecting import (
     ConnectingLinearOperator,
     ConnectingMatrixResult,
+    assemble_collar_connecting_blocks,
     assemble_connecting_matrix,
     assemble_subhorizon_connecting_matrix,
 )
@@ -245,6 +246,7 @@ __all__ = [
     "ConnectingMatrixResult",
     "assemble_connecting_matrix",
     "assemble_subhorizon_connecting_matrix",
+    "assemble_collar_connecting_blocks",
     "ConnectingLinearOperator",
     # control
     "AlphaSelectionResult",

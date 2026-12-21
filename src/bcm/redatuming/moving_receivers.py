@@ -37,26 +37,42 @@ def factor_collar_system(
     G_tau: sp.spmatrix | np.ndarray,
     active_idx: np.ndarray,
     alpha: float,
+    *,
+    n_full: int | None = None,
 ) -> CollarControlFactor:
-    """Form and Cholesky-factorize ``A_reg = P_tau^T K_tau P_tau + alpha * P_tau^T G_tau P_tau``."""
+    """Form and Cholesky-factorize ``A_reg = P_tau^T K_tau P_tau + alpha * P_tau^T G_tau P_tau``.
+
+    Accepts either a full ``(n_full, n_full)`` connecting matrix ``K_tau`` or a pre-sliced active
+    submatrix of shape ``(n_active, n_active)`` (in which case ``n_full`` is inferred from ``G_tau``).
+    """
     alpha_f = float(alpha)
     if alpha_f <= 0.0:
         raise ValueError(f"Regularization parameter alpha must be > 0, got {alpha}.")
     K_arr = np.asarray(K_tau, dtype=np.float64)
     if K_arr.ndim != 2 or K_arr.shape[0] != K_arr.shape[1]:
         raise ValueError(f"Expected square dense K_tau, got shape {K_arr.shape}.")
-    n_full = int(K_arr.shape[0])
     idx = np.asarray(active_idx, dtype=np.int64).reshape(-1)
-    if idx.size == 0:
+    n_act = int(idx.size)
+    n_full_eff = int(G_tau.shape[0]) if n_full is None else int(n_full)
+
+    if n_act == 0:
         return CollarControlFactor(
             c_fac=np.empty((0, 0), dtype=np.float64),
             lower=True,
             active_idx=idx,
-            n_full=n_full,
+            n_full=n_full_eff,
             alpha=alpha_f,
         )
 
-    A_reg = np.array(K_arr[np.ix_(idx, idx)], dtype=np.float64, copy=True)
+    if K_arr.shape[0] == n_act:
+        A_reg = np.array(K_arr, dtype=np.float64, copy=True)
+    elif K_arr.shape[0] == n_full_eff:
+        A_reg = np.array(K_arr[np.ix_(idx, idx)], dtype=np.float64, copy=True)
+    else:
+        raise ValueError(
+            f"K_tau shape {K_arr.shape} must match n_full={n_full_eff} or n_active={n_act}."
+        )
+
     if sp.issparse(G_tau):
         G_sub = G_tau.tocsc()[idx, :][:, idx].tocoo()
         A_reg[G_sub.row, G_sub.col] += alpha_f * G_sub.data
@@ -78,7 +94,7 @@ def factor_collar_system(
         c_fac=c_fac,
         lower=bool(lower),
         active_idx=idx.copy(),
-        n_full=n_full,
+        n_full=n_full_eff,
         alpha=alpha_f,
     )
 
@@ -287,9 +303,10 @@ def move_receiver_snapshot(
         n_ts_tau=basis_T.n_ts,
         n_intervals_tau=n_T,
     )
-    rhs_weak = np.asarray(K_T, dtype=np.float64) @ f_shifted.reshape(-1)
+    K_arr = np.asarray(K_T, dtype=np.float64)
+    rhs_weak = K_arr @ f_shifted.reshape(-1)
     h_flat = solve_collar_control(
-        K_T, G_T, active_idx_T, rhs_weak, alpha, factor=factor
+        K_arr, G_T, active_idx_T, rhs_weak, alpha, factor=factor
     )
     h_mat = h_flat.reshape(basis_T.n_ts, n_xs)
     u_collar = local_prop.evaluate(h_mat, tau=basis_T.T, basis=basis_T)

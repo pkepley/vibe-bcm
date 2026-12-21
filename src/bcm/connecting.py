@@ -133,6 +133,82 @@ def assemble_subhorizon_connecting_matrix(
     return conn_sub, basis_sub, grid_sub
 
 
+def assemble_collar_connecting_blocks(
+    D: np.ndarray,
+    basis: CubicBSplineBasis,
+    grid: RecordingGrid,
+    active_time_indices: np.ndarray,
+    quadrature: str = "simpson",
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Assemble only the active collar rows ``K_act_full = K_tilde[I_act, :]`` and ``K_act = K_tilde[I_act, I_act]``.
+
+    Mathematically identical (to machine precision) to slicing the full dense ``K_tilde`` from
+    ``assemble_connecting_matrix``, while reducing memory and work from ``O(N_ts^2 N_xs^2)`` to
+    ``O(N_act_t N_ts N_xs^2)`` — enabling very long horizons (e.g. ``T = 10`` at Tier-3 resolution).
+
+    Returns ``(K_act, K_act_full, active_flat_indices)``.
+    """
+    D_arr = np.asarray(D, dtype=np.float64)
+    if D_arr.ndim != 3 or D_arr.shape[0] != D_arr.shape[1] or D_arr.shape[2] != grid.n_tr:
+        raise ValueError(
+            f"Expected D of shape (N_xs, N_xs, {grid.n_tr}), got {D_arr.shape}."
+        )
+    act_t = np.unique(np.asarray(active_time_indices, dtype=np.int64).reshape(-1))
+    n_xs = int(D_arr.shape[0])
+    n_ts = int(basis.n_ts)
+    n_tr = int(grid.n_tr)
+    n_tr_T = int(grid.n_tr_T)
+    shifts = grid.shifts
+    if act_t.size == 0:
+        empty_i = np.empty(0, dtype=np.int64)
+        return (
+            np.empty((0, 0), dtype=np.float64),
+            np.empty((0, n_ts * n_xs), dtype=np.float64),
+            empty_i,
+        )
+    if int(act_t[0]) < 0 or int(act_t[-1]) >= n_ts:
+        raise ValueError(f"active_time_indices out of bounds for n_ts={n_ts}.")
+
+    Psi, Phi = build_blagoveshchenskii_kernels(basis, grid, quadrature=quadrature)
+    n_act_t = int(act_t.size)
+    Psi_act = np.ascontiguousarray(Psi[act_t, :], dtype=np.float64)
+    Phi_act = np.ascontiguousarray(Phi[act_t, :], dtype=np.float64)
+
+    # Half 1: M_row[a, k, i, j] = M[act_t[a], k, i, j]
+    M_row = np.zeros((n_act_t, n_xs, n_ts, n_xs), dtype=np.float64)
+    for i in range(n_ts):
+        s = int(shifts[i])
+        M_row[:, :, i, :] += np.tensordot(Psi_act[:, s:], D_arr[:, :, : n_tr - s], axes=([1], [2]))
+    for a, i_a in enumerate(act_t):
+        s = int(shifts[int(i_a)])
+        if s < n_tr_T:
+            t2 = np.tensordot(Phi[:, s:n_tr_T], D_arr[:, :, : n_tr_T - s], axes=([1], [2]))
+            M_row[a, :, :, :] -= t2.transpose(2, 0, 1)
+
+    # Half 2: M_col_T[a, k, i, j] = M[i, j, act_t[a], k]
+    M_col_T = np.zeros((n_act_t, n_xs, n_ts, n_xs), dtype=np.float64)
+    for a, i_a in enumerate(act_t):
+        s = int(shifts[int(i_a)])
+        t1c = np.tensordot(Psi[:, s:], D_arr[:, :, : n_tr - s], axes=([1], [2]))
+        M_col_T[a, :, :, :] += t1c.transpose(2, 0, 1)
+    for i in range(n_ts):
+        s = int(shifts[i])
+        if s < n_tr_T:
+            t2c = np.tensordot(Phi_act[:, s:n_tr_T], D_arr[:, :, : n_tr_T - s], axes=([1], [2]))
+            # t2c has axes (a, k, j) matching M_col_T[:, :, i, :]
+            M_col_T[:, :, i, :] -= t2c
+
+    n_act = n_act_t * n_xs
+    n_full = n_ts * n_xs
+    K_act_full = np.ascontiguousarray(
+        0.5 * (M_row + M_col_T).reshape(n_act, n_full), dtype=np.float64
+    )
+    active_flat = (act_t[:, None] * n_xs + np.arange(n_xs, dtype=np.int64)[None, :]).reshape(-1)
+    K_act_raw = K_act_full[:, active_flat]
+    K_act = np.ascontiguousarray(0.5 * (K_act_raw + K_act_raw.T), dtype=np.float64)
+    return K_act, K_act_full, active_flat
+
+
 class ConnectingLinearOperator(LinearOperator):
     """Matrix-free FFT implementation of ``v -> K_tilde v = 0.5 * (M v + M^T v)``.
 

@@ -1,19 +1,21 @@
 """Disk annular-collar exact redatuming demo: multi-bounce transmission across an invisible core.
 
 Demonstrates Moving Receivers (Step 1 of arXiv:1612.02383) on the unit disk M = B(0, 1) with
-full boundary access Gamma = dB(0, 1), a long control horizon T (default T = 5.0, covering
-multiple transits across the diameter 2R = 2.0), and an annular collar M(Gamma, r) around dB(0, 1):
+full boundary access Gamma = dB(0, 1), a long control horizon T (up to T = 10.0 at Tier-3
+resolution, covering ~5 transits across the diameter 2R = 2.0), and an annular collar M(Gamma, r):
 
-  - Boundary traces D on [0, 2T] are acquired with decoupled discrete receivers on the full disk M.
+  - Boundary traces D on [0, 2T] are acquired with decoupled discrete receivers on the full disk M
+    (optionally cached to HDF5 for instant re-rendering or alpha sweeps).
   - The local collar propagator lives on an independent curved annular mesh Omega_loc with the
-    inner disk physically cut out (c is never queried inside the invisible core).
-  - A boundary basis function phi_{0, j} launched at theta = 0 crosses the invisible inner disk
-    repeatedly; Step 1 reconstructs every emerging transmission and multi-bounce wave inside the
-    annular collar without knowing the medium inside the center disk.
+    inner core physically cut out (c == 1.0 only on the collar; never queried inside the core).
+  - Supports `--speed constant`, `--speed core-lens`, and `--speed two-lenses` (hidden fast + slow
+    Gaussian lenses placed strictly inside the invisible inner disk, with |c - 1| < 1e-6 on the collar).
+  - Uses memory-lean `assemble_collar_connecting_blocks` so long horizons (T = 10, N_total ~ 38,000)
+    require only ~230 MB instead of ~11.6 GB.
 
 Saves:
-  - outputs/redatuming_disk_collar_<speed>_snapshots.png
-  - outputs/redatuming_disk_collar_<speed>.gif
+  - outputs/redatuming_disk_collar_<speed>[_<tier>]_snapshots.png
+  - outputs/redatuming_disk_collar_<speed>[_<tier>].gif
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ from functools import partial
 import io
 import math
 from pathlib import Path
+import time
 
 import matplotlib
 matplotlib.use("Agg")
@@ -32,9 +35,14 @@ import numpy as np
 from PIL import Image
 
 from bcm.boundary_basis import CircularArcCurve, DiscreteReceiverArray, GeometricBoundaryBasis
-from bcm.connecting import assemble_connecting_matrix
+from bcm.connecting import assemble_collar_connecting_blocks
 from bcm.control import build_spacetime_gram, compute_support_mask
-from bcm.forward import WaveSolverForwardAdapter, WaveSolverWorkerFactory, record_response_tensor
+from bcm.forward import (
+    TraceDataset,
+    WaveSolverForwardAdapter,
+    WaveSolverWorkerFactory,
+    record_response_tensor,
+)
 from bcm.geometries import GaussianLensSpeed
 from bcm.redatuming import (
     LocalCollarPropagator,
@@ -46,57 +54,138 @@ from bcm.redatuming import (
 )
 from bcm.spatial import assemble_geometric_source_matrix
 from bcm.temporal import BSplineBasis
+from bcm.validation import check_generalized_spectrum
 from wave_solver.config import SolverConfig, TimeStepperConfig
 from wave_solver.meshing import create_adapted_disk_2d
 from wave_solver.solver import WaveSolver
 from wave_solver.sources import WaveProblem
 
 
+HIDDEN_TWO_LENS_SPEED = GaussianLensSpeed(
+    c0=1.0,
+    lenses=(
+        (-0.12, +0.18, 0.09, +0.75),   # hidden fast lens (c_max ~ 1.75) inside rho < 0.56
+        (+0.16, -0.16, 0.085, -0.50),  # hidden slow lens (c_min ~ 0.50) inside rho < 0.56
+    ),
+)
+
+TIER_PRESETS: dict[str, dict[str, object]] = {
+    "baseline": {
+        "T": 6.0,
+        "dt_s": 0.04,
+        "r_collar": 0.40,
+        "n_panels": 32,
+        "control_degree": 1,
+        "rec_per_panel": 4,
+        "h_scale_full": 0.14,
+        "h_min_full": 0.03,
+        "h_max_full": 0.20,
+        "h_scale_loc": 0.16,
+        "fem_substeps_per_rec": 2,
+        "alpha": 1e-5,
+        "n_workers": 8,
+        "frame_stride": 2,
+    },
+    "tier3": {
+        "T": 10.0,
+        "dt_s": 0.025,
+        "r_collar": 0.28,
+        "n_panels": 48,
+        "control_degree": 2,
+        "rec_per_panel": 6,
+        "h_scale_full": 0.065,
+        "h_min_full": 0.025,
+        "h_max_full": 0.09,
+        "h_scale_loc": 0.08,
+        "fem_substeps_per_rec": 1,
+        "alpha": 2e-6,
+        "n_workers": 24,
+        "frame_stride": 4,
+    },
+}
+
+
 def _disk_speed(mode: str):
     if mode == "constant":
         return 1.0
     if mode == "core-lens":
-        # Hidden lens strictly inside the invisible inner disk (rho < 0.45); c == 1 on the collar!
-        return GaussianLensSpeed(c0=1.0, lenses=((0.0, 0.08, 0.14, 0.65),))
-    raise ValueError(f"Unsupported speed mode {mode!r}; expected 'constant' or 'core-lens'.")
+        return GaussianLensSpeed(c0=1.0, lenses=((0.0, 0.08, 0.10, +0.65),))
+    if mode == "two-lenses":
+        return HIDDEN_TWO_LENS_SPEED
+    raise ValueError(f"Unsupported speed mode {mode!r}; expected 'constant', 'core-lens', or 'two-lenses'.")
+
+
+def _overlay_hidden_lenses(ax: plt.Axes, c_true: object) -> None:
+    """Draw subtle dashed 1.5*sigma contour circles of any hidden Gaussian lenses on the truth panel."""
+    if not isinstance(c_true, GaussianLensSpeed):
+        return
+    th = np.linspace(0.0, 2.0 * math.pi, 120)
+    for cx, cy, sigma, amp in c_true.lenses:
+        rad = 1.6 * float(sigma)
+        color = "#d95f02" if amp > 0.0 else "#1f78b4"
+        ax.plot(cx + rad * np.cos(th), cy + rad * np.sin(th), linestyle=":", color=color, lw=1.3, alpha=0.9)
 
 
 def run_disk_demo(
     *,
+    tier: str = "baseline",
     speed_mode: str = "constant",
     pde_form: str = "divergence",
-    T: float = 6.0,
-    dt_s: float = 0.04,
-    r_collar: float = 0.40,
-    n_xs: int = 32,
-    h_scale_full: float = 0.14,
-    h_scale_loc: float = 0.16,
-    alpha: float = 1e-5,
-    n_workers: int = 8,
-    frame_stride: int = 2,
+    T: float | None = None,
+    dt_s: float | None = None,
+    r_collar: float | None = None,
+    n_panels: int | None = None,
+    control_degree: int | None = None,
+    rec_per_panel: int | None = None,
+    h_scale_full: float | None = None,
+    h_scale_loc: float | None = None,
+    alpha: float | None = None,
+    n_workers: int | None = None,
+    frame_stride: int | None = None,
+    h5_cache: Path | None = None,
     out_dir: Path = Path("outputs"),
 ) -> None:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    c_true = _disk_speed(speed_mode)
-    c_collar = 1.0  # Collar only ever sees c = 1.0 (completely blind to the core!)
+    preset = TIER_PRESETS[tier]
+    T_v = float(preset["T"] if T is None else T)
+    dt_s_v = float(preset["dt_s"] if dt_s is None else dt_s)
+    r_v = float(preset["r_collar"] if r_collar is None else r_collar)
+    n_pan_v = int(preset["n_panels"] if n_panels is None else n_panels)
+    deg_v = int(preset["control_degree"] if control_degree is None else control_degree)
+    rpp_v = int(preset["rec_per_panel"] if rec_per_panel is None else rec_per_panel)
+    hs_full = float(preset["h_scale_full"] if h_scale_full is None else h_scale_full)
+    h_min_full = float(preset["h_min_full"])
+    h_max_full = float(preset["h_max_full"])
+    hs_loc = float(preset["h_scale_loc"] if h_scale_loc is None else h_scale_loc)
+    fem_sub = int(preset["fem_substeps_per_rec"])
+    alpha_v = float(preset["alpha"] if alpha is None else alpha)
+    nw_v = int(preset["n_workers"] if n_workers is None else n_workers)
+    f_stride = int(preset["frame_stride"] if frame_stride is None else frame_stride)
 
-    N_T = round(T / dt_s)
-    basis_T = BSplineBasis.from_dt_s(T=T, dt_s=dt_s, degree=3, right_unclamped=0)
-    grid_T = basis_T.recording_grid(substeps_per_spline=4)
-    dt_fem_full = grid_T.dt_r / 2.0
+    out_dir.mkdir(parents=True, exist_ok=True)
+    t_wall0 = time.perf_counter()
+    c_true = _disk_speed(speed_mode)
+    c_collar = 1.0  # Collar solver only ever knows c == 1.0!
+
+    N_T = round(T_v / dt_s_v)
+    substeps_per_spline = 4
+    basis_T = BSplineBasis.from_dt_s(T=T_v, dt_s=dt_s_v, degree=3, right_unclamped=0)
+    grid_T = basis_T.recording_grid(substeps_per_spline=substeps_per_spline)
+    dt_fem_full = grid_T.dt_r / float(fem_sub)
+    steps_per_dt_s = substeps_per_spline * fem_sub
 
     curve = CircularArcCurve(center=(0.0, 0.0), radius=1.0, closed=True)
-    geom_basis = GeometricBoundaryBasis.uniform(curve, n_xs=n_xs, degree=1)
+    geom_basis = GeometricBoundaryBasis(curve, n_panels=n_pan_v, degree=deg_v)
+    n_xs = geom_basis.n_xs
     receivers = DiscreteReceiverArray.uniform(
-        curve, n_receivers=4 * geom_basis.n_panels, quadrature="gauss_panel"
+        curve, n_receivers=rpp_v * geom_basis.n_panels, quadrature="gauss_panel"
     )
 
-    n_rho, n_theta = 15, 128
-    rho_min = 1.0 - r_collar + 0.02
-    rho_max = 0.99
+    n_rho, n_theta = 16, 160
+    rho_min = 1.0 - r_v + 0.015
+    rho_max = 0.992
     collar = build_annular_collar_grid(
         radius_outer=1.0,
-        r=r_collar,
+        r=r_v,
         n_rho=n_rho,
         n_theta=n_theta,
         c=c_collar,
@@ -106,17 +195,37 @@ def run_disk_demo(
         distance_fn=lambda pts: np.maximum(0.0, 1.0 - np.hypot(pts[:, 0], pts[:, 1])),
     )
 
+    # Check lens containment on collar boundary
+    r_loc_in = max(0.25, 1.0 - r_v - 0.16)
+    if isinstance(c_true, GaussianLensSpeed):
+        th_chk = np.linspace(0.0, 2.0 * math.pi, 360)
+        pts_c = np.vstack([(1.0 - r_v) * np.cos(th_chk), (1.0 - r_v) * np.sin(th_chk), np.zeros_like(th_chk)])
+        leak = float(np.max(np.abs(c_true(pts_c) - 1.0)))
+    else:
+        leak = 0.0
+
     print(
-        f"[disk-redatuming] speed={speed_mode}, pde_form={pde_form}, T={T}, r={r_collar}, "
-        f"n_xs={n_xs}, N_p={collar.n_points} ({n_rho}x{n_theta}), n_workers={n_workers}"
+        f"[disk-redatuming] tier={tier}, speed={speed_mode}, pde_form={pde_form}, "
+        f"T={T_v:.1f} (2T={2*T_v:.1f}), dt_s={dt_s_v}, r={r_v:.2f} (core rho<{1-r_v:.2f}, max|c-1|_collar={leak:.1e})"
+    )
+    print(
+        f"  basis: n_panels={n_pan_v}, deg={deg_v}, n_xs={n_xs}, n_ts={basis_T.n_ts}, "
+        f"N_total={basis_T.n_ts * n_xs}, n_rec={receivers.n_receivers}, N_p={collar.n_points} ({n_rho}x{n_theta})"
     )
 
-    tc_full = TimeStepperConfig.suzuki4(dt=dt_fem_full, t_end=2.0 * T, n_steps=(grid_T.n_tr - 1) * 2)
+    tc_full = TimeStepperConfig.suzuki4(
+        dt=dt_fem_full, t_end=2.0 * T_v, n_steps=(grid_T.n_tr - 1) * fem_sub
+    )
     sc_full = SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0)
-
     factory = WaveSolverWorkerFactory(
         mesh_factory=partial(
-            create_adapted_disk_2d, radius=1.0, c_func=c_true, h_scale=h_scale_full, mesh_order=2
+            create_adapted_disk_2d,
+            radius=1.0,
+            c_func=c_true,
+            h_scale=hs_full,
+            h_min=h_min_full,
+            h_max=h_max_full,
+            mesh_order=2,
         ),
         time_config=tc_full,
         solver_config=sc_full,
@@ -127,31 +236,51 @@ def run_disk_demo(
         receivers=receivers,
         pde_form=pde_form,
     )
-    dataset = record_response_tensor(basis_T, grid_T, worker_factory=factory, n_workers=n_workers)
-    print(f"  Recorded [0, 2T]=[0, {2*T:.1f}] traces in {dataset.metadata['record_wall_time']:.1f}s")
 
-    conn_T = assemble_connecting_matrix(dataset.D, basis_T, grid_T, quadrature="simpson")
+    if h5_cache is not None and h5_cache.exists():
+        print(f"  Loading cached traces from {h5_cache} ...")
+        dataset = TraceDataset.load(h5_cache)
+    else:
+        dataset = record_response_tensor(
+            basis_T, grid_T, worker_factory=factory, n_workers=nw_v, archive_path=h5_cache
+        )
+        print(f"  Recorded [0, 2T]=[0, {2*T_v:.1f}] traces in {dataset.metadata['record_wall_time']:.1f}s (n_workers={nw_v})")
+
+    # Memory-lean active collar connecting blocks K_act (N_act x N_act) & K_act_full (N_act x N_total)
+    t_k0 = time.perf_counter()
+    active_idx_T = compute_support_mask(basis_T, geom_basis, r_v)
+    active_t = np.unique(active_idx_T // n_xs)
+    K_act, K_act_full, active_flat = assemble_collar_connecting_blocks(
+        dataset.D, basis_T, grid_T, active_t, quadrature="simpson"
+    )
+    assert np.array_equal(active_flat, active_idx_T)
     G_T = build_spacetime_gram(basis_T.gram_matrix(), geom_basis.G_x)
-    active_idx_T = compute_support_mask(basis_T, geom_basis, r_collar)
-    fac_T = factor_collar_system(conn_T.K_tilde, G_T, active_idx_T, alpha)
-    print(f"  K_tilde assembled (asym={conn_T.asymmetry_rel:.2e}, active_dofs={active_idx_T.size})")
+    G_act = G_T[active_idx_T, :][:, active_idx_T].tocsc()
+    gs = check_generalized_spectrum(K_act, G_act)
+    alpha_eff = max(alpha_v, 1.5 * gs.spd_alpha_floor)
+    fac_T = factor_collar_system(K_act, G_T, active_idx_T, alpha_eff, n_full=basis_T.n_ts * n_xs)
+    print(
+        f"  Collar connecting blocks assembled in {time.perf_counter() - t_k0:.2f}s: "
+        f"K_act={K_act.shape}, K_act_full={K_act_full.shape} ({K_act_full.nbytes / 1e6:.1f} MB), "
+        f"lmin={gs.lambda_min:.2e}, alpha={alpha_eff:.2e}"
+    )
 
-    # Independent annular local mesh (inner core rho < R_in physically excised!)
-    r_loc_in = max(0.25, 1.0 - r_collar - 0.16)
+    # Independent truncated annular local mesh (inner core rho < r_loc_in physically excised!)
     bundle_loc = create_local_annulus_collar_mesh(
         radius_outer=1.0,
-        r=r_collar,
+        r=r_v,
         c_func=c_collar,
-        h_scale=h_scale_loc,
+        h_scale=hs_loc,
         radius_inner=r_loc_in,
         mesh_order=2,
         comm=MPI.COMM_SELF,
     )
-    dt_fem_loc = dt_s / 3.0
+    dt_fem_loc = dt_s_v / 3.0
     prob_loc = WaveProblem(mesh=bundle_loc.mesh, c=c_collar, pde_form=pde_form)  # type: ignore[arg-type]
-    tc_loc = TimeStepperConfig.suzuki4(dt=dt_fem_loc, t_end=r_collar + dt_s)
+    tc_loc = TimeStepperConfig.suzuki4(dt=dt_fem_loc, t_end=r_v + dt_s_v)
     sc_loc = SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0)
 
+    t_loc0 = time.perf_counter()
     with WaveSolver(prob_loc, tc_loc, sc_loc) as s_loc:
         s_loc.assemble()
         ad_loc = WaveSolverForwardAdapter(s_loc)
@@ -159,15 +288,16 @@ def run_disk_demo(
             bundle_loc.mesh, s_loc.V, geom_basis, facet_tags=bundle_loc.facet_tags, gamma_tags=1
         )
         E_loc = build_point_eval_matrix(bundle_loc.mesh, s_loc.V, collar.points)
-        local_prop = LocalCollarPropagator.precompute(ad_loc, C_loc, E_loc, basis_T, r=r_collar)
+        local_prop = LocalCollarPropagator.precompute(ad_loc, C_loc, E_loc, basis_T, r=r_v)
+    print(f"  Local annular propagator precomputed in {time.perf_counter() - t_loc0:.2f}s (r_loc_in={r_loc_in:.2f})")
 
-    # Boundary source: single boundary basis function phi_{0, j0} at theta = 0 (j0 = 0)
+    # Boundary source: single boundary basis function phi_{0, 0} at theta = 0
     j0 = 0
     f_coeffs = np.zeros((basis_T.n_ts, n_xs), dtype=np.float64)
     f_coeffs[0, j0] = 1.0
 
     # Full-domain ground truth on the ENTIRE disk (clean polar grid for visualization) + collar points
-    n_rho_full = 32
+    n_rho_full = 40
     rhos_full = np.linspace(0.0, 0.995, n_rho_full)
     thetas_full = np.arange(n_theta, dtype=np.float64) * (2.0 * math.pi / float(n_theta))
     RR_f, TT_f = np.meshgrid(rhos_full, thetas_full, indexing="ij")
@@ -204,8 +334,8 @@ def run_disk_demo(
 
         s_full.solve_with_rhs_callable(
             _rhs_basis,
-            n_steps=N_T * 8,
-            record_every=8,
+            n_steps=N_T * steps_per_dt_s,
+            record_every=steps_per_dt_s,
             on_record=_rec_full,
             zero_initial_conditions=True,
         )
@@ -213,6 +343,7 @@ def run_disk_demo(
         ad_full.close()
 
     # Reconstruct ALL collar snapshots l = 0..N_T via Step 1 (Moving Receivers)
+    t_rec0 = time.perf_counter()
     u_rec_collar = np.zeros((N_T + 1, collar.n_points), dtype=np.float64)
     rel_errs = np.zeros(N_T + 1, dtype=np.float64)
     corrs = np.zeros(N_T + 1, dtype=np.float64)
@@ -221,7 +352,7 @@ def run_disk_demo(
             u_rec = local_prop.U_loc[j0, l_idx, :]
         else:
             u_rec, _ = move_receiver_snapshot(
-                f_coeffs, l_idx, conn_T.K_tilde, G_T, active_idx_T, local_prop, alpha,
+                f_coeffs, l_idx, K_act_full, G_T, active_idx_T, local_prop, alpha_eff,
                 basis_T=basis_T, factor=fac_T,
             )
         u_rec_collar[l_idx, :] = u_rec
@@ -230,6 +361,7 @@ def run_disk_demo(
         if n_ref > 1e-12:
             rel_errs[l_idx] = collar.norm(u_rec - u_ref_collar[l_idx]) / n_ref
             corrs[l_idx] = collar.inner_product(u_rec, u_ref_collar[l_idx]) / (n_ref * n_rec + 1e-30)
+    print(f"  Reconstructed {N_T} snapshots in {time.perf_counter() - t_rec0:.2f}s")
 
     # Polar meshgrids wrapped periodically for seamless pcolormesh rendering
     rhos = np.linspace(rho_min, rho_max, n_rho)
@@ -246,33 +378,36 @@ def run_disk_demo(
         U2 = u_flat.reshape(nr, n_theta)
         return np.hstack([U2, U2[:, :1]])
 
-    th_circ = np.linspace(0.0, 2.0 * math.pi, 200)
-    r_in_vis = 1.0 - r_collar
+    th_circ = np.linspace(0.0, 2.0 * math.pi, 240)
+    r_in_vis = 1.0 - r_v
+    tag = f"{speed_mode}_{tier}" if tier != "baseline" else speed_mode
 
     # ---- Snapshot Figure (multi-bounce transmission milestones) ----
-    snap_times = [0.32, 1.00, 1.96, 2.96, 3.92, 5.60]
-    snap_times = [t for t in snap_times if t <= T + 1e-9]
-    fig, axes = plt.subplots(3, len(snap_times), figsize=(2.9 * len(snap_times), 8.2), constrained_layout=True)
+    if T_v >= 9.5:
+        snap_times = [0.25, 1.85, 3.60, 5.50, 7.60, 9.50]
+    else:
+        snap_times = [0.32, 1.00, 1.96, 2.96, 3.92, 5.60]
+    snap_times = [t for t in snap_times if t <= T_v + 1e-9]
+    fig, axes = plt.subplots(3, len(snap_times), figsize=(3.0 * len(snap_times), 8.5), constrained_layout=True)
 
-    print("\n=== Disk Annular-Collar Multi-Bounce Summary ===")
+    print(f"\n=== Disk Annular-Collar Multi-Bounce Summary ({tag}) ===")
     for col_i, t_ev in enumerate(snap_times):
-        l_idx = round(t_ev / dt_s)
+        l_idx = round(t_ev / dt_s_v)
         u_f = u_ref_full[l_idx]
         u_r = u_ref_collar[l_idx]
         u_k = u_rec_collar[l_idx]
         vmax = max(float(np.percentile(np.abs(u_r), 99.5)), 1e-4)
-        print(f"  t={t_ev:4.2f}: collar rel_L2_err={rel_errs[l_idx]:.4f}, corr={corrs[l_idx]:.4f}")
+        print(f"  t={t_ev:5.2f}: collar rel_L2_err={rel_errs[l_idx]:.4f}, corr={corrs[l_idx]:.4f}")
 
-        # Row 0: Full disk truth (with dashed boundary of invisible inner core)
         ax0 = axes[0, col_i]
         ax0.pcolormesh(XX_fw, YY_fw, _wrap_grid(u_f, n_rho_full), shading="gouraud", vmin=-vmax, vmax=vmax, cmap="RdBu_r")
+        _overlay_hidden_lenses(ax0, c_true)
         ax0.plot(r_in_vis * np.cos(th_circ), r_in_vis * np.sin(th_circ), "k--", lw=1.0)
         ax0.plot(np.cos(th_circ), np.sin(th_circ), "k-", lw=1.0)
         ax0.set_aspect("equal")
         ax0.axis("off")
         ax0.set_title(f"Full Truth t={t_ev:.2f}")
 
-        # Row 1: Redatumed annular collar (invisible core shaded gray)
         ax1 = axes[1, col_i]
         ax1.fill(r_in_vis * np.cos(th_circ), r_in_vis * np.sin(th_circ), color="#dddddd", zorder=1)
         ax1.pcolormesh(XX_w, YY_w, _wrap_grid(u_k, n_rho), shading="gouraud", vmin=-vmax, vmax=vmax, cmap="RdBu_r", zorder=2)
@@ -282,7 +417,6 @@ def run_disk_demo(
         ax1.axis("off")
         ax1.set_title(f"Redatumed (err={rel_errs[l_idx]:.2f})")
 
-        # Row 2: Collar difference
         ax2 = axes[2, col_i]
         ax2.fill(r_in_vis * np.cos(th_circ), r_in_vis * np.sin(th_circ), color="#dddddd", zorder=1)
         ax2.pcolormesh(XX_w, YY_w, _wrap_grid(u_k - u_r, n_rho), shading="gouraud", vmin=-vmax, vmax=vmax, cmap="RdBu_r", zorder=2)
@@ -292,34 +426,43 @@ def run_disk_demo(
         ax2.axis("off")
         ax2.set_title(f"Diff (corr={corrs[l_idx]:.3f})")
 
+    # Report mean/median collar correlation over t in [0.5, T]
+    mask_late = np.arange(N_T + 1) * dt_s_v >= 0.5
+    print(
+        f"  Overall t in [0.5, {T_v:.1f}]: median rel_L2_err={np.median(rel_errs[mask_late]):.4f}, "
+        f"median corr={np.median(corrs[mask_late]):.4f}, min corr={np.min(corrs[mask_late]):.4f}"
+    )
+
     fig.suptitle(
-        f"Disk Annular-Collar Redatuming (speed={speed_mode}, T={T:.1f}, r={r_collar:.2f}, invisible core rho<{r_in_vis:.2f})",
+        f"Disk Annular-Collar Redatuming ({tag}, T={T_v:.1f}, dt_s={dt_s_v}, n_xs={n_xs}, r={r_v:.2f}, invisible core rho<{r_in_vis:.2f})",
         fontsize=12,
     )
-    snap_path = out_dir / f"redatuming_disk_collar_{speed_mode}_snapshots.png"
+    snap_path = out_dir / f"redatuming_disk_collar_{tag}_snapshots.png"
     fig.savefig(snap_path, dpi=150)
     plt.close(fig)
 
     # ---- Animated GIF (Full Disk Truth | Redatumed Collar | Error) ----
     gif_frames: list[Image.Image] = []
-    vmax_global = float(np.percentile(np.abs(u_ref_collar[round(0.4 / dt_s) :]), 99.0))
+    vmax_global = float(np.percentile(np.abs(u_ref_collar[round(0.4 / dt_s_v) :]), 99.0))
     vmax_global = max(vmax_global, 1e-4)
 
-    fig_g, (ax_t, ax_r, ax_e) = plt.subplots(1, 3, figsize=(11.5, 4.0), constrained_layout=True)
-    for l_idx in range(0, N_T + 1, max(1, int(frame_stride))):
-        t_cur = l_idx * dt_s
+    core_label = "Invisible Core\n(hidden fast &\nslow lenses)" if speed_mode == "two-lenses" else "Invisible\nCore"
+    fig_g, (ax_t, ax_r, ax_e) = plt.subplots(1, 3, figsize=(11.8, 4.1), constrained_layout=True)
+    for l_idx in range(0, N_T + 1, max(1, f_stride)):
+        t_cur = l_idx * dt_s_v
         for ax in (ax_t, ax_r, ax_e):
             ax.clear()
             ax.set_aspect("equal")
             ax.axis("off")
 
         ax_t.pcolormesh(XX_fw, YY_fw, _wrap_grid(u_ref_full[l_idx], n_rho_full), shading="gouraud", vmin=-vmax_global, vmax=vmax_global, cmap="RdBu_r")
+        _overlay_hidden_lenses(ax_t, c_true)
         ax_t.plot(r_in_vis * np.cos(th_circ), r_in_vis * np.sin(th_circ), "k--", lw=1.1)
         ax_t.plot(np.cos(th_circ), np.sin(th_circ), "k-", lw=1.1)
         ax_t.set_title(f"Full Disk Ground Truth\nt = {t_cur:.2f}")
 
         ax_r.fill(r_in_vis * np.cos(th_circ), r_in_vis * np.sin(th_circ), color="#d8d8d8", zorder=1)
-        ax_r.text(0.0, 0.0, "Invisible\nCore", ha="center", va="center", fontsize=9, color="#444444", zorder=4)
+        ax_r.text(0.0, 0.0, core_label, ha="center", va="center", fontsize=8.5, color="#444444", zorder=4)
         ax_r.pcolormesh(XX_w, YY_w, _wrap_grid(u_rec_collar[l_idx], n_rho), shading="gouraud", vmin=-vmax_global, vmax=vmax_global, cmap="RdBu_r", zorder=2)
         ax_r.plot(r_in_vis * np.cos(th_circ), r_in_vis * np.sin(th_circ), "k--", lw=1.1, zorder=3)
         ax_r.plot(np.cos(th_circ), np.sin(th_circ), "k-", lw=1.1, zorder=3)
@@ -340,44 +483,52 @@ def run_disk_demo(
         gif_frames.append(Image.open(buf).convert("P", palette=Image.ADAPTIVE))
 
     plt.close(fig_g)
-    gif_path = out_dir / f"redatuming_disk_collar_{speed_mode}.gif"
+    gif_path = out_dir / f"redatuming_disk_collar_{tag}.gif"
     gif_frames[0].save(
         gif_path,
         save_all=True,
         append_images=gif_frames[1:],
-        duration=120,
+        duration=100,
         loop=0,
     )
-    print(f"\nSaved disk demo outputs:\n  {snap_path}\n  {gif_path}")
+    print(f"\nSaved disk demo outputs in {time.perf_counter() - t_wall0:.1f}s total:\n  {snap_path}\n  {gif_path}")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Disk annular-collar multi-bounce redatuming demo.")
-    parser.add_argument("--speed", choices=["constant", "core-lens"], default="constant")
+    parser.add_argument("--tier", choices=["baseline", "tier3"], default="baseline")
+    parser.add_argument("--speed", choices=["constant", "core-lens", "two-lenses"], default="constant")
     parser.add_argument("--pde-form", choices=["divergence", "non_divergence"], default="divergence")
-    parser.add_argument("--T", type=float, default=6.0)
-    parser.add_argument("--dt-s", type=float, default=0.04)
-    parser.add_argument("--r-collar", type=float, default=0.40)
-    parser.add_argument("--n-xs", type=int, default=32)
-    parser.add_argument("--h-scale-full", type=float, default=0.14)
-    parser.add_argument("--h-scale-loc", type=float, default=0.16)
-    parser.add_argument("--alpha", type=float, default=1e-5)
-    parser.add_argument("--n-workers", type=int, default=8)
-    parser.add_argument("--frame-stride", type=int, default=2)
+    parser.add_argument("--T", type=float, default=None)
+    parser.add_argument("--dt-s", type=float, default=None)
+    parser.add_argument("--r-collar", type=float, default=None)
+    parser.add_argument("--n-panels", type=int, default=None)
+    parser.add_argument("--control-degree", type=int, default=None)
+    parser.add_argument("--rec-per-panel", type=int, default=None)
+    parser.add_argument("--h-scale-full", type=float, default=None)
+    parser.add_argument("--h-scale-loc", type=float, default=None)
+    parser.add_argument("--alpha", type=float, default=None)
+    parser.add_argument("--n-workers", type=int, default=None)
+    parser.add_argument("--frame-stride", type=int, default=None)
+    parser.add_argument("--h5-cache", type=Path, default=None)
     parser.add_argument("--out-dir", type=Path, default=Path("outputs"))
     args = parser.parse_args()
     run_disk_demo(
+        tier=args.tier,
         speed_mode=args.speed,
         pde_form=args.pde_form,
         T=args.T,
         dt_s=args.dt_s,
         r_collar=args.r_collar,
-        n_xs=args.n_xs,
+        n_panels=args.n_panels,
+        control_degree=args.control_degree,
+        rec_per_panel=args.rec_per_panel,
         h_scale_full=args.h_scale_full,
         h_scale_loc=args.h_scale_loc,
         alpha=args.alpha,
         n_workers=args.n_workers,
         frame_stride=args.frame_stride,
+        h5_cache=args.h5_cache,
         out_dir=args.out_dir,
     )
 
