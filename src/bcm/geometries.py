@@ -9,7 +9,7 @@ from typing import Any, Callable
 from mpi4py import MPI
 import numpy as np
 
-from wave_solver.meshing import MeshBundle, create_adapted_gmsh_mesh
+from wave_solver.meshing import BoundaryRefinementSpec, MeshBundle, create_adapted_gmsh_mesh
 from wave_solver.sources import eval_speed_at_points
 
 
@@ -50,6 +50,7 @@ def create_adapted_quarter_annulus_2d(
     comm: MPI.Comm = MPI.COMM_WORLD,
     mesh_order: int = 2,
     high_order_optimize: int = 2,
+    boundary_refinement: BoundaryRefinementSpec | None = None,
 ) -> MeshBundle:
     """Create a 2D adapted quarter-annulus ``{(x, y) : r_inner <= r <= r_outer, x >= cx, y >= cy}``.
 
@@ -115,6 +116,7 @@ def create_adapted_quarter_annulus_2d(
         model_name="adapted_quarter_annulus_2d",
         mesh_order=mesh_order,
         high_order_optimize=high_order_optimize,
+        boundary_refinement=boundary_refinement,
     )
 
 
@@ -132,6 +134,7 @@ def create_adapted_disk_with_arc_2d(
     h_gamma: float | None = None,
     transition_width: float = 0.35,
     include_midpoint_vertex: bool = False,
+    boundary_refinement: BoundaryRefinementSpec | None = None,
 ) -> MeshBundle:
     """Create a curved 2D disk with a tagged active circular arc ``Gamma`` on its boundary.
 
@@ -209,6 +212,7 @@ def create_adapted_disk_with_arc_2d(
         model_name="adapted_disk_with_arc_2d",
         mesh_order=mesh_order,
         high_order_optimize=high_order_optimize,
+        boundary_refinement=boundary_refinement,
     )
 
 
@@ -226,6 +230,7 @@ def create_adapted_rectangle_with_active_top_2d(
     h_gamma: float | None = None,
     transition_width: float = 0.35,
     receiver_x: tuple[float, float] | None = None,
+    boundary_refinement: BoundaryRefinementSpec | None = None,
 ) -> MeshBundle:
     """Create a 2D adapted rectangle with an exact tagged active segment ``Gamma`` on its top edge.
 
@@ -330,6 +335,7 @@ def create_adapted_rectangle_with_active_top_2d(
         model_name="adapted_rectangle_active_top_2d",
         mesh_order=mesh_order,
         high_order_optimize=high_order_optimize,
+        boundary_refinement=boundary_refinement,
     )
 
 

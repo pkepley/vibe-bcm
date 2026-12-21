@@ -32,6 +32,7 @@ from scipy.spatial import cKDTree
 from bcm import (
     CircularArcCurve,
     CubicBSplineBasis,
+    DiscreteReceiverArray,
     FEniCSxEikonalOracle,
     GeometricBoundaryBasis,
     TraceDataset,
@@ -54,7 +55,7 @@ from bcm import (
     record_response_tensor,
     recover_wave_speed,
 )
-from wave_solver import SolverConfig, TimeStepperConfig
+from wave_solver import BoundaryRefinementSpec, SolverConfig, TimeStepperConfig
 from wave_solver.meshing import create_adapted_disk_2d
 
 
@@ -342,6 +343,12 @@ def main() -> None:
         default="variational",
         help="D-to-N boundary flux acquisition mode: 'variational' (default), 'consistent_flux' (3b pointwise Gresho-Sani), or 'direct_gradient' (pointwise nu.grad u).",
     )
+    parser.add_argument(
+        "--elements-per-panel",
+        type=float,
+        default=None,
+        help="Optional boundary mesh supersampling ratio (FEM edges per control panel near receivers; defaults to 2.5 when --flux-mode != variational).",
+    )
     parser.add_argument("--force-record", action="store_true", help="Re-record forward traces even if archive exists.")
     parser.add_argument("--output-dir", type=Path, default=Path("outputs"))
     args = parser.parse_args()
@@ -377,6 +384,17 @@ def main() -> None:
 
     curve = CircularArcCurve(center=(0.0, 0.0), radius=1.0, closed=True)
     gb = GeometricBoundaryBasis(curve, n_panels=n_panels, degree=1)
+    epp_eff = (
+        float(args.elements_per_panel)
+        if args.elements_per_panel is not None
+        else (2.5 if (bc_type == "dirichlet" and flux_mode != "variational") else 0.0)
+    )
+    bdy_ref = None
+    if epp_eff > 0.0:
+        ref_rec = DiscreteReceiverArray.uniform(curve, n_receivers=4 * n_panels, quadrature="gauss_panel")
+        bdy_ref = BoundaryRefinementSpec.from_panel_width(
+            ref_rec.coords, gb.h_panel, elements_per_panel=epp_eff, transition_width=0.20
+        )
     mesh_fn = partial(
         create_adapted_disk_2d,
         center=(0.0, 0.0),
@@ -386,6 +404,7 @@ def main() -> None:
         h_min=0.032,
         h_max=0.11,
         mesh_order=2,
+        boundary_refinement=bdy_ref,
     )
     tc = TimeStepperConfig.suzuki4(dt=grid.dt_r, t_end=2.0 * T)
     sc = SolverConfig(degree=2)
@@ -416,7 +435,11 @@ def main() -> None:
             f"n_workers={args.workers}) -> {archive_path} ...",
             flush=True,
         )
-        rec_ov = 12.0 if (bc_type == "dirichlet" and flux_mode != "variational") else 4.0
+        rec_ov = (
+            max(12.0, round(10.0 * epp_eff))
+            if (bc_type == "dirichlet" and flux_mode != "variational")
+            else 4.0
+        )
         fac = WaveSolverWorkerFactory(
             mesh_factory=mesh_fn,
             time_config=tc,

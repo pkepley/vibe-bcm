@@ -30,8 +30,35 @@ from bcm import (
     pick_boundary_distances_from_traces,
     record_response_tensor,
 )
-from wave_solver import SolverConfig, TimeStepperConfig
-from wave_solver.meshing import create_adapted_disk_2d
+from wave_solver import BoundaryRefinementSpec, SolverConfig, TimeStepperConfig
+from wave_solver.meshing import compute_cell_midpoints, compute_cell_sizes, create_adapted_disk_2d
+
+
+def test_boundary_refinement_spec_supersamples_near_receivers() -> None:
+    """Verify BoundaryRefinementSpec refines FEM edges near receivers while keeping bulk coarse."""
+    from mpi4py import MPI
+
+    curve = CircularArcCurve(center=(0.0, 0.0), radius=1.0, closed=True)
+    rec = DiscreteReceiverArray.uniform(curve, n_receivers=64, quadrature="gauss_panel")
+    spec = BoundaryRefinementSpec.from_panel_width(
+        rec.coords, h_panel=0.15, elements_per_panel=2.5, transition_width=0.25
+    )
+    b_coarse = create_adapted_disk_2d(
+        center=(0.0, 0.0), radius=1.0, c_func=1.0, h_scale=0.18, h_min=0.12, h_max=0.22,
+        comm=MPI.COMM_SELF, mesh_order=2,
+    )
+    b_ref = create_adapted_disk_2d(
+        center=(0.0, 0.0), radius=1.0, c_func=1.0, h_scale=0.18, h_min=0.12, h_max=0.22,
+        comm=MPI.COMM_SELF, mesh_order=2, boundary_refinement=spec,
+    )
+    mids = compute_cell_midpoints(b_ref.mesh)
+    sizes = compute_cell_sizes(b_ref.mesh)
+    radii = np.hypot(mids[0], mids[1])
+    h_near_bdy = float(np.median(sizes[radii > 0.90]))
+    h_interior = float(np.median(sizes[radii < 0.45]))
+    assert b_ref.mesh.topology.index_map(2).size_local > b_coarse.mesh.topology.index_map(2).size_local
+    assert h_near_bdy < 0.6 * h_interior
+    assert h_near_bdy < 1.2 * spec.h_target
 
 
 def _const_one(x: np.ndarray) -> np.ndarray:

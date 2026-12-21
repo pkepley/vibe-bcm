@@ -37,6 +37,59 @@ class MeshBundle:
     facet_tags: dmesh.MeshTags | None = None
 
 
+@dataclass(frozen=True)
+class BoundaryRefinementSpec:
+    """Geometry-agnostic Gmsh supersampling near receiver/source coordinates.
+
+    Refines the mesh to local edge length ``h_target`` near ``points`` and grades smoothly
+    (cosine ramp over ``transition_width``) back to the bulk adaptive size ``h_scale * c(x)``.
+    Eliminates source-receiver Moire aliasing when independent control panels or discrete
+    receivers on ``Gamma`` (or extended aperture ``R``) are finer than the bulk FEM mesh.
+    """
+
+    points: np.ndarray
+    h_target: float
+    transition_width: float = 0.25
+
+    def __post_init__(self) -> None:
+        pts = np.asarray(self.points, dtype=np.float64)
+        if pts.ndim == 1:
+            pts = pts.reshape(1, -1)
+        if pts.ndim != 2 or pts.shape[0] == 0 or pts.shape[1] not in (2, 3):
+            raise ValueError(
+                f"BoundaryRefinementSpec.points must have shape (N, 2) or (N, 3) with N >= 1, got {pts.shape}."
+            )
+        if pts.shape[1] == 2:
+            pts = np.column_stack([pts, np.zeros(pts.shape[0], dtype=np.float64)])
+        else:
+            pts = np.ascontiguousarray(pts, dtype=np.float64)
+        object.__setattr__(self, "points", pts)
+        if float(self.h_target) <= 0.0:
+            raise ValueError(f"h_target must be > 0, got {self.h_target}")
+        if float(self.transition_width) <= 0.0:
+            raise ValueError(f"transition_width must be > 0, got {self.transition_width}")
+
+    @classmethod
+    def from_panel_width(
+        cls,
+        points: np.ndarray,
+        h_panel: float,
+        *,
+        elements_per_panel: float = 2.5,
+        transition_width: float | None = None,
+    ) -> BoundaryRefinementSpec:
+        """Construct supersampling spec targeting ``elements_per_panel`` FEM edges per control panel."""
+        epp = float(elements_per_panel)
+        if epp <= 0.0:
+            raise ValueError(f"elements_per_panel must be > 0, got {elements_per_panel}")
+        hp = float(h_panel)
+        if hp <= 0.0:
+            raise ValueError(f"h_panel must be > 0, got {h_panel}")
+        h_tgt = hp / epp
+        tw = max(3.0 * hp, 0.20) if transition_width is None else float(transition_width)
+        return cls(points=points, h_target=h_tgt, transition_width=tw)
+
+
 @dataclass
 class CFLDiagnostics:
     """Local cell-wise mesh size, wave speed, and CFL statistics."""
@@ -161,12 +214,15 @@ def create_adapted_gmsh_mesh(
     model_name: str = "adapted_wave_domain",
     mesh_order: int = 1,
     high_order_optimize: int = 2,
+    boundary_refinement: BoundaryRefinementSpec | None = None,
 ) -> MeshBundle:
     """Generate a 2D/3D simplicial mesh in Gmsh with local size ``h(x) = clip(h_scale * c(x))``.
 
     ``geometry_fn(gmsh)`` should construct the OCC geometry, synchronize it, and assign
     physical groups of dimension ``gdim`` (domain) and ``gdim - 1`` (boundary).
     Set ``mesh_order > 1`` to generate isoparametric curved higher-order meshes.
+    Pass ``boundary_refinement`` (a ``BoundaryRefinementSpec``) to smoothly supersample the mesh
+    near receiver/source coordinates independently of the geometry.
     """
     import gmsh
 
@@ -187,8 +243,23 @@ def create_adapted_gmsh_mesh(
             gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
             gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
             gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0)
-            gmsh.option.setNumber("Mesh.MeshSizeMin", float(h_min))
+            eff_h_min = (
+                min(float(h_min), float(boundary_refinement.h_target))
+                if boundary_refinement is not None
+                else float(h_min)
+            )
+            gmsh.option.setNumber("Mesh.MeshSizeMin", eff_h_min)
             gmsh.option.setNumber("Mesh.MeshSizeMax", float(h_max))
+
+            ref_tree = None
+            ref_h_tgt = 0.0
+            ref_width = 1.0
+            if boundary_refinement is not None:
+                from scipy.spatial import cKDTree
+
+                ref_tree = cKDTree(boundary_refinement.points)
+                ref_h_tgt = float(boundary_refinement.h_target)
+                ref_width = float(boundary_refinement.transition_width)
 
             pt_buf = np.zeros((3, 1), dtype=np.float64)
 
@@ -201,7 +272,16 @@ def create_adapted_gmsh_mesh(
                 c_val = float(eval_speed_at_points(c_func, pt_buf)[0])
                 if c_val <= 0.0:
                     raise ValueError(f"Non-positive wave speed {c_val} at ({x}, {y}, {z})")
-                return float(np.clip(h_scale * c_val, h_min, h_max))
+                h_val = float(np.clip(h_scale * c_val, h_min, h_max))
+                if ref_tree is not None:
+                    d_ref = float(ref_tree.query((x, y, z), k=1)[0])
+                    if d_ref < ref_width:
+                        s = d_ref / ref_width
+                        blend = 0.5 * (1.0 - math.cos(math.pi * s))
+                        h_bdy = ref_h_tgt + (h_val - ref_h_tgt) * blend
+                        if h_bdy < h_val:
+                            h_val = h_bdy
+                return float(max(eff_h_min, min(h_val, float(h_max))))
 
             gmsh.model.mesh.setSizeCallback(_size_callback)
             gmsh.model.mesh.generate(gdim)
@@ -240,6 +320,7 @@ def create_adapted_rectangle_2d(
     h_max: float = 1.0,
     comm: MPI.Comm = MPI.COMM_WORLD,
     mesh_order: int = 1,
+    boundary_refinement: BoundaryRefinementSpec | None = None,
 ) -> MeshBundle:
     """Create a 2D adapted rectangular triangular mesh.
 
@@ -278,6 +359,7 @@ def create_adapted_rectangle_2d(
         comm=comm,
         model_name="adapted_rectangle_2d",
         mesh_order=mesh_order,
+        boundary_refinement=boundary_refinement,
     )
 
 
@@ -290,6 +372,7 @@ def create_adapted_disk_2d(
     h_max: float = 1.0,
     comm: MPI.Comm = MPI.COMM_WORLD,
     mesh_order: int = 1,
+    boundary_refinement: BoundaryRefinementSpec | None = None,
 ) -> MeshBundle:
     """Create a 2D adapted disk triangular mesh (boundary facet tag = 1)."""
 
@@ -310,6 +393,7 @@ def create_adapted_disk_2d(
         comm=comm,
         model_name="adapted_disk_2d",
         mesh_order=mesh_order,
+        boundary_refinement=boundary_refinement,
     )
 
 

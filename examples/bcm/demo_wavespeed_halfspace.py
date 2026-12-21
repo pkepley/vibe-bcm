@@ -56,7 +56,7 @@ from bcm import (
     record_response_tensor,
     recover_wave_speed,
 )
-from wave_solver import SolverConfig, TimeStepperConfig
+from wave_solver import BoundaryRefinementSpec, SolverConfig, TimeStepperConfig
 
 
 def _trace_halfspace_geodesics(
@@ -324,6 +324,12 @@ def main() -> None:
         default="variational",
         help="D-to-N boundary flux acquisition mode: 'variational' (default), 'consistent_flux' (3b pointwise Gresho-Sani), or 'direct_gradient' (pointwise nu.grad u).",
     )
+    parser.add_argument(
+        "--elements-per-panel",
+        type=float,
+        default=None,
+        help="Optional boundary mesh supersampling ratio (FEM edges per control panel near receivers; defaults to 2.5 when --flux-mode != variational).",
+    )
     parser.add_argument("--force-record", action="store_true")
     parser.add_argument("--output-dir", type=Path, default=Path("outputs"))
     args = parser.parse_args()
@@ -376,6 +382,22 @@ def main() -> None:
 
     gamma_curve = LineSegmentCurve(start=(gamma_x[0], 0.0), end=(gamma_x[1], 0.0), outward_normal_vec=(0.0, 1.0))
     gb = GeometricBoundaryBasis(gamma_curve, n_panels=72, degree=1)  # h_x = 6/72 = 0.0833, n_xs = 73 (71 H01)
+    epp_eff = (
+        float(args.elements_per_panel)
+        if args.elements_per_panel is not None
+        else (2.5 if (bc_type == "dirichlet" and flux_mode != "variational") else 0.0)
+    )
+    bdy_ref = None
+    if epp_eff > 0.0:
+        R_ref_curve = LineSegmentCurve(
+            start=(receiver_x[0], 0.0), end=(receiver_x[1], 0.0), outward_normal_vec=(0.0, 1.0)
+        )
+        ref_pts = DiscreteReceiverArray.uniform(
+            R_ref_curve, n_receivers=int(round(40.0 * (receiver_x[1] - receiver_x[0]))), quadrature="gauss_panel"
+        ).coords
+        bdy_ref = BoundaryRefinementSpec.from_panel_width(
+            ref_pts, gb.h_panel, elements_per_panel=epp_eff, transition_width=0.25
+        )
 
     mesh_fn = partial(
         create_adapted_rectangle_with_active_top_2d,
@@ -388,6 +410,7 @@ def main() -> None:
         h_min=0.055,
         h_max=0.16,
         mesh_order=1,
+        boundary_refinement=bdy_ref,
     )
     tc = TimeStepperConfig.suzuki4(dt=grid.dt_r, t_end=2.0 * T)
     sc = SolverConfig(degree=2)
@@ -420,7 +443,11 @@ def main() -> None:
             f"R={receiver_x}, n_workers={args.workers}) -> {archive_path} ...",
             flush=True,
         )
-        rec_ov = 12.0 if (bc_type == "dirichlet" and flux_mode != "variational") else 4.0
+        rec_ov = (
+            max(12.0, round(10.0 * epp_eff))
+            if (bc_type == "dirichlet" and flux_mode != "variational")
+            else 4.0
+        )
         ext_rec_R = None
         if bc_type == "dirichlet" and flux_mode != "variational":
             R_curve = LineSegmentCurve(
@@ -428,7 +455,7 @@ def main() -> None:
                 end=(receiver_x[1], 0.0),
                 outward_normal_vec=(0.0, 1.0),
             )
-            n_rec_R = int(round(96.0 * (receiver_x[1] - receiver_x[0])))
+            n_rec_R = int(round((rec_ov / gb.h_panel) * (receiver_x[1] - receiver_x[0])))
             if n_rec_R % 2 == 1:
                 n_rec_R += 1
             ext_rec_R = DiscreteReceiverArray.uniform(

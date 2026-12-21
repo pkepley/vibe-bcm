@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from wave_solver.config import SolutionHistory, SolverConfig, TimeStepperConfig
 from wave_solver.meshing import (
+    BoundaryRefinementSpec,
     CFLDiagnostics,
     MeshBundle,
     compute_cell_midpoints,
@@ -77,6 +78,7 @@ __all__ = [
     "compile_time_source",
     "eval_speed_at_points",
     # meshing
+    "BoundaryRefinementSpec",
     "MeshBundle",
     "CFLDiagnostics",
     "create_uniform_mesh",
