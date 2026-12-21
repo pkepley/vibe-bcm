@@ -90,6 +90,7 @@ def pick_boundary_distances_from_traces(
     conservative_shift: float = 0.0,
     enforce_metric_closure: bool = True,
     bc_type: Literal["neumann", "dirichlet"] = "neumann",
+    spline_degree: int = 3,
 ) -> FirstArrivalResult:
     """Estimate symmetric boundary-to-boundary travel times ``D_gamma[k, j]`` purely from recorded traces.
 
@@ -215,17 +216,20 @@ def pick_boundary_distances_from_traces(
         dtype=np.float64,
     )
     t_self_peak = float(np.median(t_self_all))
+    p_deg = int(spline_degree)
+    if p_deg < 2:
+        raise ValueError(f"spline_degree must be >= 2, got {spline_degree}")
     if self_peak_offset_dt_s is not None:
         t_cal = max(0.0, t_self_peak - float(self_peak_offset_dt_s) * float(dt_s))
     elif bc_type == "dirichlet":
-        # Exact cubic B-spline center (2.0 * dt_s) preserved by zero-phase Gaussian smoothing
-        t_cal = 2.0 * float(dt_s)
+        # Exact cardinal B-spline center 0.5 * (p + 1) * dt_s preserved by zero-phase Gaussian smoothing
+        t_cal = 0.5 * float(p_deg + 1) * float(dt_s)
     else:
-        t_cal = max(0.0, t_self_peak - 1.5 * float(dt_s))
+        t_cal = max(0.0, t_self_peak - 0.5 * float(p_deg) * float(dt_s))
 
     D_hat = np.full((n_xs, n_xs), np.nan, dtype=np.float64)
     np.fill_diagonal(D_hat, 0.0)
-    t_horizon = float(t_arr[-1]) - 3.0 * float(dt_s)
+    t_horizon = float(t_arr[-1]) - float(p_deg) * float(dt_s)
 
     for k in range(n_xs):
         for j in range(n_xs):

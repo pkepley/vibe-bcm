@@ -611,6 +611,7 @@ class TraceDataset:
     receiver_weights: np.ndarray | None = None
     b_x_coords: np.ndarray | None = None
     d_normal: np.ndarray | None = None
+    spline_degree: int = 3
 
     @property
     def n_xs(self) -> int:
@@ -622,7 +623,7 @@ class TraceDataset:
 
     @property
     def basis(self) -> CubicBSplineBasis:
-        return CubicBSplineBasis(T=self.T, n_ts=self.n_ts)
+        return CubicBSplineBasis(T=self.T, n_ts=self.n_ts, degree=int(self.spline_degree))
 
     @property
     def grid(self) -> RecordingGrid:
@@ -660,6 +661,7 @@ class TraceDataset:
                 "control_basis_json": np.array(basis_json),
                 "pde_form": np.array(str(self.pde_form)),
                 "bc_type": np.array(str(self.bc_type)),
+                "spline_degree": np.int64(self.spline_degree),
             }
             if self.U_rec is not None:
                 payload["U_rec"] = np.asarray(self.U_rec, dtype=np.float64)
@@ -765,6 +767,7 @@ class TraceDataset:
                 hf.attrs["substeps_per_spline"] = int(self.substeps_per_spline)
                 hf.attrs["pde_form"] = str(self.pde_form)
                 hf.attrs["bc_type"] = str(self.bc_type)
+                hf.attrs["spline_degree"] = int(self.spline_degree)
                 hf.attrs["metadata_json"] = meta_json
                 if basis_json:
                     hf.attrs["control_basis_json"] = basis_json
@@ -827,6 +830,11 @@ class TraceDataset:
                 d_normal = (
                     np.asarray(data["d_normal"], dtype=np.float64) if "d_normal" in data else None
                 )
+                spline_degree = (
+                    int(data["spline_degree"])
+                    if "spline_degree" in data
+                    else int(meta.get("spline_degree", 3))
+                )
                 return cls(
                     D=np.asarray(data["D"], dtype=np.float64),
                     T=float(data["T"]),
@@ -850,6 +858,7 @@ class TraceDataset:
                     receiver_weights=rec_weights,
                     b_x_coords=b_x_coords,
                     d_normal=d_normal,
+                    spline_degree=spline_degree,
                 )
 
         if suffix in (".h5", ".hdf5"):
@@ -899,6 +908,7 @@ class TraceDataset:
                 cb = GeometricBoundaryBasis.from_dict(json.loads(cb_json)) if cb_json else None
                 pde_form = str(hf.attrs.get("pde_form", meta.get("pde_form", "divergence")))
                 bc_type_h5: Any = str(hf.attrs.get("bc_type", meta.get("bc_type", "neumann")))
+                spline_degree_h5 = int(hf.attrs.get("spline_degree", meta.get("spline_degree", 3)))
                 return cls(
                     D=D,
                     T=float(hf.attrs["T"]),
@@ -922,6 +932,7 @@ class TraceDataset:
                     receiver_weights=rec_weights,
                     b_x_coords=b_x_coords,
                     d_normal=d_normal,
+                    spline_degree=spline_degree_h5,
                 )
 
         raise ValueError(f"Unsupported archive suffix {suffix!r}; use '.h5', '.hdf5', or '.npz'.")
@@ -1695,6 +1706,7 @@ def record_response_tensor(
     inv_disc = {
         "n_xs": int(D.shape[0]),
         "n_ts": int(basis.n_ts),
+        "spline_degree": int(basis.degree),
         "T": float(basis.T),
         "dt_s": float(basis.dt_s),
         "dt_r": float(grid.dt_r),
@@ -1706,6 +1718,7 @@ def record_response_tensor(
             "n_xs": int(D.shape[0]),
             "n_fem": int(n_fem),
             "n_tr": int(grid.n_tr),
+            "spline_degree": int(basis.degree),
             "n_workers": int(n_workers),
             "record_wall_time": float(elapsed),
             "max_projection_distance": float(max_proj_dist),
@@ -1740,6 +1753,7 @@ def record_response_tensor(
         receiver_weights=rec_weights,
         b_x_coords=b_x_coords_val,
         d_normal=d_normal_val,
+        spline_degree=int(basis.degree),
     )
     if archive_path is not None:
         dataset.save(archive_path, compression=compression)

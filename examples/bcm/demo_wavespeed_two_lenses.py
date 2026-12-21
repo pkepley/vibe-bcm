@@ -135,7 +135,7 @@ def _plot_results(
     ax.set_aspect("equal")
     ax.set_xlim(-1.08, 1.08)
     ax.set_ylim(-1.08, 1.08)
-    ax.set_title(f"Semi-Geodesic Coordinate Grid ({title_tag})")
+    ax.set_title("Reconstructed vs. Exact Rays")
     ax.set_xlabel("$x_1$")
     ax.set_ylabel("$x_2$")
     ax.legend(loc="lower left", fontsize=8.5)
@@ -163,8 +163,14 @@ def _plot_results(
     ax2.set_title(f"Coordinate Error (pre-cut RMSE = {rmse_phi:.4f})")
     ax2.set_xlabel("$x_1$")
     ax2.set_ylabel("$x_2$")
-    fig.tight_layout()
-    fig.savefig(out_dir / f"wavespeed_two_lenses_coord_grid{suffix}.png", dpi=160)
+    fig.suptitle(f"Semi-Geodesic Coordinate Grid ({title_tag})", fontsize=12)
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.94))
+    fig.savefig(
+        out_dir / f"wavespeed_two_lenses_coord_grid{suffix}.png",
+        dpi=160,
+        bbox_inches="tight",
+        pad_inches=0.12,
+    )
     plt.close(fig)
 
     # 2. 2D reconstructed wave speed vs true wave speed
@@ -203,7 +209,7 @@ def _plot_results(
     plt.colorbar(im0, ax=axes[0], shrink=0.85)
 
     im1 = axes[1].pcolormesh(X1, X2, c_rec_grid, shading="auto", cmap="coolwarm", norm=c_norm)
-    axes[1].set_title(f"Reconstructed $\\hat{{c}}$ ({title_tag})")
+    axes[1].set_title(r"Reconstructed $\hat{c}(x)$")
     plt.colorbar(im1, ax=axes[1], shrink=0.85)
 
     im2 = axes[2].pcolormesh(X1, X2, err_grid, shading="auto", cmap="inferno", vmin=0.0, vmax=0.30)
@@ -211,8 +217,14 @@ def _plot_results(
     cart_rmse = float(np.sqrt(np.mean(err_grid[valid_cart] ** 2))) if np.any(valid_cart) else float("nan")
     axes[2].set_title(f"$|\\hat{{c}} - c|$ (Cartesian RMSE = {cart_rmse:.4f})")
     plt.colorbar(im2, ax=axes[2], shrink=0.85)
-    fig.tight_layout()
-    fig.savefig(out_dir / f"wavespeed_two_lenses_2d{suffix}.png", dpi=160)
+    fig.suptitle(f"Two-Lens Disk Wave Speed Recovery ({title_tag})", fontsize=12)
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.93))
+    fig.savefig(
+        out_dir / f"wavespeed_two_lenses_2d{suffix}.png",
+        dpi=160,
+        bbox_inches="tight",
+        pad_inches=0.12,
+    )
     plt.close(fig)
 
     # 3. 1D ray slices along 4 representative angles (fast lens, slow lens, two background rays)
@@ -248,8 +260,13 @@ def _plot_results(
         ax_r.grid(True, alpha=0.3)
         ax_r.legend(fontsize=8.5)
     fig.suptitle(f"Two-Lens Disk Wave Speed Ray Profiles ({title_tag})", fontsize=12)
-    fig.tight_layout()
-    fig.savefig(out_dir / f"wavespeed_two_lenses_rays{suffix}.png", dpi=160)
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.95))
+    fig.savefig(
+        out_dir / f"wavespeed_two_lenses_rays{suffix}.png",
+        dpi=160,
+        bbox_inches="tight",
+        pad_inches=0.12,
+    )
     plt.close(fig)
 
 
@@ -304,7 +321,20 @@ def main() -> None:
     parser.add_argument(
         "--robust-spline",
         action="store_true",
-        help="Enable cap-volume weighting and 2nd-difference Morozov discrepancy guard in recover_wave_speed.",
+        help="Enable cap-volume weighting and 3rd-difference Morozov discrepancy guard in recover_wave_speed.",
+    )
+    parser.add_argument(
+        "--spline-degree",
+        type=int,
+        choices=(3, 4, 5),
+        default=3,
+        help="Temporal cardinal B-spline degree p (3=cubic default, 4=quartic, 5=quintic).",
+    )
+    parser.add_argument(
+        "--substeps",
+        type=int,
+        default=None,
+        help="Recording substeps per spline interval (default: 10 for D-to-N, 4 for N-to-D).",
     )
     parser.add_argument("--force-record", action="store_true", help="Re-record forward traces even if archive exists.")
     parser.add_argument("--output-dir", type=Path, default=Path("outputs"))
@@ -312,21 +342,24 @@ def main() -> None:
 
     t_start = time.perf_counter()
     bc_type: str = args.bc_type
+    p_deg: int = int(args.spline_degree)
     bc_suffix = "_dton" if bc_type == "dirichlet" else ""
+    deg_suffix = f"_p{p_deg}" if p_deg != 3 else ""
     alpha_arg = float(args.alpha) if args.alpha is not None else None
     c_fn = make_two_lens_speed()
     T = 0.80
-    n_ts = 77  # dt_s = 0.010 -> 4*dt_s = 0.04 <= s_min = 0.05
-    substeps = 10 if bc_type == "dirichlet" else 4
+    n_intervals = 80  # fixed dt_s = 0.010 across spline degrees p in {3, 4, 5}
+    n_ts = n_intervals - p_deg  # 77 for p=3, 76 for p=4, 75 for p=5
+    substeps = int(args.substeps) if args.substeps is not None else (10 if bc_type == "dirichlet" else 4)
     n_panels = 80
-    basis = CubicBSplineBasis(T=T, n_ts=n_ts)
+    basis = CubicBSplineBasis(T=T, n_ts=n_ts, degree=p_deg)
     grid = basis.recording_grid(substeps_per_spline=substeps)
 
     is_disc = args.acquisition_mode == "discrete_receivers"
     archive_name = (
-        f"wavespeed_two_lenses_nondiv_discrete{bc_suffix}.h5"
+        f"wavespeed_two_lenses_nondiv_discrete{bc_suffix}{deg_suffix}.h5"
         if is_disc
-        else f"wavespeed_two_lenses_nondiv_galerkin{bc_suffix}.h5"
+        else f"wavespeed_two_lenses_nondiv_galerkin{bc_suffix}{deg_suffix}.h5"
     )
     archive_path = args.output_dir / archive_name
 
@@ -492,6 +525,7 @@ def main() -> None:
                 U_rec=ds.U_rec,
                 receiver_coords=ds.receiver_coords,
                 bc_type=ds.bc_type,
+                spline_degree=ds.spline_degree,
             )
             dist_provider = make_first_arrival_provider(fa)
             print(
@@ -510,7 +544,9 @@ def main() -> None:
         pick = ord_idx[np.linspace(0, ord_idx.size, min(40, ord_idx.size), endpoint=False).astype(int)]
         y_coords = all_xy[pick]
 
-        s_grid = np.linspace(0.05, 0.675, 26)
+        s_min = max(0.05, ds.basis.support_end_psi0)
+        n_s_grid = max(16, int(round((0.675 - s_min) / 0.025)) + 1)
+        s_grid = np.linspace(s_min, 0.675, n_s_grid)
         h = float(args.h_mult) * ds.dt_s
 
         print(
@@ -562,13 +598,14 @@ def main() -> None:
         reg_sfx = "_h1" if args.reg_norm == "h1" else ""
         spl_sfx = "_wspl" if args.robust_spline else ""
         noise_sfx = "" if args.noise_rel == 0.0 else f"_noise{args.noise_rel:.0e}".replace("-", "m")
-        suffix = f"{bc_suffix}{reg_sfx}{spl_sfx}{noise_sfx}"
+        suffix = f"{bc_suffix}{deg_suffix}{reg_sfx}{spl_sfx}{noise_sfx}"
+        deg_tag = f", p={ds.spline_degree}" if ds.spline_degree != 3 else ""
         reg_tag = f", H1(bt={beta_t_eff:.3g},bx={beta_x_eff:.3g})" if args.reg_norm == "h1" else ""
         spl_tag = ", w-spline" if args.robust_spline else ""
         title_tag = (
-            f"{bc_type}{reg_tag}{spl_tag}, {args.distance_mode}, noise={args.noise_rel:.0e}"
+            f"{bc_type}{deg_tag}{reg_tag}{spl_tag}, {args.distance_mode}, noise={args.noise_rel:.0e}"
             if args.noise_rel > 0
-            else f"{bc_type}{reg_tag}{spl_tag}, {args.distance_mode}, clean"
+            else f"{bc_type}{deg_tag}{reg_tag}{spl_tag}, {args.distance_mode}, clean"
         )
         _plot_results(args.output_dir, suffix, ct, ws, phi_exact, before_cut, c_fn, title_tag)
         print(f"[Saved] Plots written to {args.output_dir}/wavespeed_two_lenses_*{suffix}.png", flush=True)
