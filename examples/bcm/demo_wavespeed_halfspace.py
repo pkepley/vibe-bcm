@@ -282,6 +282,11 @@ def main() -> None:
         default=None,
         help="Spatial tangential H^1 derivative weight beta_x (default (2*h_x)^2 from boundary panel spacing when --reg-norm h1).",
     )
+    parser.add_argument(
+        "--robust-spline",
+        action="store_true",
+        help="Enable cap-volume weighting and 2nd-difference Morozov discrepancy guard in recover_wave_speed.",
+    )
     parser.add_argument("--force-record", action="store_true")
     parser.add_argument("--output-dir", type=Path, default=Path("outputs"))
     args = parser.parse_args()
@@ -536,6 +541,8 @@ def main() -> None:
             anchor_boundary=True,
             mask_jacobian_folds=True,
             periodic_y=False,
+            weight_by_volume=bool(args.robust_spline),
+            discrepancy_guard=bool(args.robust_spline),
         )
 
         phi_exact, before_cut = _trace_halfspace_geodesics(oracle_ref, y_coords, ct.s_eff, c_fn)
@@ -556,13 +563,15 @@ def main() -> None:
         )
 
         reg_sfx = "_h1" if args.reg_norm == "h1" else ""
+        spl_sfx = "_wspl" if args.robust_spline else ""
         noise_sfx = "" if args.noise_rel == 0.0 else f"_noise{args.noise_rel:.0e}".replace("-", "m")
-        suffix = f"{bc_suffix}{reg_sfx}{noise_sfx}"
+        suffix = f"{bc_suffix}{reg_sfx}{spl_sfx}{noise_sfx}"
         reg_tag = f", H1(bt={beta_t_eff:.3g},bx={beta_x_eff:.3g})" if args.reg_norm == "h1" else ""
+        spl_tag = ", w-spline" if args.robust_spline else ""
         title_tag = (
-            f"{bc_type}{reg_tag}, {args.distance_mode}, noise={args.noise_rel:.0e}"
+            f"{bc_type}{reg_tag}{spl_tag}, {args.distance_mode}, noise={args.noise_rel:.0e}"
             if args.noise_rel > 0
-            else f"{bc_type}{reg_tag}, {args.distance_mode}, clean"
+            else f"{bc_type}{reg_tag}{spl_tag}, {args.distance_mode}, clean"
         )
         _plot_halfspace_results(args.output_dir, suffix, ct, ws, phi_exact, before_cut, c_fn, title_tag)
         print(f"[Saved] Plots written to {args.output_dir}/wavespeed_halfspace_*{suffix}.png", flush=True)

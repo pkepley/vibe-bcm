@@ -180,7 +180,20 @@ All candidate improvements below remain **100% blind / boundary-only** in the in
 - **Expected payoff (when $(T, 2T]$ smooth ramp-down is permitted):** Eliminates the ~3% plateau in full-domain D-to-N volume recovery and sharpens shallow wave caps near $\Gamma$.
 
 ### Investigation 5 — Inversion & Solver Refinements
-- **Cap-volume weighted spline differentiation** ([src/bcm/inversion/wavespeed.py](../src/bcm/inversion/wavespeed.py)): Weight the smoothing-spline fit of $\Phi_{c,h}(y, s)$ by cap volume $B(\boldsymbol{\psi}, 1)$ (or relative cap SNR) to down-weight noisy small-volume and near-cut-locus wave caps.
-- **Automatic boundary-driven $\alpha$ selection for Proposition 6** ([src/bcm/inversion/coord_transform.py](../src/bcm/inversion/coord_transform.py)): Extend L-curve / generalized-discrepancy selection (currently used in BDF/GIF demos) to the wave-cap difference operator so D-to-N wavespeed recovery requires no fixed relative factor (`0.008–0.01 * lambda_max`) across meshes and noise levels.
-- **Mass-lumped quad/SEM meshes (GLL-P2):** With $M_{IB} = 0$, discrete reciprocity is machine-exact ($\sim 10^{-15}$) across all time steppers and explicit `verlet`/`rk4` runs with zero linear solves per time step.
-- **Default BLAS/OpenMP thread guard in demo entry points:** Prevent accidental 30× OpenMP spin-lock slowdowns when multiple demos or worker processes run concurrently (Section 2.6).
+- **5a. Cap-volume weighted & discrepancy-guarded spline differentiation *(Completed & Benchmarked)* ([src/bcm/inversion/wavespeed.py](../src/bcm/inversion/wavespeed.py)):**
+  - Added optional `weight_by_volume: bool = False` (default `False` for backwards compatibility; enabled via `--robust-spline` in both wavespeed demos), weighting interior ray points by clipped inverse-variance cap-volume weights $(V_{ij} / \operatorname{median}(V_i))^2$ normalized to unit mean (matching $\operatorname{Var}(\Phi) \propto 1/V^2$ for the ratio $\Phi = B(\psi, x)/V$) and assigning `anchor_weight * max(w_v)` (`5.0 * max`) to the exact boundary anchor $(0, y_i)$.
+  - Added optional `discrepancy_guard: bool = False` (when `lam is None`), estimating per-ray coordinate noise $\hat{\sigma}_\Phi$ purely from the ray data via exact normalized **3rd divided differences** (which annihilate all polynomials of degree $\le 2$, giving identically zero noise estimate on clean constant-speed and constant-gradient rays, pooled with a $0.5 \times$ cross-ray median floor when $N_y \ge 5$) and raising $\lambda$ via Morozov log-bisection whenever unconstrained GCV collapses below `discrepancy_tau * sigma_Phi`.
+  - **100% blind 6/6 improvement over plain GCV under the universal $H^1$ rule (`--bc-type dirichlet --reg-norm h1 --robust-spline`):**
+
+| Benchmark & Noise | Plain GCV $c$ RMSE (Cart / Folds) | 5a `--robust-spline` $c$ RMSE (Cart / Folds) |
+| :--- | :---: | :---: |
+| Two-lenses, clean (`0`) | `0.1045` (`9.77%`, Cart `0.1024`, `4` folds) | **`0.0923`** (**`8.61%`**, Cart **`0.0970`**, **`3`** folds) |
+| Two-lenses, `1e-3` (60 dB) | `0.1439` (`13.45%`, Cart `0.1122`, `9` folds) | **`0.1168`** (**`10.88%`**, Cart **`0.1101`**, **`3`** folds) |
+| Two-lenses, `1e-2` (40 dB) | `0.4294` (`39.99%`, `193` folds) | **`0.3683`** (**`34.31%`**, **`179`** folds) |
+| Half-space, clean (`0`) | `0.1007` (`9.45%`, Cart `0.0805`, `8` folds) | **`0.0985`** (**`9.24%`**, Cart **`0.0764`**, **`5`** folds) |
+| Half-space, `1e-3` (60 dB) | `0.1105` (`10.38%`, Cart `0.0885`, `8` folds) | **`0.1035`** (**`9.71%`**, Cart **`0.0819`**, **`3`** folds) |
+| Half-space, `1e-2` (40 dB) | `0.4727` (`44.93%`, `145` folds) | **`0.4250`** (**`40.42%`**, `146` folds) |
+
+- **5b. Automatic boundary-driven $\alpha$ selection for Proposition 6** ([src/bcm/inversion/coord_transform.py](../src/bcm/inversion/coord_transform.py)): Extend L-curve / generalized-discrepancy selection (currently used in BDF/GIF demos) to the wave-cap difference operator so D-to-N wavespeed recovery requires no fixed relative factor (`0.01 * lambda_max`) across meshes and noise levels.
+- **5c. Mass-lumped quad/SEM meshes (GLL-P2):** With $M_{IB} = 0$, discrete reciprocity is machine-exact ($\sim 10^{-15}$) across all time steppers and explicit `verlet`/`rk4` runs with zero linear solves per time step.
+- **5d. Default BLAS/OpenMP thread guard in demo entry points:** Prevent accidental 30× OpenMP spin-lock slowdowns when multiple demos or worker processes run concurrently (Section 2.6).
