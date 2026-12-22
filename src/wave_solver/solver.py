@@ -30,6 +30,7 @@ from wave_solver.sources import (
 )
 
 _SIMPLICIAL_CELLS = frozenset({"interval", "triangle", "tetrahedron"})
+_TENSOR_PRODUCT_CELLS = frozenset({"quadrilateral", "hexahedron"})
 _KSP_PREFIX_COUNTER = itertools.count(1)
 
 # Symmetric Crank-Nicolson composition stage weights
@@ -142,8 +143,8 @@ class WaveSolver:
         mesh = problem.mesh
         cfg = self.solver_config
 
+        cell_name = mesh.topology.cell_name()
         if cfg.mass_lumping and cfg.degree > 1:
-            cell_name = mesh.topology.cell_name()
             if cell_name in _SIMPLICIAL_CELLS:
                 raise ValueError(
                     f"Row-sum mass lumping is not supported for CG degree {cfg.degree} on "
@@ -152,7 +153,17 @@ class WaveSolver:
                     "mass_lumping=False."
                 )
 
-        self.V = create_lagrange_space(mesh, cfg.degree, lagrange_variant=cfg.lagrange_variant)
+        eff_lagrange_variant = cfg.lagrange_variant
+        if (
+            cfg.mass_lumping
+            and cell_name in _TENSOR_PRODUCT_CELLS
+            and cfg.degree >= 2
+            and cfg.lagrange_variant == "auto"
+        ):
+            eff_lagrange_variant = "gll_warped"
+        self._eff_lagrange_variant = eff_lagrange_variant
+
+        self.V = create_lagrange_space(mesh, cfg.degree, lagrange_variant=eff_lagrange_variant)
         self.u = fem.Function(self.V, name="u")
         self.v = fem.Function(self.V, name="v")
         self.a = fem.Function(self.V, name="a")
@@ -367,7 +378,9 @@ class WaveSolver:
             assert self._inv_m_lumped is not None
             y.pointwiseMult(self._inv_m_lumped, x)
         else:
-            assert self._M_ksp is not None
+            if self._M_ksp is None:
+                assert self._M is not None
+                self._M_ksp = self._create_mass_ksp(self._M)
             self._M_ksp.solve(x, y)
             reason = self._M_ksp.getConvergedReason()
             if reason < 0:
@@ -407,12 +420,32 @@ class WaveSolver:
             mesh,
             self.problem.c,
             space_degree=speed_degree,
-            lagrange_variant=cfg.lagrange_variant,
+            lagrange_variant=self._eff_lagrange_variant,
         )
         self._c_expr = c_expr
 
-        quad_meta = (
-            {"quadrature_degree": cfg.quadrature_degree}
+        cell_name = mesh.topology.cell_name()
+        is_sem_gll = (
+            cfg.mass_lumping
+            and cell_name in _TENSOR_PRODUCT_CELLS
+            and (cfg.quadrature_rule is None or cfg.quadrature_rule.upper() == "GLL")
+        )
+        quad_meta_dict: dict[str, Any] = {}
+        if is_sem_gll:
+            quad_meta_dict["quadrature_rule"] = "GLL"
+            quad_meta_dict["quadrature_degree"] = (
+                int(cfg.quadrature_degree)
+                if cfg.quadrature_degree is not None
+                else max(1, 2 * cfg.degree - 1)
+            )
+        else:
+            if cfg.quadrature_rule is not None:
+                quad_meta_dict["quadrature_rule"] = cfg.quadrature_rule
+            if cfg.quadrature_degree is not None:
+                quad_meta_dict["quadrature_degree"] = int(cfg.quadrature_degree)
+        quad_meta = quad_meta_dict if quad_meta_dict else None
+        ds_quad_meta = (
+            {"quadrature_degree": int(cfg.quadrature_degree)}
             if cfg.quadrature_degree is not None
             else None
         )
@@ -525,7 +558,11 @@ class WaveSolver:
             else:
                 self._M = fem_petsc.assemble_matrix(M_form)
                 self._M.assemble()
-            self._M_ksp = self._create_mass_ksp(self._M)
+            # Eagerly factorize M only for explicit schemes; implicit schemes lazy-init _M_ksp if r0 != 0
+            if tc.is_explicit:
+                self._M_ksp = self._create_mass_ksp(self._M)
+            else:
+                self._M_ksp = None
 
         if is_dirichlet:
             assert (
@@ -555,7 +592,7 @@ class WaveSolver:
             V_src = self.V
         else:
             V_src = create_lagrange_space(
-                mesh, cfg.source_space_degree, lagrange_variant=cfg.lagrange_variant
+                mesh, cfg.source_space_degree, lagrange_variant=self._eff_lagrange_variant
             )
 
         rhs_terms: list[Any] = []
@@ -581,7 +618,7 @@ class WaveSolver:
                     "from facet tag IDs to boundary sources."
                 )
             ds = ufl.Measure(
-                "ds", domain=mesh, subdomain_data=self.problem.facet_tags, metadata=quad_meta
+                "ds", domain=mesh, subdomain_data=self.problem.facet_tags, metadata=ds_quad_meta
             )
             for tag, src in self.problem.f.items():
                 compiled_f = compile_time_source(
@@ -602,7 +639,7 @@ class WaveSolver:
                 mesh, V_src, self.problem.f, self._t_const, name="boundary_source"
             )
             if compiled_f is not None:
-                ds = ufl.Measure("ds", domain=mesh, metadata=quad_meta)
+                ds = ufl.Measure("ds", domain=mesh, metadata=ds_quad_meta)
                 expr_f = (
                     compiled_f.expr
                     if compiled_f.updater is not None
@@ -1212,8 +1249,9 @@ class WaveSolver:
                 "beta": tc.beta,
                 "gamma": tc.gamma,
                 "degree": cfg.degree,
-                "lagrange_variant": resolve_lagrange_variant(cfg.degree, cfg.lagrange_variant),
+                "lagrange_variant": resolve_lagrange_variant(cfg.degree, self._eff_lagrange_variant),
                 "quadrature_degree": cfg.quadrature_degree,
+                "quadrature_rule": cfg.quadrature_rule,
                 "mass_lumping": cfg.mass_lumping,
                 "mass_solver": cfg.mass_solver,
                 "linear_solver": cfg.linear_solver,
