@@ -8,10 +8,12 @@ from bcm.redatuming.collar import (
     build_collar_grid,
     build_point_eval_matrix,
     exact_linear_depth_distance,
+    exact_linear_depth_distance_3d,
 )
 from bcm.redatuming.local_solver import (
     LocalCollarPropagator,
     create_local_annulus_collar_mesh,
+    create_local_box_collar_mesh_3d,
     create_local_rectangle_collar_mesh,
 )
 from bcm.redatuming.moving_receivers import (
@@ -37,9 +39,11 @@ __all__ = [
     "build_annular_collar_grid",
     "build_point_eval_matrix",
     "exact_linear_depth_distance",
+    "exact_linear_depth_distance_3d",
     "LocalCollarPropagator",
     "create_local_rectangle_collar_mesh",
     "create_local_annulus_collar_mesh",
+    "create_local_box_collar_mesh_3d",
     "CollarControlFactor",
     "factor_collar_system",
     "solve_collar_control",

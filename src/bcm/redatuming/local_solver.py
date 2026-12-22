@@ -14,7 +14,12 @@ import scipy.sparse as sp
 from bcm.forward import WaveSolverForwardAdapter
 from bcm.geometries import create_adapted_rectangle_with_active_top_2d
 from bcm.temporal import BSplineBasis
-from wave_solver.meshing import BoundaryRefinementSpec, MeshBundle, create_adapted_gmsh_mesh
+from wave_solver.meshing import (
+    BoundaryRefinementSpec,
+    MeshBundle,
+    create_adapted_gmsh_mesh,
+    create_box_with_active_top_3d,
+)
 from wave_solver.sources import SpatialSourceLike
 
 
@@ -209,6 +214,109 @@ def create_local_annulus_collar_mesh(
         model_name="local_annulus_collar_2d",
         mesh_order=mesh_order,
         high_order_optimize=high_order_optimize,
+        boundary_refinement=boundary_refinement,
+    )
+
+
+def create_local_box_collar_mesh_3d(
+    *,
+    x_bounds_full: tuple[float, float],
+    y_bounds_full: tuple[float, float],
+    z_bounds_full: tuple[float, float],
+    gamma_x: tuple[float, float],
+    gamma_y: tuple[float, float],
+    r: float,
+    c_func: SpatialSourceLike = 1.0,
+    cell_type: str = "hex",
+    n: tuple[int, int, int] = (20, 20, 8),
+    h_scale: float = 0.22,
+    z_loc: float | None = None,
+    x_loc: tuple[float, float] | None = None,
+    y_loc: tuple[float, float] | None = None,
+    buffer_delta: float | None = None,
+    c0_linear: float = 1.0,
+    slope_linear: float | None = None,
+    c_max_collar: float | None = None,
+    h_min: float = 5e-3,
+    h_max: float = 1.0,
+    comm: MPI.Comm = MPI.COMM_SELF,
+    mesh_order: int = 1,
+    boundary_refinement: BoundaryRefinementSpec | None = None,
+    require_truncated: bool = True,
+) -> MeshBundle:
+    """Create an independent truncated 3D local collar box ``Omega_loc`` covering ``M(Gamma, r + delta)``."""
+    x0_f, x1_f = float(x_bounds_full[0]), float(x_bounds_full[1])
+    y0_f, y1_f = float(y_bounds_full[0]), float(y_bounds_full[1])
+    z0_f, z1_f = float(z_bounds_full[0]), float(z_bounds_full[1])
+    gx0, gx1 = float(gamma_x[0]), float(gamma_x[1])
+    gy0, gy1 = float(gamma_y[0]), float(gamma_y[1])
+    r_val = float(r)
+    if r_val <= 0.0:
+        raise ValueError(f"r must be positive, got {r}.")
+
+    if buffer_delta is None:
+        delta = 0.15 if cell_type.strip().lower() == "hex" else max(0.15, 1.5 * float(h_scale))
+    else:
+        delta = float(buffer_delta)
+    r_eff = r_val + delta
+
+    if z_loc is None:
+        if slope_linear is not None:
+            a = float(slope_linear)
+            c0_f = float(c0_linear)
+            depth_eff = (c0_f / a) * (math.exp(a * r_eff) - 1.0) if a > 0.0 else c0_f * r_eff
+        elif c_max_collar is not None:
+            depth_eff = float(c_max_collar) * r_eff
+        elif isinstance(c_func, (int, float, np.floating, np.integer)):
+            depth_eff = float(c_func) * r_eff
+        else:
+            raise ValueError("Provide z_loc, slope_linear, or c_max_collar for general callable c_func.")
+        z_loc_val = max(z0_f, z1_f - depth_eff)
+    else:
+        z_loc_val = float(z_loc)
+
+    if z_loc_val >= z1_f:
+        raise ValueError(f"Local bottom z_loc={z_loc_val} must be strictly below z_top={z1_f}.")
+    if require_truncated and z_loc_val <= z0_f + 1e-12:
+        raise ValueError(
+            f"Computed z_loc={z_loc_val:.4f} reached full-domain bottom z0={z0_f:.4f}; "
+            f"reduce buffer_delta or pass z_loc explicitly (or set require_truncated=False)."
+        )
+
+    def _lat_bounds(
+        full_b: tuple[float, float], gam_b: tuple[float, float], override: tuple[float, float] | None
+    ) -> tuple[float, float]:
+        if override is not None:
+            return (float(override[0]), float(override[1]))
+        if slope_linear is not None:
+            a = float(slope_linear)
+            c0_f = float(c0_linear)
+            reach = (c0_f / a) * math.sinh(a * r_eff) if a > 0.0 else c0_f * r_eff
+        elif c_max_collar is not None:
+            reach = float(c_max_collar) * r_eff
+        elif isinstance(c_func, (int, float, np.floating, np.integer)):
+            reach = float(c_func) * r_eff
+        else:
+            reach = float("inf")
+        return (max(full_b[0], gam_b[0] - reach), min(full_b[1], gam_b[1] + reach))
+
+    xl = _lat_bounds((x0_f, x1_f), (gx0, gx1), x_loc)
+    yl = _lat_bounds((y0_f, y1_f), (gy0, gy1), y_loc)
+
+    return create_box_with_active_top_3d(
+        x_bounds=xl,
+        y_bounds=yl,
+        z_bounds=(z_loc_val, z1_f),
+        gamma_x=(gx0, gx1),
+        gamma_y=(gy0, gy1),
+        cell_type=cell_type,
+        n=n,
+        c_func=c_func,
+        h_scale=h_scale,
+        h_min=h_min,
+        h_max=h_max,
+        comm=comm,
+        mesh_order=mesh_order,
         boundary_refinement=boundary_refinement,
     )
 

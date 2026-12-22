@@ -12,7 +12,7 @@ import numpy as np
 import scipy.sparse as sp
 from scipy.spatial import cKDTree
 
-from bcm.spatial import _project_to_ref_simplex
+from bcm.spatial import _project_to_ref_cell
 from bcm.temporal import quadrature_weights
 from wave_solver.meshing import _geometry_cmap, _geometry_dofmap
 from wave_solver.sources import SpatialSourceLike, eval_speed_at_points
@@ -33,13 +33,15 @@ class CollarGrid:
     dV_weights: np.ndarray
     r: float
     pde_form: Literal["divergence", "non_divergence"] = "divergence"
-    grid_shape: tuple[int, int] | None = None
+    grid_shape: tuple[int, ...] | None = None
     distances: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         pts = np.asarray(self.points, dtype=np.float64)
-        if pts.ndim != 2 or pts.shape[0] == 0 or pts.shape[1] != 2:
-            raise ValueError(f"CollarGrid.points must have shape (N_p, 2) with N_p >= 1, got {pts.shape}.")
+        if pts.ndim != 2 or pts.shape[0] == 0 or pts.shape[1] not in (2, 3):
+            raise ValueError(
+                f"CollarGrid.points must have shape (N_p, 2) or (N_p, 3) with N_p >= 1, got {pts.shape}."
+            )
         qw = np.asarray(self.quad_weights, dtype=np.float64).reshape(-1)
         dvw = np.asarray(self.dV_weights, dtype=np.float64).reshape(-1)
         if qw.size != pts.shape[0] or dvw.size != pts.shape[0]:
@@ -62,8 +64,14 @@ class CollarGrid:
         return int(self.points.shape[0])
 
     @property
+    def gdim(self) -> int:
+        return int(self.points.shape[1])
+
+    @property
     def points_3d(self) -> np.ndarray:
-        """Physical coordinates padded to shape ``(N_p, 3)`` with ``z = 0``."""
+        """Physical coordinates of shape ``(N_p, 3)`` (padded with ``z = 0`` in 2D)."""
+        if self.points.shape[1] == 3:
+            return self.points.copy()
         out = np.zeros((self.n_points, 3), dtype=np.float64)
         out[:, :2] = self.points
         return out
@@ -128,6 +136,55 @@ def exact_linear_depth_distance(
     return dist
 
 
+def exact_linear_depth_distance_3d(
+    points: np.ndarray,
+    gamma_x: tuple[float, float],
+    gamma_y: tuple[float, float],
+    *,
+    z_top: float = 0.0,
+    c0: float = 1.0,
+    slope: float = 1.0,
+) -> np.ndarray:
+    """Exact 3D Poincare half-space travel-time distance to rectangular patch ``Gamma = [gx0, gx1] x [gy0, gy1] x {z_top}`` for ``c(x, y, z) = c0 + slope * (z_top - z)``."""
+    pts = np.asarray(points, dtype=np.float64)
+    if pts.ndim == 1:
+        pts = pts.reshape(1, -1)
+    if pts.shape[1] != 3:
+        raise ValueError(f"exact_linear_depth_distance_3d expects shape (N, 3), got {pts.shape}.")
+    x = pts[:, 0]
+    y = pts[:, 1]
+    depth = float(z_top) - pts[:, 2]
+    if np.any(depth < -1e-12):
+        raise ValueError("Points lie above z_top in exact_linear_depth_distance_3d.")
+    depth = np.maximum(depth, 0.0)
+
+    gx0, gx1 = float(gamma_x[0]), float(gamma_x[1])
+    gy0, gy1 = float(gamma_y[0]), float(gamma_y[1])
+    c0_f = float(c0)
+    a = float(slope)
+    if c0_f <= 0.0:
+        raise ValueError(f"c0 must be positive, got {c0}.")
+    if a < 0.0:
+        raise ValueError(f"slope must be non-negative, got {slope}.")
+
+    dx = x - np.clip(x, gx0, gx1)
+    dy = y - np.clip(y, gy0, gy1)
+    rho2 = dx * dx + dy * dy
+
+    if a == 0.0:
+        return np.sqrt(rho2 + depth * depth) / c0_f
+
+    z0 = c0_f / a
+    z = z0 + depth
+    inside = (x >= gx0) & (x <= gx1) & (y >= gy0) & (y <= gy1)
+    dist = np.empty_like(x, dtype=np.float64)
+    dist[inside] = np.log(z[inside] / z0) / a
+    if np.any(~inside):
+        arg = 1.0 + (rho2[~inside] + depth[~inside] ** 2) / (2.0 * z[~inside] * z0)
+        dist[~inside] = np.arccosh(np.maximum(arg, 1.0)) / a
+    return dist
+
+
 def _weights_1d(coords: np.ndarray, rule: str) -> np.ndarray:
     arr = np.asarray(coords, dtype=np.float64).reshape(-1)
     if arr.size == 1:
@@ -157,6 +214,7 @@ def build_collar_grid(
     pde_form: Literal["divergence", "non_divergence"] = "divergence",
     x_coords: np.ndarray | None = None,
     y_coords: np.ndarray | None = None,
+    z_coords: np.ndarray | None = None,
     points: np.ndarray | None = None,
     quad_weights: np.ndarray | None = None,
     quadrature: str = "trapezoidal",
@@ -164,48 +222,36 @@ def build_collar_grid(
     mask_by_distance: bool = False,
     dist_tol: float = 1e-6,
     domain: dmesh.Mesh | None = None,
+    dim: int | None = None,
 ) -> CollarGrid:
-    """Construct a ``CollarGrid`` on ``M(Gamma, r)`` from structured 1D axes or explicit points.
-
-    Parameters
-    ----------
-    r:
-        Collar travel-time radius.
-    c:
-        Wave speed on ``M(Gamma, r)`` (scalar, callable accepting ``(3, N)``, or ``fem.Function``).
-        Only queried at points inside ``M(Gamma, r)``.
-    pde_form:
-        ``"divergence"`` (``dV = dx``) or ``"non_divergence"`` (``dV = c^{-2} dx``).
-    x_coords, y_coords:
-        1D strictly increasing coordinate arrays forming a 2D tensor-product collar grid.
-    points, quad_weights:
-        Explicit ``(N_p, 2)`` interior points and optional geometric weights (defaults to ones for
-        point-receiver-only Step 1 evaluation).
-    quadrature:
-        ``"trapezoidal"`` (default, matching paper Section 4.1) or ``"simpson"`` for structured grids.
-    distance_fn:
-        Optional callable ``pts_(N, 2) -> d_g(pts, Gamma)`` (e.g. ``exact_linear_depth_distance``
-        or ``oracle.distance_to_gamma``). When ``mask_by_distance=False``, asserts all points satisfy
-        ``d_g <= r + dist_tol``; when ``mask_by_distance=True``, filters points to ``d_g <= r + dist_tol``.
-    """
-    has_struct = (x_coords is not None) or (y_coords is not None)
+    """Construct a 2D or 3D ``CollarGrid`` on ``M(Gamma, r)`` from structured axes or explicit points."""
+    has_struct = (x_coords is not None) or (y_coords is not None) or (z_coords is not None)
     has_pts = points is not None
     if has_struct == has_pts:
-        raise ValueError("Provide either (x_coords, y_coords) or explicit points, not both.")
+        raise ValueError("Provide either structured coordinate axes or explicit points, not both.")
 
-    grid_shape: tuple[int, int] | None = None
+    grid_shape: tuple[int, ...] | None = None
     if has_struct:
         if x_coords is None or y_coords is None:
-            raise ValueError("Structured collar grid requires both x_coords and y_coords.")
+            raise ValueError("Structured collar grid requires at least x_coords and y_coords.")
         xs = np.asarray(x_coords, dtype=np.float64).reshape(-1)
         ys = np.asarray(y_coords, dtype=np.float64).reshape(-1)
         wx = _weights_1d(xs, quadrature)
         wy = _weights_1d(ys, quadrature)
-        XX, YY = np.meshgrid(xs, ys, indexing="xy")  # (ny, nx)
-        WW = np.outer(wy, wx)  # (ny, nx)
-        pts_2d = np.column_stack([XX.ravel(), YY.ravel()])
-        qw = WW.ravel()
-        grid_shape = (int(ys.size), int(xs.size))
+        if z_coords is not None:
+            zs = np.asarray(z_coords, dtype=np.float64).reshape(-1)
+            wz = _weights_1d(zs, quadrature)
+            ZZ, YY, XX = np.meshgrid(zs, ys, xs, indexing="ij")  # (nz, ny, nx)
+            WW = wz[:, None, None] * wy[None, :, None] * wx[None, None, :]
+            pts_nd = np.column_stack([XX.ravel(), YY.ravel(), ZZ.ravel()])
+            qw = WW.ravel()
+            grid_shape = (int(zs.size), int(ys.size), int(xs.size))
+        else:
+            XX, YY = np.meshgrid(xs, ys, indexing="xy")  # (ny, nx)
+            WW = np.outer(wy, wx)  # (ny, nx)
+            pts_nd = np.column_stack([XX.ravel(), YY.ravel()])
+            qw = WW.ravel()
+            grid_shape = (int(ys.size), int(xs.size))
     else:
         assert points is not None
         pts_arr = np.asarray(points, dtype=np.float64)
@@ -213,25 +259,35 @@ def build_collar_grid(
             pts_arr = pts_arr.reshape(1, -1)
         if pts_arr.shape[1] not in (2, 3):
             raise ValueError(f"Expected points of shape (N_p, 2) or (N_p, 3), got {pts_arr.shape}.")
-        pts_2d = np.ascontiguousarray(pts_arr[:, :2], dtype=np.float64)
+        if dim is not None:
+            use_3d = int(dim) == 3
+        else:
+            use_3d = pts_arr.shape[1] == 3 and bool(np.any(pts_arr[:, 2] != 0.0))
+        if use_3d:
+            if pts_arr.shape[1] == 3:
+                pts_nd = np.ascontiguousarray(pts_arr, dtype=np.float64)
+            else:
+                pts_nd = np.column_stack([pts_arr, np.zeros(pts_arr.shape[0], dtype=np.float64)])
+        else:
+            pts_nd = np.ascontiguousarray(pts_arr[:, :2], dtype=np.float64)
         if quad_weights is None:
-            qw = np.ones(pts_2d.shape[0], dtype=np.float64)
+            qw = np.ones(pts_nd.shape[0], dtype=np.float64)
         else:
             qw = np.asarray(quad_weights, dtype=np.float64).reshape(-1)
 
     dists: np.ndarray | None = None
     if distance_fn is not None:
-        dists = np.asarray(distance_fn(pts_2d), dtype=np.float64).reshape(-1)
-        if dists.size != pts_2d.shape[0]:
+        dists = np.asarray(distance_fn(pts_nd), dtype=np.float64).reshape(-1)
+        if dists.size != pts_nd.shape[0]:
             raise ValueError(
-                f"distance_fn returned {dists.size} distances for {pts_2d.shape[0]} points."
+                f"distance_fn returned {dists.size} distances for {pts_nd.shape[0]} points."
             )
         inside = dists <= float(r) + float(dist_tol)
         if mask_by_distance:
             if not np.any(inside):
                 raise ValueError(f"Zero collar points satisfy d_g(p, Gamma) <= r={r}.")
             if not np.all(inside):
-                pts_2d = pts_2d[inside]
+                pts_nd = pts_nd[inside]
                 qw = qw[inside]
                 dists = dists[inside]
                 grid_shape = None
@@ -244,9 +300,11 @@ def build_collar_grid(
     if pde_form == "divergence":
         dvw = qw.copy()
     elif pde_form == "non_divergence":
-        pts_3xN = np.zeros((3, pts_2d.shape[0]), dtype=np.float64)
-        pts_3xN[0, :] = pts_2d[:, 0]
-        pts_3xN[1, :] = pts_2d[:, 1]
+        pts_3xN = np.zeros((3, pts_nd.shape[0]), dtype=np.float64)
+        pts_3xN[0, :] = pts_nd[:, 0]
+        pts_3xN[1, :] = pts_nd[:, 1]
+        if pts_nd.shape[1] == 3:
+            pts_3xN[2, :] = pts_nd[:, 2]
         c_vals = eval_speed_at_points(c, pts_3xN, domain=domain)
         if np.any(c_vals <= 0.0):
             raise ValueError("Wave speed c must be strictly positive on collar grid.")
@@ -257,7 +315,7 @@ def build_collar_grid(
         )
 
     return CollarGrid(
-        points=pts_2d,
+        points=pts_nd,
         quad_weights=qw,
         dV_weights=dvw,
         r=float(r),
@@ -383,6 +441,8 @@ def build_point_eval_matrix(
     coll = dgeom.compute_colliding_cells(domain, cands, pts_geom)
 
     # Lazily build KD-tree on cell corner centroids only if a boundary point misses bb_tree
+    cell_name = domain.topology.cell_name()
+    n_corners = 4 if cell_name == "quadrilateral" else (8 if cell_name == "hexahedron" else tdim + 1)
     kd_tree: cKDTree | None = None
 
     rows: list[int] = []
@@ -399,7 +459,7 @@ def build_point_eval_matrix(
             xi = xi.reshape(1, -1)[:, :tdim]
         else:
             if kd_tree is None:
-                centroids = np.mean(x_geom[gdofs[:, : tdim + 1]], axis=1)
+                centroids = np.mean(x_geom[gdofs[:, :n_corners]], axis=1)
                 kd_tree = cKDTree(centroids)
             k_q = min(int(max_fallback_candidates), n_cells)
             _, cand_cells = kd_tree.query(pt, k=k_q)
@@ -411,7 +471,7 @@ def build_point_eval_matrix(
                 c_i = int(c_raw)
                 c_coords = x_geom[gdofs[c_i]]
                 xi_raw = np.asarray(cmap.pull_back(pt.reshape(1, 3), c_coords), dtype=np.float64).reshape(-1)
-                xi_proj = _project_to_ref_simplex(xi_raw[:tdim], tdim)
+                xi_proj = _project_to_ref_cell(xi_raw[:tdim], cell_name)
                 x_pf = np.asarray(cmap.push_forward(xi_proj.reshape(1, -1), c_coords), dtype=np.float64)[0]
                 d_err = float(np.linalg.norm(x_pf - pt))
                 if d_err < best_dist:

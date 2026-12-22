@@ -12,7 +12,7 @@ import scipy.linalg
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 
-from bcm.boundary_basis import GeometricBoundaryBasis, SpatialBasisProtocol
+from bcm.boundary_basis import GeometricBoundaryBasis, GeometricSurfaceBasis, SpatialBasisProtocol
 from bcm.redatuming.local_solver import LocalCollarPropagator
 from bcm.temporal import BSplineBasis, quadrature_weights
 
@@ -225,8 +225,8 @@ def project_boundary_source(
 
     G_t = basis.gram_matrix().tocsc()
     G_x = control_space.G_x.tocsc()
-    geom_basis: GeometricBoundaryBasis | None = getattr(control_space, "geom_basis", None)
-    if geom_basis is None and isinstance(control_space, GeometricBoundaryBasis):
+    geom_basis: GeometricBoundaryBasis | GeometricSurfaceBasis | None = getattr(control_space, "geom_basis", None)
+    if geom_basis is None and isinstance(control_space, (GeometricBoundaryBasis, GeometricSurfaceBasis)):
         geom_basis = control_space
 
     if has_sep:
@@ -324,6 +324,7 @@ def build_moving_receivers_operator(
     factor: CollarControlFactor | None = None,
     use_exact_local_for_early_times: bool = False,
     chunk_size: int = 64,
+    point_indices: np.ndarray | None = None,
 ) -> np.ndarray:
     """Build ``L_tensor`` of shape ``(N_xs, N_T + 1, N_p)`` with ``L_tensor[j, l, k] = (L phi_{0,j})(l*dt_s, p_k)``.
 
@@ -343,7 +344,13 @@ def build_moving_receivers_operator(
     n_T = basis_T.n_intervals
     n_ts = basis_T.n_ts
     n_xs = local_prop.n_xs
-    n_p = local_prop.n_points
+    pt_idx = (
+        np.asarray(point_indices, dtype=np.int64).reshape(-1)
+        if point_indices is not None
+        else None
+    )
+    U_loc_use = local_prop.U_loc[:, :, pt_idx] if pt_idx is not None else local_prop.U_loc
+    n_p = int(U_loc_use.shape[2])
     n_full = n_ts * n_xs
     n_act = int(idx_arr.size)
 
@@ -378,7 +385,7 @@ def build_moving_receivers_operator(
                     f"Cannot evaluate L_tensor at l={l} with i_shift={i_shift} >= n_ts={n_ts} "
                     f"because l > local_prop.n_r={local_prop.n_r}. Use right_unclamped=basis.degree."
                 )
-            L_tensor[:, l, :] = local_prop.U_loc[:, l, :]
+            L_tensor[:, l, :] = U_loc_use[:, l, :]
         else:
             solve_ls.append(l)
 
@@ -394,7 +401,7 @@ def build_moving_receivers_operator(
             f"active_idx_T contains indices outside the local collar window "
             f"[T - N_r*dt_s, T] (lags must be in [0, {local_prop.n_r}])."
         )
-    W_loc = np.ascontiguousarray(local_prop.U_loc[j_act, lags_act, :], dtype=np.float64)
+    W_loc = np.ascontiguousarray(U_loc_use[j_act, lags_act, :], dtype=np.float64)
 
     step = max(1, int(chunk_size))
     j_range = np.arange(n_xs, dtype=np.int64)
