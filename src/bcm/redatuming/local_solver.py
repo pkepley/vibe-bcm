@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import math
+import multiprocessing as mp
+import os
 from typing import Any
 
 from mpi4py import MPI
@@ -357,8 +360,9 @@ class LocalCollarPropagator:
         r: float,
         *,
         time_resampling: str = "auto",
+        source_indices: Sequence[int] | np.ndarray | None = None,
     ) -> LocalCollarPropagator:
-        """Precompute ``U_loc[j, m, k]`` for ``j = 0..N_xs-1`` and ``m = 0..N_r`` on ``Omega_loc``.
+        """Precompute ``U_loc[j, m, k]`` for ``j = 0..N_xs-1`` (or ``source_indices``) and ``m = 0..N_r`` on ``Omega_loc``.
 
         Uses ``adapter_loc``'s assembled solver and time stepper for short duration ``N_r * dt_s``
         (with ``N_r = ceil(r / dt_s)``), where ``C_loc`` has shape ``(N_xs, N_fem_loc)`` and
@@ -393,6 +397,11 @@ class LocalCollarPropagator:
                 f"C_loc column count ({C_csr.shape[1]}) must match E_collar_loc ({E_csr.shape[1]})."
             )
 
+        if source_indices is None:
+            j_list = list(range(n_xs))
+        else:
+            j_list = [int(j) for j in source_indices]
+
         dt_fem = float(adapter_loc.solver.time_config.dt)
         ratio = dt_s / dt_fem
         cand = round(ratio)
@@ -409,9 +418,9 @@ class LocalCollarPropagator:
         psi_0 = basis.eval_psi0
         t_cut = float(basis.support_end_psi0)
         is_mpi = adapter_loc._is_parallel_comm
-        U_loc = np.zeros((n_xs, n_r + 1, n_p), dtype=np.float64)
+        U_loc = np.zeros((len(j_list), n_r + 1, n_p), dtype=np.float64)
 
-        for j in range(n_xs):
+        for out_idx, j in enumerate(j_list):
             row = C_csr.getrow(j)
             nz_idx = row.indices.astype(np.int64, copy=False)
             nz_vals = row.data.astype(np.float64, copy=False)
@@ -463,7 +472,7 @@ class LocalCollarPropagator:
                 if recorded != n_r + 1:
                     raise RuntimeError(f"Expected {n_r + 1} local snapshots, got {recorded}.")
                 snap_j[0, :] = 0.0
-                U_loc[j, :, :] = snap_j
+                U_loc[out_idx, :, :] = snap_j
             else:
                 t_end_req = float(times[-1])
                 n_steps_sim = max(2, int(math.ceil(t_end_req / dt_fem - 1e-12)))
@@ -504,7 +513,75 @@ class LocalCollarPropagator:
                 cs = CubicSpline(t_sim, y_sim, axis=0, bc_type=("clamped", "not-a-knot"))
                 snap_j = np.asarray(cs(times), dtype=np.float64)
                 snap_j[0, :] = 0.0
-                U_loc[j, :, :] = snap_j
+                U_loc[out_idx, :, :] = snap_j
+
+        return cls(
+            U_loc=U_loc,
+            dt_s=dt_s,
+            r=r_val,
+            basis_degree=int(basis.degree),
+            times=times,
+        )
+
+    @classmethod
+    def precompute_parallel(
+        cls,
+        worker_factory: Callable[[], tuple[WaveSolverForwardAdapter, sp.spmatrix, sp.spmatrix]],
+        basis: BSplineBasis,
+        r: float,
+        *,
+        n_workers: int = 1,
+        time_resampling: str = "auto",
+    ) -> LocalCollarPropagator:
+        """Precompute ``LocalCollarPropagator`` across ``n_workers`` single-core ``spawn`` processes.
+
+        Parameters
+        ----------
+        worker_factory:
+            Picklable zero-argument callable returning ``(adapter_loc, C_loc, E_collar_loc)``
+            constructed on ``MPI.COMM_SELF`` (one instance per worker process).
+        basis:
+            Temporal B-spline basis (defines ``dt_s``, ``degree``, and ``eval_psi0``).
+        r:
+            Collar radius.
+        n_workers:
+            Number of parallel worker processes (``<= 1`` runs in-process).
+        time_resampling:
+            Forwarded to ``precompute``.
+        """
+        n_w = max(1, int(n_workers))
+        if n_w == 1:
+            ad, C_loc, E_loc = worker_factory()
+            try:
+                return cls.precompute(ad, C_loc, E_loc, basis, r, time_resampling=time_resampling)
+            finally:
+                ad.close()
+
+        # Probe n_xs and n_p once on parent or directly via first worker? Lightweight probe:
+        ad0, C0, E0 = worker_factory()
+        try:
+            n_xs = int(C0.shape[0])
+            n_p = int(E0.shape[0])
+        finally:
+            ad0.close()
+
+        n_w = min(n_w, n_xs)
+        chunks = [chunk.tolist() for chunk in np.array_split(np.arange(n_xs, dtype=np.int64), n_w) if chunk.size > 0]
+        dt_s = float(basis.dt_s)
+        r_val = float(r)
+        n_r = max(1, int(math.ceil(r_val / dt_s - 1e-12)))
+        times = np.arange(n_r + 1, dtype=np.float64) * dt_s
+
+        ctx = mp.get_context("spawn")
+        tasks = [(worker_factory, basis, r_val, ch, time_resampling) for ch in chunks]
+        U_loc = np.zeros((n_xs, n_r + 1, n_p), dtype=np.float64)
+        pool = ctx.Pool(processes=len(chunks), initializer=_local_worker_init)
+        try:
+            for ch, U_part in pool.map(_local_precompute_chunk, tasks):
+                U_loc[ch, :, :] = U_part
+        finally:
+            pool.close()
+            pool.join()
 
         return cls(
             U_loc=U_loc,
@@ -610,3 +687,35 @@ class LocalCollarPropagator:
         if is_batched:
             return np.einsum("ijb,ijk->bk", H[active_i, :, :], U_aligned, optimize=True)
         return np.einsum("ij,ijk->k", H[active_i, :], U_aligned, optimize=True)
+
+
+def _local_worker_init() -> None:
+    """Keep local collar precomputation workers single-threaded to avoid OpenBLAS/OMP contention."""
+    for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        os.environ[var] = "1"
+
+
+def _local_precompute_chunk(
+    task: tuple[
+        Callable[[], tuple[WaveSolverForwardAdapter, sp.spmatrix, sp.spmatrix]],
+        BSplineBasis,
+        float,
+        list[int],
+        str,
+    ],
+) -> tuple[list[int], np.ndarray]:
+    worker_factory, basis, r_val, chunk, time_resampling = task
+    ad, C_loc, E_loc = worker_factory()
+    try:
+        part = LocalCollarPropagator.precompute(
+            ad,
+            C_loc,
+            E_loc,
+            basis,
+            r_val,
+            time_resampling=time_resampling,
+            source_indices=chunk,
+        )
+        return chunk, part.U_loc
+    finally:
+        ad.close()

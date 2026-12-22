@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from functools import partial
 import math
 import os
@@ -27,6 +28,7 @@ from bcm import (
     WaveSolverWorkerFactory,
     assemble_connecting_matrix,
     assemble_normal_flux_operator,
+    assemble_subhorizon_connecting_matrix,
     build_collar_grid,
     build_harmonic_functionals,
     build_moving_receivers_operator,
@@ -47,11 +49,14 @@ from bcm import (
     make_tau_cap,
     make_tau_union_caps,
     move_receiver_snapshot,
+    move_source_snapshot,
     pick_boundary_distances_from_traces,
     project_boundary_source,
     reconstruct_coordinate_transform,
     record_response_tensor,
     recover_wave_speed,
+    solve_interior_source,
+    synthesize_boundary_trace,
 )
 from wave_solver import (
     SolverConfig,
@@ -486,3 +491,202 @@ def test_3d_redatuming_collar_and_step1() -> None:
             f_coeffs, basis.n_intervals, K_dummy, G_T, active, local_prop, 1e-3, basis_T=basis
         )
         assert u_snap.shape == (collar.n_points,)
+
+
+def _make_3d_local_collar_worker(
+    gx: tuple[float, float],
+    gy: tuple[float, float],
+    r: float,
+    dt_s: float,
+    c_speed: AffineGaussianSpeed3D,
+    gb: GeometricSurfaceBasis,
+    collar_points: np.ndarray,
+) -> tuple[WaveSolverForwardAdapter, object, object]:
+    bundle_loc = create_local_box_collar_mesh_3d(
+        x_bounds_full=(-1.8, 1.8),
+        y_bounds_full=(-1.8, 1.8),
+        z_bounds_full=(-1.0, 0.0),
+        gamma_x=gx,
+        gamma_y=gy,
+        r=r,
+        c_func=c_speed,
+        cell_type="hex",
+        n=(12, 12, 6),
+        z_loc=-0.72,
+        slope_linear=1.0,
+        comm=MPI.COMM_SELF,
+    )
+    tc_loc = TimeStepperConfig.central_difference(dt=dt_s / 8.0, t_end=r + dt_s)
+    sc = SolverConfig(degree=2, mass_lumping=True, record_every=0, check_cfl=True)
+    prob_loc = WaveProblem(mesh=bundle_loc.mesh, c=c_speed, pde_form="divergence")
+    s_loc = WaveSolver(prob_loc, tc_loc, sc)
+    s_loc.assemble()
+    ad_loc = WaveSolverForwardAdapter(s_loc)
+    acq_loc = GeometricAcquisitionSpace.build(
+        bundle_loc.mesh, s_loc.V, gb, facet_tags=bundle_loc.facet_tags, gamma_tags=1
+    )
+    E_loc = build_point_eval_matrix(bundle_loc.mesh, s_loc.V, collar_points)
+    return ad_loc, acq_loc.C_src, E_loc
+
+
+def test_3d_redatuming_step1_and_step2_end_to_end() -> None:
+    """Verify parallel LocalCollarPropagator, 3D Step 1 (Moving Receivers), and 3D Step 2 (Moving Sources)."""
+    c_speed = AffineGaussianSpeed3D(c0=1.0, grad=(0.0, 0.0, -1.0), lenses=())
+    T, dt_s, r = 1.40, 0.07, 0.35
+    N_T = round(T / dt_s)  # 20
+    N_half = N_T // 2  # 10
+    gx, gy = (-1.4, 1.4), (-1.4, 1.4)
+
+    basis_T = CubicBSplineBasis.from_dt_s(T=T, dt_s=dt_s, right_unclamped=0)
+    grid_T = basis_T.recording_grid(substeps_per_spline=4)
+    dt_fem_full = grid_T.dt_r / 2.0
+
+    patch = PlanarRectPatch(x_bounds=gx, y_bounds=gy, z=0.0)
+    gb = GeometricSurfaceBasis.uniform(patch, n_u=6, n_v=6, degree=1)  # 36 sources
+    rec_g = DiscreteReceiverGrid2D.uniform(patch, n_u=16, n_v=16, quadrature="gauss_panel")
+
+    xs = np.linspace(-0.6, 0.6, 7)
+    ys = np.linspace(-0.6, 0.6, 7)
+    zs = np.linspace(-0.34, -0.04, 5)
+    collar = build_collar_grid(
+        r=r,
+        c=c_speed,
+        pde_form="divergence",
+        x_coords=xs,
+        y_coords=ys,
+        z_coords=zs,
+        distance_fn=lambda p: exact_linear_depth_distance_3d(p, gx, gy, c0=1.0, slope=1.0),
+    )
+
+    mesh_full_factory = partial(
+        create_box_with_active_top_3d,
+        x_bounds=(-1.8, 1.8),
+        y_bounds=(-1.8, 1.8),
+        z_bounds=(-1.0, 0.0),
+        gamma_x=gx,
+        gamma_y=gy,
+        cell_type="hex",
+        n=(14, 14, 7),
+    )
+    tc_full = TimeStepperConfig.central_difference(
+        dt=dt_fem_full, t_end=2.0 * T, n_steps=(grid_T.n_tr - 1) * 2
+    )
+    sc = SolverConfig(degree=2, mass_lumping=True, record_every=0, check_cfl=True)
+    fac_full = WaveSolverWorkerFactory(
+        mesh_factory=mesh_full_factory,
+        time_config=tc_full,
+        solver_config=sc,
+        c=c_speed,
+        gamma_tags=1,
+        acquisition_mode="discrete_receivers",
+        geom_basis=gb,
+        receivers=rec_g,
+        pde_form="divergence",
+    )
+    ds = record_response_tensor(basis_T, grid_T, worker_factory=fac_full, n_workers=_N_WORKERS)
+    D_sym = 0.5 * (ds.D + np.transpose(ds.D, (1, 0, 2)))
+    conn_T = assemble_connecting_matrix(D_sym, basis_T, grid_T, quadrature="simpson")
+    G_T = build_spacetime_gram(basis_T.gram_matrix(), gb.G_x)
+    active_T = compute_support_mask(basis_T, gb, r)
+
+    ds_sym = replace(ds, D=D_sym)
+    conn_half, basis_half, _ = assemble_subhorizon_connecting_matrix(
+        ds_sym, T_sub=0.5 * T, right_unclamped=0, quadrature="simpson"
+    )
+    G_half = build_spacetime_gram(basis_half.gram_matrix(), gb.G_x)
+    active_half = compute_support_mask(basis_half, gb, r)
+
+    # Parallel LocalCollarPropagator matches serial to machine precision
+    loc_worker = partial(_make_3d_local_collar_worker, gx, gy, r, dt_s, c_speed, gb, collar.points)
+    prop_par = LocalCollarPropagator.precompute_parallel(loc_worker, basis_T, r=r, n_workers=2)
+    prop_ser = LocalCollarPropagator.precompute_parallel(loc_worker, basis_T, r=r, n_workers=1)
+    np.testing.assert_allclose(prop_par.U_loc, prop_ser.U_loc, atol=1e-13, rtol=1e-12)
+
+    # Full-domain oracle solver (evaluation only)
+    ad_full, acq_full = fac_full()
+    try:
+        E_full = build_point_eval_matrix(ad_full.solver.problem.mesh, ad_full.solver.V, collar.points)
+
+        # ---- Step 1: Moving Receivers (L) at t = 1.12 (after bottom-wall reflection!) ----
+        f_coeffs = project_boundary_source(
+            g_t=lambda t: math.exp(-((t - 0.25) / 0.12) ** 2),
+            s_x=lambda pts: np.exp(-(pts[:, 0] ** 2 + pts[:, 1] ** 2) / 0.12),
+            basis=basis_T,
+            control_space=gb,
+        )
+        u_ref_all = np.zeros((N_T + 1, collar.n_points), dtype=np.float64)
+        CT_full = acq_full.C_src.T.tocsr()
+        n_owned = ad_full.solver.V.dofmap.index_map.size_local
+
+        def _rhs_f(t_val: float, out_vec: object) -> bool:
+            idx_a, vals_a = basis_T.eval_active(t_val)
+            if idx_a.size == 0:
+                return False
+            with out_vec.localForm() as loc:  # type: ignore[attr-defined]
+                loc.array[:n_owned] = CT_full @ (vals_a @ f_coeffs[idx_a, :])
+            return True
+
+        ad_full.solver.solve_with_rhs_callable(
+            _rhs_f,
+            n_steps=N_T * 8,
+            record_every=8,
+            on_record=lambda k, _t, u: u_ref_all.__setitem__(k, E_full @ u),
+            zero_initial_conditions=True,
+        )
+        fac_T = factor_collar_system(conn_T.K_tilde, G_T, active_T, 2e-4)
+        l_eval = round(1.12 / dt_s)
+        u_rec, _ = move_receiver_snapshot(
+            f_coeffs, l_eval, conn_T.K_tilde, G_T, active_T, prop_par, 2e-4, basis_T=basis_T, factor=fac_T
+        )
+        u_ref = u_ref_all[l_eval]
+        corr_s1 = collar.inner_product(u_rec, u_ref) / (collar.norm(u_rec) * collar.norm(u_ref))
+        assert corr_s1 > 0.85, f"3D Step 1 Moving Receivers correlation too low: {corr_s1:.4f}"
+
+        # ---- Step 2: Moving Sources (L_cal) ----
+        L_tensor = build_moving_receivers_operator(
+            conn_T.K_tilde, G_T, active_T, prop_par, 3e-4,
+            basis_T=basis_T, use_exact_local_for_early_times=True,
+        )
+        g_t = lambda t: math.exp(-((t - 0.16) / 0.08) ** 2) if t > 0.0 else 0.0
+        s_x = lambda x: np.exp(-(x[0] ** 2 + x[1] ** 2 + (x[2] + 0.18) ** 2) / (0.16 ** 2))
+        t_grid_T = np.linspace(0.0, T, N_T + 1)
+        oracle_s2 = solve_interior_source(
+            ad_full, t_grid_T, g_t=g_t, s_x=s_x, C=acq_full.C_rec, E_collar=E_full, return_final_u=False
+        )
+        assert oracle_s2.W_gamma is not None and oracle_s2.W_collar is not None
+
+        s_col = np.exp(
+            -(collar.points[:, 0] ** 2 + collar.points[:, 1] ** 2 + (collar.points[:, 2] + 0.18) ** 2)
+            / (0.16 ** 2)
+        )
+        F_vals = np.array([g_t(float(t)) for t in t_grid_T], dtype=np.float64)[:, None] * s_col[None, :]
+        W_spatial_F, _ = synthesize_boundary_trace(F_vals, L_tensor, collar, gb.G_x, basis_T)
+        W_gamma_syn = gb.G_x @ W_spatial_F.T
+        w_syn = W_gamma_syn[:, : N_half + 1]
+        w_ref_g = oracle_s2.W_gamma[:, : N_half + 1]
+        corr_eq40 = float(np.sum(w_syn * w_ref_g) / (np.linalg.norm(w_syn) * np.linalg.norm(w_ref_g)))
+        assert corr_eq40 > 0.90, f"3D Eq. (40) synthesized boundary trace correlation too low: {corr_eq40:.4f}"
+
+        fac_half = factor_collar_system(conn_half.K_tilde, G_half, active_half, 3e-4)
+        l_s2 = round(0.42 / dt_s)
+        w_rec, _ = move_source_snapshot(
+            F_vals,
+            l_s2,
+            L_tensor,
+            collar,
+            conn_half.K_tilde,
+            G_half,
+            gb.G_x,
+            active_half,
+            prop_par,
+            3e-4,
+            basis_T=basis_T,
+            basis_half=basis_half,
+            factor_half=fac_half,
+            W_spatial_F=W_spatial_F,
+        )
+        w_ref = oracle_s2.W_collar[:, l_s2]
+        corr_s2 = collar.inner_product(w_rec, w_ref) / (collar.norm(w_rec) * collar.norm(w_ref))
+        assert corr_s2 > 0.80, f"3D Step 2 Moving Sources correlation too low: {corr_s2:.4f}"
+    finally:
+        ad_full.close()
