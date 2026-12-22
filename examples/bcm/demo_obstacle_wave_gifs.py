@@ -25,6 +25,8 @@ import matplotlib
 
 matplotlib.use("Agg")
 
+import matplotlib.cm as mcm
+import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
 from mpi4py import MPI
 import numpy as np
@@ -302,11 +304,16 @@ def make_gif_b1_slab_and_cone(out_dir: Path, fps: int = 18) -> None:
     # Trim leading silent frames before causal activation t_start = T - tau_r
     k_start = max(0, int(np.searchsorted(t_bg, max(0.0, T - tau_r - 0.04))))
     frames_1: list[Image.Image] = []
-    fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.8), constrained_layout=True)
+    fig, axes = plt.subplots(1, 2, figsize=(10.6, 4.9))
+    fig.subplots_adjust(left=0.06, right=0.89, bottom=0.11, top=0.80, wspace=0.18)
+    cax1 = fig.add_axes([0.91, 0.13, 0.018, 0.65])
+    sm1 = mcm.ScalarMappable(norm=mcolors.Normalize(vmin=-vmax, vmax=vmax), cmap="RdBu_r")
+    fig.colorbar(sm1, cax=cax1, label="u^f(t, x)")
+
     for k in range(k_start, len(t_bg)):
         for ax in axes:
             ax.clear()
-        im0 = axes[0].tripcolor(tri_bg, sub_bg[k], shading="gouraud", cmap="RdBu_r", vmin=-vmax, vmax=vmax)
+        axes[0].tripcolor(tri_bg, sub_bg[k], shading="gouraud", cmap="RdBu_r", vmin=-vmax, vmax=vmax)
         axes[0].axhline(tau_r, color="black", ls="--", lw=1.3, label=f"τ = {tau_r:.2f}")
         axes[0].plot([0, 1], [0, 0], color="gold", lw=3.0)
         axes[0].set_title(f"Obstacle-Free Background\nV̂_α(τ) = {res_bg.volume_estimate:.4f}", fontsize=10)
@@ -316,7 +323,7 @@ def make_gif_b1_slab_and_cone(out_dir: Path, fps: int = 18) -> None:
         axes[0].set_xlabel("x")
         axes[0].set_ylabel("y")
 
-        im1 = axes[1].tripcolor(tri_obs, sub_obs[k], shading="gouraud", cmap="RdBu_r", vmin=-vmax, vmax=vmax)
+        axes[1].tripcolor(tri_obs, sub_obs[k], shading="gouraud", cmap="RdBu_r", vmin=-vmax, vmax=vmax)
         axes[1].axhline(tau_r, color="black", ls="--", lw=1.3)
         axes[1].fill(bpts_c[:, 0], bpts_c[:, 1], facecolor="0.22", edgecolor="lime", lw=1.6, zorder=4)
         axes[1].plot([0, 1], [0, 0], color="gold", lw=3.0)
@@ -330,9 +337,7 @@ def make_gif_b1_slab_and_cone(out_dir: Path, fps: int = 18) -> None:
         axes[1].set_xlabel("x")
         axes[1].set_ylabel("y")
 
-        if k == k_start:
-            fig.colorbar(im1, ax=axes, fraction=0.025, pad=0.02, label="u^f(t, x)")
-        fig.suptitle(f"Benchmark 1: BC Slab Control Wave (τ ≡ {tau_r:.2f}) — t = {t_bg[k]:.3f} / {T:.1f}", fontsize=11.5)
+        fig.suptitle(f"Benchmark 1: BC Slab Control Wave (τ ≡ {tau_r:.2f}) — t = {t_bg[k]:.3f} / {T:.1f}", fontsize=11.5, y=0.96)
         frames_1.append(_fig_to_rgb(fig))
     plt.close(fig)
     out1 = save_fixed_palette_gif(frames_1, out_dir / "obstacle_b1_slab_control_wave.gif", fps=fps, hold_last_frames=28)
@@ -352,10 +357,15 @@ def make_gif_b1_slab_and_cone(out_dir: Path, fps: int = 18) -> None:
 
     k_start_c = max(0, int(np.searchsorted(t_c, max(0.0, T - r_cone - 0.04))))
     frames_2: list[Image.Image] = []
-    fig, ax = plt.subplots(figsize=(6.2, 5.4), constrained_layout=True)
+    fig, ax = plt.subplots(figsize=(6.4, 5.5))
+    fig.subplots_adjust(left=0.11, right=0.82, bottom=0.10, top=0.86)
+    cax2 = fig.add_axes([0.85, 0.12, 0.03, 0.72])
+    sm2 = mcm.ScalarMappable(norm=mcolors.Normalize(vmin=-vmax, vmax=vmax), cmap="RdBu_r")
+    fig.colorbar(sm2, cax=cax2, label="u^f(t, x)")
+
     for k in range(k_start_c, len(t_c)):
         ax.clear()
-        im = ax.tripcolor(tri_c, sub_c[k], shading="gouraud", cmap="RdBu_r", vmin=-vmax, vmax=vmax)
+        ax.tripcolor(tri_c, sub_c[k], shading="gouraud", cmap="RdBu_r", vmin=-vmax, vmax=vmax)
         ax.plot(bx, by, "k--", lw=1.6, label=f"Probing ball ∂B(y, r={r_cone:.2f})")
         ax.fill(bpts_c[:, 0], bpts_c[:, 1], facecolor="0.22", edgecolor="lime", lw=1.6, zorder=4)
         ax.plot([0, 1], [0, 0], color="gold", lw=3.0)
@@ -371,8 +381,6 @@ def make_gif_b1_slab_and_cone(out_dir: Path, fps: int = 18) -> None:
             f"t = {t_c[k]:.3f} / {T:.1f}",
             fontsize=10.5,
         )
-        if k == k_start_c:
-            fig.colorbar(im, ax=ax, fraction=0.046, pad=0.03, label="u^f(t, x)")
         frames_2.append(_fig_to_rgb(fig))
     plt.close(fig)
     out2 = save_fixed_palette_gif(frames_2, out_dir / "obstacle_b1_cone_probe_wave.gif", fps=fps, hold_last_frames=28)
@@ -444,13 +452,18 @@ def make_gif_b3_two_lenses(out_dir: Path, fps: int = 18) -> None:
     c_2d = np.where(ev.reshape_mask(ev.domain_mask), c_fn(pts_3xN).reshape(ev.shape), np.nan)
 
     frames: list[Image.Image] = []
-    fig, axes = plt.subplots(1, 2, figsize=(11.2, 5.1), constrained_layout=True)
+    fig, axes = plt.subplots(1, 2, figsize=(11.2, 5.2))
+    fig.subplots_adjust(left=0.07, right=0.89, bottom=0.10, top=0.80, wspace=0.20)
+    cax3 = fig.add_axes([0.91, 0.12, 0.018, 0.66])
+    sm3 = mcm.ScalarMappable(norm=mcolors.Normalize(vmin=-1.35, vmax=1.35), cmap="RdBu_r")
+    fig.colorbar(sm3, cax=cax3, label="u^f(t, x)")
+
     for k in range(n_f):
         kp, kc = int(idx_p[k]), int(idx_c[k])
         for ax in axes:
             ax.clear()
 
-        im0 = axes[0].tripcolor(tri_p, sub_p[kp], shading="gouraud", cmap="RdBu_r", vmin=-vmax_p, vmax=vmax_p)
+        axes[0].tripcolor(tri_p, sub_p[kp], shading="gouraud", cmap="RdBu_r", vmin=-vmax_p, vmax=vmax_p)
         axes[0].contour(ev.X, ev.Y, c_2d, levels=[0.7, 1.3], colors=["purple", "darkorange"], linewidths=0.9, linestyles=":")
         axes[0].fill(bpts_c[:, 0], bpts_c[:, 1], facecolor="0.22", edgecolor="lime", lw=1.6, zorder=4)
         axes[0].plot(np.cos(th_circ), np.sin(th_circ), "k-", lw=1.0)
@@ -462,7 +475,7 @@ def make_gif_b3_two_lenses(out_dir: Path, fps: int = 18) -> None:
         axes[0].set_xlabel("x")
         axes[0].set_ylabel("y")
 
-        im1 = axes[1].tripcolor(tri_c, sub_c_act[kc], shading="gouraud", cmap="RdBu_r", vmin=-1.35, vmax=1.35)
+        axes[1].tripcolor(tri_c, sub_c_act[kc], shading="gouraud", cmap="RdBu_r", vmin=-1.35, vmax=1.35)
         axes[1].contour(ev.X, ev.Y, d_2d, levels=[r_geo], colors="black", linewidths=1.5, linestyles="--")
         axes[1].fill(bpts_c[:, 0], bpts_c[:, 1], facecolor="0.22", edgecolor="lime", lw=1.6, zorder=4)
         axes[1].plot(np.cos(th_circ), np.sin(th_circ), "k-", lw=1.0)
@@ -478,9 +491,7 @@ def make_gif_b3_two_lenses(out_dir: Path, fps: int = 18) -> None:
         axes[1].set_xlabel("x")
         axes[1].set_ylabel("y")
 
-        if k == 0:
-            fig.colorbar(im1, ax=axes[1], fraction=0.046, pad=0.03, label="u^f(t, x)")
-        fig.suptitle("Benchmark 3: Heterogeneous Two-Lens Disk with Sound-Hard Obstacle", fontsize=11.5)
+        fig.suptitle("Benchmark 3: Heterogeneous Two-Lens Disk with Sound-Hard Obstacle", fontsize=11.5, y=0.96)
         frames.append(_fig_to_rgb(fig))
     plt.close(fig)
     out3 = save_fixed_palette_gif(frames, out_dir / "obstacle_b3_two_lenses_wave.gif", fps=fps, hold_last_frames=28)
@@ -500,10 +511,15 @@ def make_gif_b4_two_disks_scattering(out_dir: Path, fps: int = 18) -> None:
     bpts_list = [np.vstack([o.sample_boundary(256), o.sample_boundary(256)[0:1]]) for o in obs_pair]
 
     frames: list[Image.Image] = []
-    fig, ax = plt.subplots(figsize=(6.2, 5.4), constrained_layout=True)
+    fig, ax = plt.subplots(figsize=(6.4, 5.5))
+    fig.subplots_adjust(left=0.11, right=0.80, bottom=0.10, top=0.86)
+    cax4 = fig.add_axes([0.83, 0.12, 0.03, 0.72])
+    sm4 = mcm.ScalarMappable(norm=mcolors.Normalize(vmin=-vmax, vmax=vmax), cmap="RdBu_r")
+    fig.colorbar(sm4, cax=cax4, label="u(t, x)")
+
     for k in range(len(t_arr)):
         ax.clear()
-        im = ax.tripcolor(tri, sub[k], shading="gouraud", cmap="RdBu_r", vmin=-vmax, vmax=vmax)
+        ax.tripcolor(tri, sub[k], shading="gouraud", cmap="RdBu_r", vmin=-vmax, vmax=vmax)
         for bc in bpts_list:
             ax.fill(bc[:, 0], bc[:, 1], facecolor="0.22", edgecolor="lime", lw=1.6, zorder=4)
         ax.plot([0, 1], [0, 0], color="gold", lw=3.0)
@@ -515,8 +531,6 @@ def make_gif_b4_two_disks_scattering(out_dir: Path, fps: int = 18) -> None:
         ax.set_ylabel("y")
         ax.legend(loc="upper right", fontsize=8.5)
         ax.set_title(f"Benchmark 4: Corridor Scattering Between Two Sound-Hard Disks\nt = {t_arr[k]:.3f} / {t_arr[-1]:.2f}", fontsize=10.5)
-        if k == 0:
-            fig.colorbar(im, ax=ax, fraction=0.046, pad=0.03, label="u(t, x)")
         frames.append(_fig_to_rgb(fig))
     plt.close(fig)
     out4 = save_fixed_palette_gif(frames, out_dir / "obstacle_b4_two_disks_scattering.gif", fps=fps, hold_last_frames=18)
