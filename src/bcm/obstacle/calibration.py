@@ -227,6 +227,31 @@ class CalibratedVolumeEstimator:
         rep = check_generalized_spectrum(self.K_obstacle, self.G, active_indices=active)
         return float(rep.spd_alpha_floor)
 
+    def background_spd_floor(
+        self,
+        tau_fn: float | int | Callable[[np.ndarray], np.ndarray] | Any | None = None,
+    ) -> float:
+        """Return the minimum ``alpha`` needed for ``K_tilde_tau^0 + alpha G_tau`` to be PSD."""
+        if tau_fn is None:
+            active = None
+        else:
+            active = compute_support_mask(
+                self.basis,
+                self.control_space,
+                tau_fn,
+                tol=self.tol,
+                support_mode=self.support_mode,
+            )
+        rep = check_generalized_spectrum(self.K_background, self.G, active_indices=active)
+        return float(rep.spd_alpha_floor)
+
+    def spd_alpha_floor(
+        self,
+        tau_fn: float | int | Callable[[np.ndarray], np.ndarray] | Any | None = None,
+    ) -> float:
+        """Return ``max(obstacle_spd_floor, background_spd_floor)`` so both systems are guaranteed PSD."""
+        return max(self.obstacle_spd_floor(tau_fn), self.background_spd_floor(tau_fn))
+
     def estimate(
         self,
         tau_fn: float | int | Callable[[np.ndarray], np.ndarray] | Any,
