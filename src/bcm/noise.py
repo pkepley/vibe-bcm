@@ -118,13 +118,13 @@ def inject_normal_trace_noise(
     dt_r: float | None = None,
     mode: str = "rms",
 ) -> tuple[np.ndarray, np.ndarray, float]:
-    """Inject seeded Gaussian noise into normal-flux trace array ``S_normal`` of shape ``(2, N_xs, N_tr)``.
+    """Inject seeded Gaussian noise into normal-flux trace array ``S_normal`` of shape ``(gdim, N_xs, N_tr)``.
 
     Returns ``(S_noisy, delta_S, sigma_abs)`` with ``delta_S[:, :, 0] = 0``.
     """
     S_arr = np.asarray(S_normal, dtype=np.float64)
-    if S_arr.ndim != 3 or S_arr.shape[0] != 2:
-        raise ValueError(f"Expected S_normal of shape (2, N_xs, N_tr), got {S_arr.shape}.")
+    if S_arr.ndim != 3 or S_arr.shape[0] not in (2, 3):
+        raise ValueError(f"Expected S_normal of shape (2 or 3, N_xs, N_tr), got {S_arr.shape}.")
     res = inject_trace_noise(
         S_arr,
         noise_level_rel,

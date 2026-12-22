@@ -283,9 +283,12 @@ class ConnectingLinearOperator(LinearOperator):
 
         self._Psi, self._Phi = build_blagoveshchenskii_kernels(basis, grid, quadrature=quadrature)
 
-        # Zero-padded length >= 2 * n_tr - 1 guarantees zero circular wrap-around
+        # Zero-padded length >= 2 * n_tr - 1 guarantees zero circular wrap-around.
+        # Store frequency-first (n_freq, N_xs, N_xs) for fast multi-threaded batched BLAS matmul.
         self._n_fft = int(next_fast_len(2 * self.n_tr - 1))
-        self._D_fft = rfft(D_arr, n=self._n_fft, axis=2)  # (N_xs, N_xs, n_freq)
+        self._D_fft = np.ascontiguousarray(
+            rfft(D_arr, n=self._n_fft, axis=2).transpose(2, 0, 1)
+        )  # (n_freq, N_xs, N_xs)
 
         n_total = self.n_ts * self.n_xs
         super().__init__(dtype=np.float64, shape=(n_total, n_total))
@@ -298,15 +301,16 @@ class ConnectingLinearOperator(LinearOperator):
         # Term 1: Psi @ (D * X)^T where X[j, shifts[i]] = V[i, j]
         X = np.zeros((self.n_xs, self.n_tr), dtype=np.float64)
         X[:, self.shifts] = V.T
-        X_fft = rfft(X, n=n_fft, axis=1)
-        W_fft = np.einsum("kjf,jf->kf", self._D_fft, X_fft)
+        X_fft = rfft(X, n=n_fft, axis=1)  # (N_xs, n_freq)
+        W_fft = np.matmul(self._D_fft, X_fft.T[:, :, None])[:, :, 0].T
         W = irfft(W_fft, n=n_fft, axis=1)[:, : self.n_tr]
         term1 = self._Psi @ W.T  # (N_ts, N_xs)
 
         # Term 2: cross-correlation of Z = V^T @ Phi with D along time, sampled at shifts
+        # Uses sum_j Z_{j,f} conj(D_{f,j,k}) = conj(sum_j conj(Z_{j,f}) D_{f,j,k}) with zero D_fft copy.
         Z = V.T @ self._Phi  # (N_xs, N_tr_T)
-        Z_fft = rfft(Z, n=n_fft, axis=1)
-        C_fft = np.einsum("jf,jkf->kf", Z_fft, np.conj(self._D_fft))
+        Z_fft = rfft(Z, n=n_fft, axis=1)  # (N_xs, n_freq)
+        C_fft = np.conj(np.matmul(np.conj(Z_fft.T)[:, None, :], self._D_fft)[:, 0, :]).T
         C_time = irfft(C_fft, n=n_fft, axis=1)
         term2 = C_time[:, self.shifts].T  # (N_ts, N_xs)
 
@@ -318,9 +322,10 @@ class ConnectingLinearOperator(LinearOperator):
         n_fft = self._n_fft
 
         # Term 1 transpose: cross-correlation of Q = U^T @ Psi with D along time, sampled at shifts
+        # sum_k Q_{k,f} conj(D_{f,k,j}) = conj(sum_k conj(Q_{k,f}) D_{f,k,j})
         Q = U.T @ self._Psi  # (N_xs, N_tr)
         Q_fft = rfft(Q, n=n_fft, axis=1)
-        R_fft = np.einsum("kf,kjf->jf", Q_fft, np.conj(self._D_fft))
+        R_fft = np.conj(np.matmul(np.conj(Q_fft.T)[:, None, :], self._D_fft)[:, 0, :]).T
         R_time = irfft(R_fft, n=n_fft, axis=1)
         term1_T = R_time[:, self.shifts].T  # (N_ts, N_xs)
 
@@ -328,7 +333,7 @@ class ConnectingLinearOperator(LinearOperator):
         S = np.zeros((self.n_xs, self.n_tr), dtype=np.float64)
         S[:, self.shifts] = U.T
         S_fft = rfft(S, n=n_fft, axis=1)
-        W2_fft = np.einsum("jkf,kf->jf", self._D_fft, S_fft)
+        W2_fft = np.matmul(self._D_fft, S_fft.T[:, :, None])[:, :, 0].T
         W2 = irfft(W2_fft, n=n_fft, axis=1)[:, : self.n_tr_T]
         term2_T = self._Phi @ W2.T  # (N_ts, N_xs)
 

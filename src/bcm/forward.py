@@ -20,7 +20,13 @@ import numpy as np
 from scipy.interpolate import CubicSpline
 import scipy.sparse as sp
 
-from bcm.boundary_basis import DiscreteReceiverArray, GeometricBoundaryBasis
+from bcm.boundary_basis import (
+    DiscreteReceiverArray,
+    DiscreteReceiverGrid2D,
+    GeometricBoundaryBasis,
+    GeometricSurfaceBasis,
+    control_basis_from_dict,
+)
 from bcm.spatial import (
     BoundaryControlSpace,
     ConsistentBoundaryFluxOperator,
@@ -149,10 +155,12 @@ class WaveSolverForwardAdapter:
         if return_normal_trace and w_dnu_eff is None:
             raise ValueError("return_normal_trace=True requires W_dnu on call or adapter.W_dnu.")
         w_dnu_op: Any = None
+        n_s_comp = 0
         if w_dnu_eff is not None:
             w_dnu_op = w_dnu_eff.tocsr() if sp.issparse(w_dnu_eff) else np.asarray(w_dnu_eff, dtype=np.float64)
-            if w_dnu_op.shape[0] != 2:
-                raise ValueError(f"Expected W_dnu of shape (2, N_fem), got {w_dnu_op.shape}.")
+            if w_dnu_op.shape[0] not in (2, 3):
+                raise ValueError(f"Expected W_dnu of shape (2 or 3, N_fem), got {w_dnu_op.shape}.")
+            n_s_comp = int(w_dnu_op.shape[0])
 
         if sp.issparse(g_j):
             row = g_j.tocsr()
@@ -197,7 +205,7 @@ class WaveSolverForwardAdapter:
             n_steps_2T = (grid.n_tr - 1) * substeps
             obs_trace = np.zeros((n_obs, grid.n_tr), dtype=np.float64)
             if w_dnu_op is not None:
-                s_trace = np.zeros((2, grid.n_tr), dtype=np.float64)
+                s_trace = np.zeros((n_s_comp, grid.n_tr), dtype=np.float64)
             recorded = 0
 
             def _on_record_exact(rec_idx: int, _t_val: float, u_owned: np.ndarray) -> None:
@@ -234,7 +242,7 @@ class WaveSolverForwardAdapter:
             n_sim_rec = (n_steps_sim // sim_stride) + 1
             t_sim = np.empty(n_sim_rec, dtype=np.float64)
             y_sim = np.empty((n_obs, n_sim_rec), dtype=np.float64)
-            s_sim = np.empty((2, n_sim_rec), dtype=np.float64) if w_dnu_op is not None else None
+            s_sim = np.empty((n_s_comp, n_sim_rec), dtype=np.float64) if w_dnu_op is not None else None
             recorded = 0
 
             def _on_record_spline(rec_idx: int, t_val: float, u_owned: np.ndarray) -> None:
@@ -1248,7 +1256,7 @@ class TraceDataset:
                 )
                 meta = json.loads(str(data["metadata_json"]))
                 cb_json = str(data["control_basis_json"]) if "control_basis_json" in data else ""
-                cb = GeometricBoundaryBasis.from_dict(json.loads(cb_json)) if cb_json else None
+                cb = control_basis_from_dict(json.loads(cb_json)) if cb_json else None
                 U_rec = np.asarray(data["U_rec"], dtype=np.float64) if "U_rec" in data else None
                 rec_coords = (
                     np.asarray(data["receiver_coords"], dtype=np.float64)
@@ -1365,7 +1373,7 @@ class TraceDataset:
                 )
                 meta = json.loads(str(hf.attrs.get("metadata_json", "{}")))
                 cb_json = str(hf.attrs.get("control_basis_json", ""))
-                cb = GeometricBoundaryBasis.from_dict(json.loads(cb_json)) if cb_json else None
+                cb = control_basis_from_dict(json.loads(cb_json)) if cb_json else None
                 pde_form = str(hf.attrs.get("pde_form", meta.get("pde_form", "divergence")))
                 bc_type_h5: Any = str(hf.attrs.get("bc_type", meta.get("bc_type", "neumann")))
                 spline_degree_h5 = int(hf.attrs.get("spline_degree", meta.get("spline_degree", 3)))
@@ -1419,8 +1427,8 @@ class WaveSolverWorkerFactory:
     c: Any = 1.0
     gamma_tags: int | Sequence[int] | None = None
     acquisition_mode: str = "discrete_receivers"
-    geom_basis: GeometricBoundaryBasis | None = None
-    receivers: DiscreteReceiverArray | None = None
+    geom_basis: GeometricBoundaryBasis | GeometricSurfaceBasis | None = None
+    receivers: DiscreteReceiverArray | DiscreteReceiverGrid2D | None = None
     receiver_oversampling: float = 2.0
     receiver_quadrature: str = "trapezoidal"
     source_quad_order: int = 6
@@ -1433,7 +1441,7 @@ class WaveSolverWorkerFactory:
     enforce_h01: bool = True
     record_normal_flux: bool = False
     receiver_aperture_tags: int | Sequence[int] | None = None
-    extended_receivers: DiscreteReceiverArray | None = None
+    extended_receivers: DiscreteReceiverArray | DiscreteReceiverGrid2D | None = None
     normal_flux_mode: str = "auto"
     dirichlet_flux_mode: Literal["variational", "consistent_flux", "direct_gradient"] = "variational"
 
@@ -1875,7 +1883,7 @@ def _worker_record_chunk(
                 else None
             )
             s_chunk = (
-                np.empty((2, source_indices.size, grid.n_tr), dtype=np.float64)
+                np.empty((int(w_dnu.shape[0]), source_indices.size, grid.n_tr), dtype=np.float64)
                 if w_dnu is not None
                 else None
             )
@@ -2111,7 +2119,7 @@ def record_response_tensor(
                 if store_receiver_traces and E_rec is not None:
                     U_rec_all = np.empty((E_rec.shape[0], n_src, grid.n_tr), dtype=np.float64)
                 if w_dnu_eff is not None:
-                    S_raw_all = np.empty((2, n_src, grid.n_tr), dtype=np.float64)
+                    S_raw_all = np.empty((int(w_dnu_eff.shape[0]), n_src, grid.n_tr), dtype=np.float64)
 
                 for j in range(n_src):
                     proj, raw, s_tr = _record_one_source_compat(
@@ -2291,7 +2299,7 @@ def record_response_tensor(
         d_normal_val = spatial_meta.get("d_normal")
         cb_dict = spatial_meta.get("control_basis_dict")
         if cb_dict is not None:
-            geom_basis_obj = GeometricBoundaryBasis.from_dict(cb_dict)
+            geom_basis_obj = control_basis_from_dict(cb_dict)
 
     S_normal_all: np.ndarray | None = None
     S_one_all: np.ndarray | None = None
