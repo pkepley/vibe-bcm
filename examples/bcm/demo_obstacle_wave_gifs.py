@@ -299,9 +299,11 @@ def make_gif_b1_slab_and_cone(out_dir: Path, fps: int = 18) -> None:
     bpts = obs_disk.sample_boundary(256)
     bpts_c = np.vstack([bpts, bpts[0:1]])
 
+    # Trim leading silent frames before causal activation t_start = T - tau_r
+    k_start = max(0, int(np.searchsorted(t_bg, max(0.0, T - tau_r - 0.04))))
     frames_1: list[Image.Image] = []
     fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.8), constrained_layout=True)
-    for k in range(len(t_bg)):
+    for k in range(k_start, len(t_bg)):
         for ax in axes:
             ax.clear()
         im0 = axes[0].tripcolor(tri_bg, sub_bg[k], shading="gouraud", cmap="RdBu_r", vmin=-vmax, vmax=vmax)
@@ -328,7 +330,7 @@ def make_gif_b1_slab_and_cone(out_dir: Path, fps: int = 18) -> None:
         axes[1].set_xlabel("x")
         axes[1].set_ylabel("y")
 
-        if k == 0:
+        if k == k_start:
             fig.colorbar(im1, ax=axes, fraction=0.025, pad=0.02, label="u^f(t, x)")
         fig.suptitle(f"Benchmark 1: BC Slab Control Wave (τ ≡ {tau_r:.2f}) — t = {t_bg[k]:.3f} / {T:.1f}", fontsize=11.5)
         frames_1.append(_fig_to_rgb(fig))
@@ -348,9 +350,10 @@ def make_gif_b1_slab_and_cone(out_dir: Path, fps: int = 18) -> None:
     bx = y_probe[0] + r_cone * np.cos(th_semi)
     by = y_probe[1] + r_cone * np.sin(th_semi)
 
+    k_start_c = max(0, int(np.searchsorted(t_c, max(0.0, T - r_cone - 0.04))))
     frames_2: list[Image.Image] = []
     fig, ax = plt.subplots(figsize=(6.2, 5.4), constrained_layout=True)
-    for k in range(len(t_c)):
+    for k in range(k_start_c, len(t_c)):
         ax.clear()
         im = ax.tripcolor(tri_c, sub_c[k], shading="gouraud", cmap="RdBu_r", vmin=-vmax, vmax=vmax)
         ax.plot(bx, by, "k--", lw=1.6, label=f"Probing ball ∂B(y, r={r_cone:.2f})")
@@ -368,7 +371,7 @@ def make_gif_b1_slab_and_cone(out_dir: Path, fps: int = 18) -> None:
             f"t = {t_c[k]:.3f} / {T:.1f}",
             fontsize=10.5,
         )
-        if k == 0:
+        if k == k_start_c:
             fig.colorbar(im, ax=ax, fraction=0.046, pad=0.03, label="u^f(t, x)")
         frames_2.append(_fig_to_rgb(fig))
     plt.close(fig)
@@ -428,7 +431,12 @@ def make_gif_b3_two_lenses(out_dir: Path, fps: int = 18) -> None:
 
     t_c, tri_c, sub_c = _replay_neumann_control(bundle_obs, c_fn, gb, basis, res_geo_obs.f_full, grid.dt_r, T, n_frames=70)
 
-    n_f = min(len(t_p), len(t_c))
+    k_c_start = max(0, int(np.searchsorted(t_c, max(0.0, T - r_geo - 0.04))))
+    t_c_act = t_c[k_c_start:]
+    sub_c_act = sub_c[k_c_start:]
+    n_f = max(len(t_p), len(t_c_act))
+    idx_p = np.round(np.linspace(0, len(t_p) - 1, n_f)).astype(int)
+    idx_c = np.round(np.linspace(0, len(t_c_act) - 1, n_f)).astype(int)
     bpts = obs.sample_boundary(256)
     bpts_c = np.vstack([bpts, bpts[0:1]])
     th_circ = np.linspace(0.0, 2.0 * math.pi, 256)
@@ -438,29 +446,30 @@ def make_gif_b3_two_lenses(out_dir: Path, fps: int = 18) -> None:
     frames: list[Image.Image] = []
     fig, axes = plt.subplots(1, 2, figsize=(11.2, 5.1), constrained_layout=True)
     for k in range(n_f):
+        kp, kc = int(idx_p[k]), int(idx_c[k])
         for ax in axes:
             ax.clear()
 
-        im0 = axes[0].tripcolor(tri_p, sub_p[k], shading="gouraud", cmap="RdBu_r", vmin=-vmax_p, vmax=vmax_p)
+        im0 = axes[0].tripcolor(tri_p, sub_p[kp], shading="gouraud", cmap="RdBu_r", vmin=-vmax_p, vmax=vmax_p)
         axes[0].contour(ev.X, ev.Y, c_2d, levels=[0.7, 1.3], colors=["purple", "darkorange"], linewidths=0.9, linestyles=":")
         axes[0].fill(bpts_c[:, 0], bpts_c[:, 1], facecolor="0.22", edgecolor="lime", lw=1.6, zorder=4)
         axes[0].plot(np.cos(th_circ), np.sin(th_circ), "k-", lw=1.0)
         axes[0].scatter([0.0], [1.0], s=50, c="navy", zorder=6)
-        axes[0].set_title(f"Boundary Pulse Scattering (Two-Lens c)\nt = {t_p[k]:.3f} / {t_p[-1]:.2f}", fontsize=10)
+        axes[0].set_title(f"Boundary Pulse Scattering (Two-Lens c)\nt = {t_p[kp]:.3f} / {t_p[-1]:.2f}", fontsize=10)
         axes[0].set_aspect("equal")
         axes[0].set_xlim(-1.05, 1.05)
         axes[0].set_ylim(-1.05, 1.05)
         axes[0].set_xlabel("x")
         axes[0].set_ylabel("y")
 
-        im1 = axes[1].tripcolor(tri_c, sub_c[k], shading="gouraud", cmap="RdBu_r", vmin=-1.35, vmax=1.35)
+        im1 = axes[1].tripcolor(tri_c, sub_c_act[kc], shading="gouraud", cmap="RdBu_r", vmin=-1.35, vmax=1.35)
         axes[1].contour(ev.X, ev.Y, d_2d, levels=[r_geo], colors="black", linewidths=1.5, linestyles="--")
         axes[1].fill(bpts_c[:, 0], bpts_c[:, 1], facecolor="0.22", edgecolor="lime", lw=1.6, zorder=4)
         axes[1].plot(np.cos(th_circ), np.sin(th_circ), "k-", lw=1.0)
         axes[1].scatter([0.0], [1.0], s=50, c="navy", zorder=6)
         axes[1].set_title(
             f"BC Geodesic Cone Wave (r={r_geo:.2f}, ΔV={res_geo_obs.volume_estimate - res_geo_bg.volume_estimate:+.4f})\n"
-            f"t = {t_c[k]:.3f} / {T:.1f}",
+            f"t = {t_c_act[kc]:.3f} / {T:.1f}",
             fontsize=10,
         )
         axes[1].set_aspect("equal")
