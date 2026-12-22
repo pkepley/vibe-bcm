@@ -16,6 +16,23 @@ from bcm.connecting import ConnectingLinearOperator
 from bcm.temporal import CubicBSplineBasis, RecordingGrid
 
 
+def snr_db_to_noise_level_rel(snr_db: float) -> float:
+    """Convert amplitude/RMS signal-to-noise ratio in decibels to ``noise_level_rel``.
+
+    Uses ``SNR_dB = 20 * log10(RMS_signal / RMS_noise) = -20 * log10(noise_level_rel)``,
+    so 14 dB corresponds to ``~0.1995`` and 7 dB corresponds to ``~0.4467``.
+    """
+    return float(10.0 ** (-float(snr_db) / 20.0))
+
+
+def noise_level_rel_to_snr_db(noise_level_rel: float) -> float:
+    """Convert relative RMS noise level to decibels ``-20 * log10(noise_level_rel)``."""
+    rel = float(noise_level_rel)
+    if rel <= 0.0:
+        return float("inf")
+    return float(-20.0 * math.log10(rel))
+
+
 @dataclass
 class NoisyTraceResult:
     """Result of injecting synthetic measurement noise into a boundary trace tensor."""

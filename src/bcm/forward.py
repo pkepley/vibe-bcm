@@ -1430,6 +1430,7 @@ class WaveSolverWorkerFactory:
     coarse_mesh_order: int | None = None
     pde_form: str = "divergence"
     bc_type: Literal["neumann", "dirichlet"] = "neumann"
+    dirichlet_tags: int | Sequence[int] | None = None
     enforce_h01: bool = True
     record_normal_flux: bool = False
     receiver_aperture_tags: int | Sequence[int] | None = None
@@ -1495,7 +1496,14 @@ class WaveSolverWorkerFactory:
             domain = built
             facet_tags = None
 
-        problem = WaveProblem(mesh=domain, c=self.c, pde_form=self.pde_form, bc_type=self.bc_type)
+        problem = WaveProblem(
+            mesh=domain,
+            c=self.c,
+            facet_tags=facet_tags,
+            pde_form=self.pde_form,
+            bc_type=self.bc_type,
+            dirichlet_tags=self.dirichlet_tags,
+        )
         solver = WaveSolver(problem, self.time_config, self.solver_config)
         solver.assemble()
         adapter = WaveSolverForwardAdapter(solver)
@@ -1563,6 +1571,7 @@ class WaveSolverWorkerFactory:
                 blk.boundary_dofs,
                 facet_tags=facet_tags,
                 gamma_tags=self.gamma_tags,
+                dirichlet_tags=self.dirichlet_tags,
                 enforce_zero_on_partial_endpoints=self.enforce_h01,
                 projection="l2" if self.dirichlet_flux_mode != "variational" else "nodal",
             )
@@ -1629,6 +1638,7 @@ class WaveSolverWorkerFactory:
                         space_out.receivers.coords,
                         facet_tags=facet_tags,
                         gamma_tags=self.gamma_tags,
+                        dirichlet_tags=self.dirichlet_tags,
                     )
                     if same_R:
                         adapter.consistent_flux_R = adapter.consistent_flux_gamma
@@ -1640,6 +1650,7 @@ class WaveSolverWorkerFactory:
                             rec_R.coords,
                             facet_tags=facet_tags,
                             gamma_tags=r_tags,
+                            dirichlet_tags=self.dirichlet_tags,
                         )
         elif self.record_normal_flux:
             r_tags = (

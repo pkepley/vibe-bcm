@@ -1382,6 +1382,7 @@ def assemble_dirichlet_prolongation(
     *,
     facet_tags: dmesh.MeshTags | None = None,
     gamma_tags: int | Sequence[int] | None = None,
+    dirichlet_tags: int | Sequence[int] | None = None,
     marker: Callable[[np.ndarray], np.ndarray] | None = None,
     enforce_zero_on_partial_endpoints: bool = True,
     projection: str = "nodal",
@@ -1409,10 +1410,13 @@ def assemble_dirichlet_prolongation(
     tdim = domain.topology.dim
     fdim = tdim - 1
     active_facets = _select_active_facets(domain, facet_tags, gamma_tags, marker)
-    ext_facets = np.unique(dmesh.exterior_facet_indices(domain.topology)).astype(np.int32)
+    if dirichlet_tags is not None:
+        dir_facets = _select_active_facets(domain, facet_tags, dirichlet_tags)
+    else:
+        dir_facets = np.unique(dmesh.exterior_facet_indices(domain.topology)).astype(np.int32)
     gamma_dofs = np.unique(fem.locate_dofs_topological(V_fem, fdim, active_facets)).astype(np.int64)
 
-    inactive_facets = np.setdiff1d(ext_facets, active_facets)
+    inactive_facets = np.setdiff1d(dir_facets, active_facets)
     if inactive_facets.size > 0 and enforce_zero_on_partial_endpoints:
         inactive_dofs = np.unique(
             fem.locate_dofs_topological(V_fem, fdim, inactive_facets)
@@ -1424,6 +1428,12 @@ def assemble_dirichlet_prolongation(
     if active_fem_dofs.size == 0:
         return sp.csr_matrix((n_B, n_xs), dtype=np.float64)
 
+    missing = [int(d) for d in active_fem_dofs if int(d) not in b_pos]
+    if missing:
+        raise ValueError(
+            f"Active boundary Gamma has {len(missing)} DOF(s) outside boundary_dofs "
+            f"(first missing={missing[0]}). Ensure gamma_tags is a subset of dirichlet_tags."
+        )
     b_rows = np.array([b_pos[int(d)] for d in active_fem_dofs], dtype=np.int32)
 
     if projection == "l2" and isinstance(control_space, GeometricAcquisitionSpace):
@@ -1433,7 +1443,17 @@ def assemble_dirichlet_prolongation(
         n_fem = int(V_fem.dofmap.index_map.size_local * V_fem.dofmap.index_map_bs)
         u_tr = ufl.TrialFunction(V_fem)
         v_te = ufl.TestFunction(V_fem)
-        M_petsc = fem_petsc.assemble_matrix(fem.form(u_tr * v_te * ufl.ds))
+        if dirichlet_tags is not None:
+            dir_mt = dmesh.meshtags(
+                domain,
+                fdim,
+                dir_facets.astype(np.int32),
+                np.ones(dir_facets.size, dtype=np.int32),
+            )
+            ds_dir = ufl.Measure("ds", domain=domain, subdomain_data=dir_mt)(1)
+        else:
+            ds_dir = ufl.ds
+        M_petsc = fem_petsc.assemble_matrix(fem.form(u_tr * v_te * ds_dir))
         M_petsc.assemble()
         try:
             ai, aj, av = M_petsc.getValuesCSR()
@@ -1747,6 +1767,7 @@ def assemble_dirichlet_consistent_flux_operator(
     *,
     facet_tags: dmesh.MeshTags | None = None,
     gamma_tags: int | Sequence[int] | None = None,
+    dirichlet_tags: int | Sequence[int] | None = None,
     marker: Callable[[np.ndarray], np.ndarray] | None = None,
 ) -> ConsistentBoundaryFluxOperator:
     """Assemble ``ConsistentBoundaryFluxOperator`` mapping ``r_B`` to pointwise flux at ``receiver_coords``."""
@@ -1758,7 +1779,19 @@ def assemble_dirichlet_consistent_flux_operator(
 
     u_tr = ufl.TrialFunction(V_fem)
     v_te = ufl.TestFunction(V_fem)
-    a_bdy = fem.form(u_tr * v_te * ufl.ds)
+    if dirichlet_tags is not None:
+        fdim = domain.topology.dim - 1
+        dir_facets = _select_active_facets(domain, facet_tags, dirichlet_tags)
+        dir_mt = dmesh.meshtags(
+            domain,
+            fdim,
+            dir_facets.astype(np.int32),
+            np.ones(dir_facets.size, dtype=np.int32),
+        )
+        ds_dir = ufl.Measure("ds", domain=domain, subdomain_data=dir_mt)(1)
+    else:
+        ds_dir = ufl.ds
+    a_bdy = fem.form(u_tr * v_te * ds_dir)
     M_petsc = fem_petsc.assemble_matrix(a_bdy)
     M_petsc.assemble()
     try:

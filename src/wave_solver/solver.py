@@ -440,9 +440,26 @@ class WaveSolver:
             tdim = mesh.topology.dim
             fdim = tdim - 1
             mesh.topology.create_connectivity(fdim, tdim)
-            ext_facets = dmesh.exterior_facet_indices(mesh.topology)
+            if self.problem.dirichlet_tags is not None:
+                if self.problem.facet_tags is None:
+                    raise ValueError(
+                        "problem.facet_tags must be provided when dirichlet_tags is specified."
+                    )
+                tags = (
+                    (int(self.problem.dirichlet_tags),)
+                    if isinstance(self.problem.dirichlet_tags, (int, np.integer))
+                    else tuple(int(t) for t in self.problem.dirichlet_tags)
+                )
+                if not tags:
+                    raise ValueError("dirichlet_tags must be non-empty when specified.")
+                parts = [self.problem.facet_tags.find(tag) for tag in tags]
+                dir_facets = np.unique(np.concatenate(parts)).astype(np.int32)
+                if dir_facets.size == 0:
+                    raise ValueError(f"dirichlet_tags={tags} matched zero facets.")
+            else:
+                dir_facets = dmesh.exterior_facet_indices(mesh.topology)
             B_dofs = np.sort(
-                fem.locate_dofs_topological(self.V, fdim, ext_facets)
+                fem.locate_dofs_topological(self.V, fdim, dir_facets)
             ).astype(np.int32)
             n_owned = int(self.V.dofmap.index_map.size_local * self.V.dofmap.index_map_bs)
             I_dofs = np.setdiff1d(np.arange(n_owned, dtype=np.int32), B_dofs)

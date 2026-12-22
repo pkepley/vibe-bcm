@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 import inspect
 from typing import Any, Callable, Literal, Mapping
@@ -129,6 +130,7 @@ class WaveProblem:
     facet_tags: dmesh.MeshTags | None = None
     pde_form: Literal["divergence", "non_divergence"] = "divergence"
     bc_type: Literal["neumann", "dirichlet"] = "neumann"
+    dirichlet_tags: int | Sequence[int] | None = None
 
     def __post_init__(self) -> None:
         if self.pde_form not in VALID_PDE_FORMS:
@@ -139,6 +141,18 @@ class WaveProblem:
             raise ValueError(
                 f"bc_type must be one of {sorted(VALID_BC_TYPES)}, got {self.bc_type!r}"
             )
+        if self.dirichlet_tags is not None:
+            if self.facet_tags is None:
+                raise ValueError(
+                    "problem.facet_tags must be provided when dirichlet_tags is specified."
+                )
+            tags = (
+                (int(self.dirichlet_tags),)
+                if isinstance(self.dirichlet_tags, (int, np.integer))
+                else tuple(int(t) for t in self.dirichlet_tags)
+            )
+            if not tags:
+                raise ValueError("dirichlet_tags must be non-empty when specified.")
 
 
 def build_speed_ufl(

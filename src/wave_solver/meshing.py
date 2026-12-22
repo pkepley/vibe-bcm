@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 import math
 from typing import Any, Callable
@@ -393,6 +394,541 @@ def create_adapted_disk_2d(
         comm=comm,
         model_name="adapted_disk_2d",
         mesh_order=mesh_order,
+        boundary_refinement=boundary_refinement,
+    )
+
+
+OBSTACLE_TAG: int = 99
+"""Physical facet tag assigned to interior sound-hard obstacle boundaries ``dSigma``."""
+
+
+def _normalize_pts_2d_array(pts: np.ndarray) -> np.ndarray:
+    arr = np.asarray(pts, dtype=np.float64)
+    if arr.ndim == 1:
+        if arr.size < 2:
+            raise ValueError(f"Expected 2D point, got shape {arr.shape}.")
+        return arr[:2].reshape(1, 2)
+    if arr.ndim == 2 and arr.shape[1] >= 2:
+        return arr[:, :2]
+    raise ValueError(f"Expected point array of shape (M, 2) or (M, 3), got {arr.shape}.")
+
+
+def _point_to_segment_distance(pts: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Vectorized Euclidean distance from ``pts`` of shape ``(M, 2)`` to segment ``[a, b]``."""
+    ab = b - a
+    len2 = float(np.dot(ab, ab))
+    if len2 <= 1e-30:
+        return np.linalg.norm(pts - a[None, :], axis=1)
+    t = np.clip(np.sum((pts - a[None, :]) * ab[None, :], axis=1) / len2, 0.0, 1.0)
+    proj = a[None, :] + t[:, None] * ab[None, :]
+    return np.linalg.norm(pts - proj, axis=1)
+
+
+@dataclass(frozen=True)
+class DiskObstacle:
+    """Picklable 2D circular sound-hard obstacle ``{x : |x - center| <= radius}``."""
+
+    center: tuple[float, float]
+    radius: float
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "center", (float(self.center[0]), float(self.center[1])))
+        object.__setattr__(self, "radius", float(self.radius))
+        if self.radius <= 0.0:
+            raise ValueError(f"DiskObstacle.radius must be > 0, got {self.radius}.")
+
+    def add_occ_surface(self, occ: Any) -> int:
+        """Create and return the Gmsh OCC 2D surface tag for this disk."""
+        return int(occ.addDisk(self.center[0], self.center[1], 0.0, self.radius, self.radius))
+
+    def contains_points(self, pts: np.ndarray, tol: float = 0.0) -> np.ndarray:
+        """Return boolean mask of shape ``(M,)`` for points inside (or on) the disk."""
+        p = _normalize_pts_2d_array(pts)
+        d = np.hypot(p[:, 0] - self.center[0], p[:, 1] - self.center[1])
+        return d <= self.radius + float(tol)
+
+    def distance_to_point(self, pt: np.ndarray) -> float:
+        """Return exact Euclidean distance from ``pt`` to this disk (``0.0`` if inside)."""
+        p = _normalize_pts_2d_array(pt)[0]
+        d = math.hypot(float(p[0]) - self.center[0], float(p[1]) - self.center[1])
+        return max(0.0, d - self.radius)
+
+    def sample_boundary(self, n_pts: int = 256) -> np.ndarray:
+        """Return ``n_pts`` uniformly spaced points on ``dSigma`` of shape ``(n_pts, 2)``."""
+        n = max(16, int(n_pts))
+        th = np.linspace(0.0, 2.0 * math.pi, n, endpoint=False)
+        return np.column_stack(
+            [self.center[0] + self.radius * np.cos(th), self.center[1] + self.radius * np.sin(th)]
+        )
+
+
+@dataclass(frozen=True)
+class EllipseObstacle:
+    """Picklable 2D rotated elliptical sound-hard obstacle."""
+
+    center: tuple[float, float]
+    rx: float
+    ry: float
+    angle: float = 0.0
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "center", (float(self.center[0]), float(self.center[1])))
+        object.__setattr__(self, "rx", float(self.rx))
+        object.__setattr__(self, "ry", float(self.ry))
+        object.__setattr__(self, "angle", float(self.angle))
+        if self.rx <= 0.0 or self.ry <= 0.0:
+            raise ValueError(f"EllipseObstacle semi-axes must be > 0, got rx={self.rx}, ry={self.ry}.")
+
+    def add_occ_surface(self, occ: Any) -> int:
+        """Create and return the Gmsh OCC 2D surface tag (respecting OCC ``rx >= ry`` rule)."""
+        cx, cy = self.center
+        if self.rx >= self.ry:
+            major, minor, rot = self.rx, self.ry, self.angle
+        else:
+            major, minor, rot = self.ry, self.rx, self.angle + 0.5 * math.pi
+        surf = int(occ.addDisk(cx, cy, 0.0, major, minor))
+        if abs(rot) > 1e-15:
+            occ.rotate([(2, surf)], cx, cy, 0.0, 0.0, 0.0, 1.0, rot)
+        return surf
+
+    def contains_points(self, pts: np.ndarray, tol: float = 0.0) -> np.ndarray:
+        """Return boolean mask of shape ``(M,)`` for points inside (or on) the ellipse."""
+        p = _normalize_pts_2d_array(pts)
+        dx = p[:, 0] - self.center[0]
+        dy = p[:, 1] - self.center[1]
+        ca = math.cos(self.angle)
+        sa = math.sin(self.angle)
+        u = ca * dx + sa * dy
+        v = -sa * dx + ca * dy
+        rx_eff = self.rx + float(tol)
+        ry_eff = self.ry + float(tol)
+        return (u / rx_eff) ** 2 + (v / ry_eff) ** 2 <= 1.0
+
+    def sample_boundary(self, n_pts: int = 256) -> np.ndarray:
+        """Return ``n_pts`` parametric boundary points on ``dSigma`` of shape ``(n_pts, 2)``."""
+        n = max(16, int(n_pts))
+        th = np.linspace(0.0, 2.0 * math.pi, n, endpoint=False)
+        ca = math.cos(self.angle)
+        sa = math.sin(self.angle)
+        u = self.rx * np.cos(th)
+        v = self.ry * np.sin(th)
+        return np.column_stack(
+            [self.center[0] + ca * u - sa * v, self.center[1] + sa * u + ca * v]
+        )
+
+    def distance_to_point(self, pt: np.ndarray) -> float:
+        """Return Euclidean distance from ``pt`` to this ellipse (``0.0`` if inside)."""
+        from scipy.optimize import minimize_scalar
+
+        p = _normalize_pts_2d_array(pt)[0]
+        if bool(self.contains_points(p.reshape(1, 2))[0]):
+            return 0.0
+        dx = float(p[0]) - self.center[0]
+        dy = float(p[1]) - self.center[1]
+        ca = math.cos(self.angle)
+        sa = math.sin(self.angle)
+        u = ca * dx + sa * dy
+        v = -sa * dx + ca * dy
+        th_grid = np.linspace(0.0, 2.0 * math.pi, 128, endpoint=False)
+        d2_grid = (u - self.rx * np.cos(th_grid)) ** 2 + (v - self.ry * np.sin(th_grid)) ** 2
+        idx0 = int(np.argmin(d2_grid))
+        th0 = float(th_grid[idx0])
+        step = 2.0 * math.pi / 128.0
+        res = minimize_scalar(
+            lambda t: (u - self.rx * math.cos(t)) ** 2 + (v - self.ry * math.sin(t)) ** 2,
+            bounds=(th0 - 2.0 * step, th0 + 2.0 * step),
+            method="bounded",
+            options={"xatol": 1e-13},
+        )
+        return math.sqrt(max(0.0, float(res.fun)))
+
+
+@dataclass(frozen=True)
+class PolygonObstacle:
+    """Picklable 2D simple polygonal sound-hard obstacle defined by ordered vertices."""
+
+    vertices: tuple[tuple[float, float], ...]
+
+    def __post_init__(self) -> None:
+        verts = tuple((float(v[0]), float(v[1])) for v in self.vertices)
+        if len(verts) < 3:
+            raise ValueError(f"PolygonObstacle requires at least 3 vertices, got {len(verts)}.")
+        # Verify non-zero signed area
+        arr = np.asarray(verts, dtype=np.float64)
+        x, y = arr[:, 0], arr[:, 1]
+        area2 = float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
+        if abs(area2) <= 1e-15:
+            raise ValueError("PolygonObstacle vertices are collinear / have zero area.")
+        # Normalize to counter-clockwise orientation
+        if area2 < 0.0:
+            verts = tuple(reversed(verts))
+        object.__setattr__(self, "vertices", verts)
+
+    @classmethod
+    def rotated_square(
+        cls,
+        center: tuple[float, float],
+        side: float,
+        angle: float = 0.0,
+    ) -> PolygonObstacle:
+        """Create a square obstacle of side length ``side`` rotated by ``angle`` radians around ``center``."""
+        s = float(side)
+        if s <= 0.0:
+            raise ValueError(f"side must be > 0, got {side}.")
+        cx, cy = float(center[0]), float(center[1])
+        half = 0.5 * s
+        ca = math.cos(float(angle))
+        sa = math.sin(float(angle))
+        local = ((-half, -half), (half, -half), (half, half), (-half, half))
+        verts = tuple((cx + ca * u - sa * v, cy + sa * u + ca * v) for u, v in local)
+        return cls(vertices=verts)
+
+    def add_occ_surface(self, occ: Any) -> int:
+        """Create and return the Gmsh OCC 2D plane surface tag for this polygon."""
+        pts = [occ.addPoint(vx, vy, 0.0) for vx, vy in self.vertices]
+        n = len(pts)
+        lines = [occ.addLine(pts[k], pts[(k + 1) % n]) for k in range(n)]
+        loop = occ.addCurveLoop(lines)
+        return int(occ.addPlaneSurface([loop]))
+
+    def _edge_min_distance(self, pts: np.ndarray) -> np.ndarray:
+        arr = np.asarray(self.vertices, dtype=np.float64)
+        n = arr.shape[0]
+        d_min = np.full(pts.shape[0], np.inf, dtype=np.float64)
+        for k in range(n):
+            d_k = _point_to_segment_distance(pts, arr[k], arr[(k + 1) % n])
+            d_min = np.minimum(d_min, d_k)
+        return d_min
+
+    def contains_points(self, pts: np.ndarray, tol: float = 1e-12) -> np.ndarray:
+        """Return boolean mask of shape ``(M,)`` for points inside (or on) the polygon."""
+        p = _normalize_pts_2d_array(pts)
+        px = p[:, 0]
+        py = p[:, 1]
+        arr = np.asarray(self.vertices, dtype=np.float64)
+        n = arr.shape[0]
+        inside = np.zeros(p.shape[0], dtype=bool)
+        for k in range(n):
+            x0, y0 = arr[k, 0], arr[k, 1]
+            x1, y1 = arr[(k + 1) % n, 0], arr[(k + 1) % n, 1]
+            cond = (y0 > py) != (y1 > py)
+            denom = y1 - y0
+            x_int = x0 + (py - y0) * (x1 - x0) / (denom if abs(denom) > 1e-30 else 1.0)
+            inside ^= cond & (px < x_int)
+        if float(tol) >= 0.0:
+            inside |= self._edge_min_distance(p) <= float(tol)
+        return inside
+
+    def distance_to_point(self, pt: np.ndarray) -> float:
+        """Return exact Euclidean distance from ``pt`` to this polygon (``0.0`` if inside)."""
+        p = _normalize_pts_2d_array(pt)
+        if bool(self.contains_points(p, tol=1e-12)[0]):
+            return 0.0
+        return float(self._edge_min_distance(p)[0])
+
+    def sample_boundary(self, n_pts: int = 256) -> np.ndarray:
+        """Return ``n_pts`` perimeter-distributed boundary points including all vertices."""
+        arr = np.asarray(self.vertices, dtype=np.float64)
+        n = arr.shape[0]
+        edges = np.roll(arr, -1, axis=0) - arr
+        lengths = np.linalg.norm(edges, axis=1)
+        perim = float(np.sum(lengths))
+        total = max(n, int(n_pts))
+        counts = np.maximum(1, np.round(total * lengths / perim).astype(int))
+        parts: list[np.ndarray] = []
+        for k in range(n):
+            t = np.linspace(0.0, 1.0, int(counts[k]), endpoint=False)[:, None]
+            parts.append((1.0 - t) * arr[k : k + 1] + t * arr[(k + 1) % n : (k + 1) % n + 1])
+        return np.vstack(parts)
+
+
+Obstacle2D = DiskObstacle | EllipseObstacle | PolygonObstacle
+
+
+def _gmsh_curve_sample_points(gmsh: Any, curve_tag: int) -> np.ndarray:
+    """Return 3 physical sample points along Gmsh 1D curve ``curve_tag`` at u in {0.25, 0.5, 0.75}."""
+    umin, umax = gmsh.model.getParametrizationBounds(1, curve_tag)
+    u0, u1 = float(umin[0]), float(umax[0])
+    pts = []
+    for frac in (0.25, 0.5, 0.75):
+        val = gmsh.model.getValue(1, curve_tag, [u0 + frac * (u1 - u0)])
+        pts.append((float(val[0]), float(val[1])))
+    return np.asarray(pts, dtype=np.float64)
+
+
+def create_perforated_rectangle_2d(
+    x0: float = 0.0,
+    y0: float = 0.0,
+    lx: float = 1.0,
+    ly: float = 1.0,
+    obstacles: Sequence[Obstacle2D] = (),
+    c_func: Callable[[np.ndarray], np.ndarray] | float = 1.0,
+    h_scale: float = 0.05,
+    h_min: float = 1e-3,
+    h_max: float = 1.0,
+    comm: MPI.Comm = MPI.COMM_WORLD,
+    mesh_order: int = 1,
+    high_order_optimize: int = 2,
+    boundary_refinement: BoundaryRefinementSpec | None = None,
+) -> MeshBundle:
+    """Create a 2D adapted rectangular mesh with one or more interior cutouts ``Sigma``.
+
+    Outer boundary facet tags match ``create_adapted_rectangle_2d``:
+        1: bottom (y = y0)
+        2: right  (x = x0 + lx)
+        3: top    (y = y0 + ly)
+        4: left   (x = x0)
+    Interior obstacle boundary facet tag:
+        99 (``OBSTACLE_TAG``): ``dSigma`` (never included in outer tags ``1..4``).
+    """
+    x0_f, y0_f, lx_f, ly_f = float(x0), float(y0), float(lx), float(ly)
+    if lx_f <= 0.0 or ly_f <= 0.0:
+        raise ValueError(f"Rectangle side lengths must be > 0, got lx={lx}, ly={ly}.")
+    obs_tuple = tuple(obstacles)
+    margin = 1e-6 * max(lx_f, ly_f, 1.0)
+    for idx_o, obs in enumerate(obs_tuple):
+        bpts = obs.sample_boundary(128)
+        if (
+            np.any(bpts[:, 0] <= x0_f + margin)
+            or np.any(bpts[:, 0] >= x0_f + lx_f - margin)
+            or np.any(bpts[:, 1] <= y0_f + margin)
+            or np.any(bpts[:, 1] >= y0_f + ly_f - margin)
+        ):
+            raise ValueError(
+                f"Obstacle {idx_o} ({obs!r}) does not lie strictly inside rectangle "
+                f"[{x0_f}, {x0_f + lx_f}] x [{y0_f}, {y0_f + ly_f}]."
+            )
+
+    def _geom(gmsh: Any) -> None:
+        occ = gmsh.model.occ
+        rect = occ.addRectangle(x0_f, y0_f, 0.0, lx_f, ly_f)
+        if obs_tuple:
+            obs_surfs = [(2, obs.add_occ_surface(occ)) for obs in obs_tuple]
+            out_dim_tags, _ = occ.cut([(2, rect)], obs_surfs)
+        else:
+            out_dim_tags = [(2, rect)]
+        occ.synchronize()
+
+        domain_surfs = [dt[1] for dt in out_dim_tags if dt[0] == 2]
+        if not domain_surfs:
+            raise RuntimeError("Boolean cut produced zero 2D domain surfaces.")
+        gmsh.model.addPhysicalGroup(2, domain_surfs, tag=1, name="domain")
+
+        tol = 1e-6 * max(lx_f, ly_f, 1.0)
+        bottom_c: list[int] = []
+        right_c: list[int] = []
+        top_c: list[int] = []
+        left_c: list[int] = []
+        obstacle_c: list[int] = []
+
+        for dim, tag in gmsh.model.getBoundary(out_dim_tags, oriented=False):
+            if dim != 1:
+                continue
+            pts = _gmsh_curve_sample_points(gmsh, tag)
+            if np.all(np.abs(pts[:, 1] - y0_f) < tol):
+                bottom_c.append(tag)
+            elif np.all(np.abs(pts[:, 0] - (x0_f + lx_f)) < tol):
+                right_c.append(tag)
+            elif np.all(np.abs(pts[:, 1] - (y0_f + ly_f)) < tol):
+                top_c.append(tag)
+            elif np.all(np.abs(pts[:, 0] - x0_f) < tol):
+                left_c.append(tag)
+            else:
+                obstacle_c.append(tag)
+
+        if bottom_c:
+            gmsh.model.addPhysicalGroup(1, bottom_c, tag=1, name="bottom")
+        if right_c:
+            gmsh.model.addPhysicalGroup(1, right_c, tag=2, name="right")
+        if top_c:
+            gmsh.model.addPhysicalGroup(1, top_c, tag=3, name="top")
+        if left_c:
+            gmsh.model.addPhysicalGroup(1, left_c, tag=4, name="left")
+        if obstacle_c:
+            gmsh.model.addPhysicalGroup(1, obstacle_c, tag=OBSTACLE_TAG, name="obstacle")
+
+    return create_adapted_gmsh_mesh(
+        geometry_fn=_geom,
+        c_func=c_func,
+        gdim=2,
+        h_scale=h_scale,
+        h_min=h_min,
+        h_max=h_max,
+        comm=comm,
+        model_name="perforated_rectangle_2d",
+        mesh_order=mesh_order,
+        high_order_optimize=high_order_optimize,
+        boundary_refinement=boundary_refinement,
+    )
+
+
+def create_perforated_disk_2d(
+    center: tuple[float, float] = (0.0, 0.0),
+    radius: float = 1.0,
+    obstacles: Sequence[Obstacle2D] = (),
+    arc_angles: tuple[float, float] | None = None,
+    receiver_arc_angles: tuple[float, float] | None = None,
+    c_func: Callable[[np.ndarray], np.ndarray] | float = 1.0,
+    h_scale: float = 0.06,
+    h_min: float = 1e-3,
+    h_max: float = 1.0,
+    comm: MPI.Comm = MPI.COMM_WORLD,
+    mesh_order: int = 2,
+    high_order_optimize: int = 2,
+    boundary_refinement: BoundaryRefinementSpec | None = None,
+) -> MeshBundle:
+    """Create a curved 2D disk mesh with one or more interior cutouts ``Sigma``.
+
+    Outer boundary facet tags:
+        - When ``arc_angles is None`` (full boundary):
+            1: outer circle ``dM``
+        - When ``arc_angles = (theta0, theta1)`` (partial active arc):
+            1: active circular arc ``Gamma`` (``theta in [theta0, theta1]``)
+            2: remaining inactive outer boundary ``dM \\ R`` (or ``dM \\ Gamma``)
+            3: optional extended receiver arc ``R \\ Gamma`` when ``receiver_arc_angles`` is given
+    Interior obstacle boundary facet tag:
+        99 (``OBSTACLE_TAG``): ``dSigma`` (never included in outer tags ``1..3``).
+    """
+    cx, cy = float(center[0]), float(center[1])
+    r = float(radius)
+    if r <= 0.0:
+        raise ValueError(f"radius must be > 0, got {radius}.")
+    if arc_angles is not None:
+        theta0, theta1 = float(arc_angles[0]), float(arc_angles[1])
+        span = theta1 - theta0
+        if not (0.0 < span < 2.0 * math.pi - 1e-9):
+            raise ValueError(f"arc_angles must span strictly between 0 and 2*pi, got {arc_angles}.")
+    else:
+        theta0 = theta1 = span = 0.0
+        if receiver_arc_angles is not None:
+            raise ValueError("receiver_arc_angles requires arc_angles to be specified.")
+
+    if receiver_arc_angles is not None:
+        r0, r1 = float(receiver_arc_angles[0]), float(receiver_arc_angles[1])
+        r_span = r1 - r0
+        if not (0.0 < r_span <= 2.0 * math.pi + 1e-9):
+            raise ValueError(f"Invalid receiver_arc_angles={receiver_arc_angles}.")
+        if r0 > theta0 + 1e-12 or r1 < theta1 - 1e-12:
+            raise ValueError(
+                f"receiver_arc_angles={receiver_arc_angles} must contain arc_angles={arc_angles}."
+            )
+    else:
+        r0 = r1 = r_span = 0.0
+
+    obs_tuple = tuple(obstacles)
+    margin = 1e-6 * max(r, 1.0)
+    for idx_o, obs in enumerate(obs_tuple):
+        bpts = obs.sample_boundary(128)
+        rho = np.hypot(bpts[:, 0] - cx, bpts[:, 1] - cy)
+        if np.any(rho >= r - margin):
+            raise ValueError(
+                f"Obstacle {idx_o} ({obs!r}) does not lie strictly inside disk "
+                f"center={center}, radius={r}."
+            )
+
+    def _geom(gmsh: Any) -> None:
+        occ = gmsh.model.occ
+        if arc_angles is None:
+            base_surf = occ.addDisk(cx, cy, 0.0, r, r)
+        else:
+            p_c = occ.addPoint(cx, cy, 0.0)
+            # Collect exact angular breakpoints in [theta0, theta0 + 2*pi)
+            key_angles = [theta0, theta1]
+            if receiver_arc_angles is not None and r_span < 2.0 * math.pi - 1e-9:
+                for a_ext in (r0, r1):
+                    rel_a = (a_ext - theta0) % (2.0 * math.pi)
+                    key_angles.append(theta0 + rel_a)
+            # Deduplicate and sort relative to theta0
+            rels = sorted({round((a - theta0) % (2.0 * math.pi), 12) for a in key_angles})
+            if rels[0] > 1e-10:
+                rels.insert(0, 0.0)
+            rels.append(2.0 * math.pi)
+
+            # Subdivide every angular interval into sub-arcs strictly < 0.6*pi
+            all_angles: list[float] = []
+            for a_start, a_end in zip(rels[:-1], rels[1:]):
+                seg_span = a_end - a_start
+                if seg_span <= 1e-10:
+                    continue
+                n_sub = max(1, int(math.ceil(seg_span / (0.6 * math.pi))))
+                for k in range(n_sub):
+                    all_angles.append(theta0 + a_start + seg_span * k / n_sub)
+
+            pts_outer = [
+                occ.addPoint(cx + r * math.cos(a), cy + r * math.sin(a), 0.0) for a in all_angles
+            ]
+            n_o = len(pts_outer)
+            outer_arcs = [
+                occ.addCircleArc(pts_outer[k], p_c, pts_outer[(k + 1) % n_o]) for k in range(n_o)
+            ]
+            loop = occ.addCurveLoop(outer_arcs)
+            base_surf = occ.addPlaneSurface([loop])
+
+        if obs_tuple:
+            obs_surfs = [(2, obs.add_occ_surface(occ)) for obs in obs_tuple]
+            out_dim_tags, _ = occ.cut([(2, base_surf)], obs_surfs)
+        else:
+            out_dim_tags = [(2, base_surf)]
+        occ.synchronize()
+
+        domain_surfs = [dt[1] for dt in out_dim_tags if dt[0] == 2]
+        if not domain_surfs:
+            raise RuntimeError("Boolean cut produced zero 2D domain surfaces.")
+        gmsh.model.addPhysicalGroup(2, domain_surfs, tag=1, name="domain")
+
+        tol_r = 1e-5 * max(r, 1.0)
+        act_c: list[int] = []
+        inact_c: list[int] = []
+        ext_rec_c: list[int] = []
+        obs_c: list[int] = []
+
+        for dim, tag in gmsh.model.getBoundary(out_dim_tags, oriented=False):
+            if dim != 1:
+                continue
+            pts = _gmsh_curve_sample_points(gmsh, tag)
+            rhos = np.hypot(pts[:, 0] - cx, pts[:, 1] - cy)
+            if np.all(np.abs(rhos - r) < tol_r):
+                if arc_angles is None:
+                    act_c.append(tag)
+                else:
+                    ang_mid = math.atan2(float(pts[1, 1]) - cy, float(pts[1, 0]) - cx)
+                    rel_act = (ang_mid - theta0) % (2.0 * math.pi)
+                    if rel_act <= span + 1e-9:
+                        act_c.append(tag)
+                    elif receiver_arc_angles is not None and (
+                        r_span >= 2.0 * math.pi - 1e-9
+                        or ((ang_mid - r0) % (2.0 * math.pi)) <= r_span + 1e-9
+                    ):
+                        ext_rec_c.append(tag)
+                    else:
+                        inact_c.append(tag)
+            else:
+                obs_c.append(tag)
+
+        if arc_angles is None:
+            if act_c:
+                gmsh.model.addPhysicalGroup(1, act_c, tag=1, name="boundary")
+        else:
+            if act_c:
+                gmsh.model.addPhysicalGroup(1, act_c, tag=1, name="active_arc")
+            if inact_c:
+                gmsh.model.addPhysicalGroup(1, inact_c, tag=2, name="inactive_boundary")
+            if ext_rec_c:
+                gmsh.model.addPhysicalGroup(1, ext_rec_c, tag=3, name="extended_receiver_arc")
+        if obs_c:
+            gmsh.model.addPhysicalGroup(1, obs_c, tag=OBSTACLE_TAG, name="obstacle")
+
+    return create_adapted_gmsh_mesh(
+        geometry_fn=_geom,
+        c_func=c_func,
+        gdim=2,
+        h_scale=h_scale,
+        h_min=h_min,
+        h_max=h_max,
+        comm=comm,
+        model_name="perforated_disk_2d",
+        mesh_order=mesh_order,
+        high_order_optimize=high_order_optimize,
         boundary_refinement=boundary_refinement,
     )
 

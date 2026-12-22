@@ -9,7 +9,18 @@ from typing import Any, Callable
 from mpi4py import MPI
 import numpy as np
 
-from wave_solver.meshing import BoundaryRefinementSpec, MeshBundle, create_adapted_gmsh_mesh
+from wave_solver.meshing import (
+    BoundaryRefinementSpec,
+    DiskObstacle,
+    EllipseObstacle,
+    MeshBundle,
+    OBSTACLE_TAG,
+    Obstacle2D,
+    PolygonObstacle,
+    create_adapted_gmsh_mesh,
+    create_perforated_disk_2d,
+    create_perforated_rectangle_2d,
+)
 from wave_solver.sources import eval_speed_at_points
 
 
