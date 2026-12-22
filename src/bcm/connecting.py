@@ -209,6 +209,51 @@ def assemble_collar_connecting_blocks(
     return K_act, K_act_full, active_flat
 
 
+def assemble_subhorizon_collar_connecting_blocks(
+    dataset: Any,
+    T_sub: float,
+    r: float,
+    *,
+    right_unclamped: int | None = None,
+    quadrature: str = "simpson",
+    tol: float = 1e-12,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, BSplineBasis, RecordingGrid]:
+    """Assemble memory-lean active collar blocks ``(K_act, K_act_full, active_flat)`` at sub-horizon ``T_sub``.
+
+    Slices ``dataset.D[:, :, :grid_sub.n_tr]`` from a ``[0, 2T]`` ``TraceDataset`` and delegates
+    to ``assemble_collar_connecting_blocks``, avoiding full dense ``K_tilde^{T_sub}`` allocation
+    for long-horizon Step 2 (Moving Sources) runs.
+    """
+    tau = float(T_sub)
+    r_val = float(r)
+    if tau <= 0.0 or tau > float(dataset.T) + 1e-12:
+        raise ValueError(
+            f"Require 0 < T_sub <= dataset.T ({dataset.T}), got T_sub={T_sub}."
+        )
+    if r_val <= 0.0:
+        raise ValueError(f"Collar radius r must be positive, got {r}.")
+    ru = int(dataset.right_unclamped) if right_unclamped is None else int(right_unclamped)
+    basis_sub = BSplineBasis.from_dt_s(
+        T=tau,
+        dt_s=float(dataset.dt_s),
+        degree=int(dataset.spline_degree),
+        right_unclamped=ru,
+    )
+    grid_sub = basis_sub.recording_grid(substeps_per_spline=int(dataset.substeps_per_spline))
+    if grid_sub.n_tr > int(dataset.D.shape[2]):
+        raise ValueError(
+            f"Sub-horizon grid requires {grid_sub.n_tr} recording samples, "
+            f"but dataset.D only has {dataset.D.shape[2]}."
+        )
+    threshold = (basis_sub.T - r_val) - float(tol) * basis_sub.dt_s
+    active_t = np.flatnonzero(basis_sub.knots >= threshold)
+    D_sub = np.asarray(dataset.D[:, :, : grid_sub.n_tr], dtype=np.float64)
+    K_act, K_act_full, active_flat = assemble_collar_connecting_blocks(
+        D_sub, basis_sub, grid_sub, active_t, quadrature=quadrature
+    )
+    return K_act, K_act_full, active_flat, basis_sub, grid_sub
+
+
 class ConnectingLinearOperator(LinearOperator):
     """Matrix-free FFT implementation of ``v -> K_tilde v = 0.5 * (M v + M^T v)``.
 

@@ -323,28 +323,50 @@ def build_moving_receivers_operator(
     basis_T: BSplineBasis,
     factor: CollarControlFactor | None = None,
     use_exact_local_for_early_times: bool = False,
+    chunk_size: int = 64,
 ) -> np.ndarray:
     """Build ``L_tensor`` of shape ``(N_xs, N_T + 1, N_p)`` with ``L_tensor[j, l, k] = (L phi_{0,j})(l*dt_s, p_k)``.
 
-    Factorizes the regularized collar system once and solves all ``(j, l)`` Eq. (38) right-hand
-    sides in a single batched Cholesky solve, then contracts against ``local_prop`` with zero
-    additional FEM solves.
+    Accepts either a full ``(n_full, n_full)`` connecting matrix ``K_T`` or a memory-lean
+    pre-sliced ``K_act_full`` of shape ``(n_active, n_full)`` from
+    ``assemble_collar_connecting_blocks``. Factorizes the regularized collar system once and
+    solves all ``(j, l)`` Eq. (38) right-hand sides in chunked active-space Cholesky solves,
+    contracting directly against ``local_prop`` without allocating full-horizon zero-padded
+    control batches or running additional FEM solves.
 
     For ``l = 0``, ``L_tensor[:, 0, :] == 0``. When ``use_exact_local_for_early_times=True`` (or
     when ``N_T - l >= basis_T.n_ts`` under clamped bases), early times ``l <= local_prop.n_r``
     are filled directly from ``local_prop.U_loc[:, l, :]`` (exact by causality).
     """
     K_arr = np.asarray(K_T, dtype=np.float64)
+    idx_arr = np.asarray(active_idx_T, dtype=np.int64).reshape(-1)
     n_T = basis_T.n_intervals
     n_ts = basis_T.n_ts
     n_xs = local_prop.n_xs
     n_p = local_prop.n_points
-    if K_arr.shape != (n_ts * n_xs, n_ts * n_xs):
-        raise ValueError(
-            f"K_T shape {K_arr.shape} does not match (n_ts*n_xs, n_ts*n_xs) = ({n_ts * n_xs}, {n_ts * n_xs})."
-        )
+    n_full = n_ts * n_xs
+    n_act = int(idx_arr.size)
 
-    fac = factor if factor is not None else factor_collar_system(K_arr, G_T, active_idx_T, alpha)
+    if K_arr.ndim != 2 or K_arr.shape[1] != n_full or K_arr.shape[0] not in (n_full, n_act):
+        raise ValueError(
+            f"K_T shape {K_arr.shape} must match (n_full, n_full)=({n_full}, {n_full}) "
+            f"or pre-sliced (n_active, n_full)=({n_act}, {n_full})."
+        )
+    is_presliced = K_arr.shape[0] != n_full
+
+    if factor is not None:
+        fac = factor
+        if is_presliced and not np.array_equal(fac.active_idx, idx_arr):
+            raise ValueError(
+                "Pre-sliced K_T rows must match factor.active_idx in identical order."
+            )
+    elif is_presliced:
+        K_act_raw = K_arr[:, idx_arr]
+        K_act = np.ascontiguousarray(0.5 * (K_act_raw + K_act_raw.T), dtype=np.float64)
+        fac = factor_collar_system(K_act, G_T, idx_arr, alpha, n_full=n_full)
+    else:
+        fac = factor_collar_system(K_arr, G_T, idx_arr, alpha)
+
     L_tensor = np.zeros((n_xs, n_T + 1, n_p), dtype=np.float64)
 
     solve_ls: list[int] = []
@@ -360,25 +382,34 @@ def build_moving_receivers_operator(
         else:
             solve_ls.append(l)
 
-    if not solve_ls:
+    if not solve_ls or fac.n_active == 0:
         return L_tensor
 
-    # Gather exact columns col(i_shift, j) = i_shift * n_xs + j of K_T for all (l, j) in one batch
-    col_indices: list[int] = []
-    for l in solve_ls:
-        base = (n_T - l) * n_xs
-        for j in range(n_xs):
-            col_indices.append(base + j)
-    col_arr = np.asarray(col_indices, dtype=np.int64)
-    rhs_batch = np.ascontiguousarray(K_arr[np.ix_(fac.active_idx, col_arr)], dtype=np.float64)
+    # Build active-only local contraction matrix W_loc[a, k] = U_loc[j_a, N_T - i_a, k]
+    i_act = fac.active_idx // n_xs
+    j_act = fac.active_idx % n_xs
+    lags_act = n_T - i_act
+    if np.any((lags_act < 0) | (lags_act > local_prop.n_r)):
+        raise ValueError(
+            f"active_idx_T contains indices outside the local collar window "
+            f"[T - N_r*dt_s, T] (lags must be in [0, {local_prop.n_r}])."
+        )
+    W_loc = np.ascontiguousarray(local_prop.U_loc[j_act, lags_act, :], dtype=np.float64)
 
-    H_batch = solve_collar_control(
-        K_arr, G_T, fac.active_idx, rhs_batch, alpha, factor=fac
-    )  # (n_ts * n_xs, len(solve_ls) * n_xs)
-
-    U_batch = local_prop.evaluate(H_batch, tau=basis_T.T, basis=basis_T)  # (n_batch, n_p)
-    U_reshaped = U_batch.reshape(len(solve_ls), n_xs, n_p)
-    for idx_l, l in enumerate(solve_ls):
-        L_tensor[:, l, :] = U_reshaped[idx_l, :, :]
+    step = max(1, int(chunk_size))
+    j_range = np.arange(n_xs, dtype=np.int64)
+    for start in range(0, len(solve_ls), step):
+        ls_chunk = solve_ls[start : start + step]
+        shifts_chunk = np.asarray([n_T - l for l in ls_chunk], dtype=np.int64)
+        col_arr = (shifts_chunk[:, None] * n_xs + j_range[None, :]).reshape(-1)
+        if is_presliced:
+            rhs_batch = np.ascontiguousarray(K_arr[:, col_arr], dtype=np.float64)
+        else:
+            rhs_batch = np.ascontiguousarray(
+                K_arr[np.ix_(fac.active_idx, col_arr)], dtype=np.float64
+            )
+        h_act = scipy.linalg.cho_solve((fac.c_fac, fac.lower), rhs_batch, check_finite=False)
+        U_chunk = (h_act.T @ W_loc).reshape(len(ls_chunk), n_xs, n_p)
+        L_tensor[:, ls_chunk, :] = U_chunk.transpose(1, 0, 2)
 
     return L_tensor

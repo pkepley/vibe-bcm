@@ -38,6 +38,7 @@ from bcm.connecting import (
     ConnectingMatrixResult,
     assemble_collar_connecting_blocks,
     assemble_connecting_matrix,
+    assemble_subhorizon_collar_connecting_blocks,
     assemble_subhorizon_connecting_matrix,
 )
 from bcm.control import (
@@ -109,6 +110,7 @@ from bcm.redatuming import (
     factor_collar_system,
     move_receiver_snapshot,
     move_source_snapshot,
+    precompute_source_L_correlations,
     project_boundary_source,
     shift_control_coefficients,
     shift_source_snapshots,
@@ -247,6 +249,7 @@ __all__ = [
     "assemble_connecting_matrix",
     "assemble_subhorizon_connecting_matrix",
     "assemble_collar_connecting_blocks",
+    "assemble_subhorizon_collar_connecting_blocks",
     "ConnectingLinearOperator",
     # control
     "AlphaSelectionResult",
@@ -317,6 +320,7 @@ __all__ = [
     "project_boundary_source",
     "move_receiver_snapshot",
     "build_moving_receivers_operator",
+    "precompute_source_L_correlations",
     "shift_source_snapshots",
     "synthesize_boundary_trace",
     "assemble_mixed_blagoveshchenskii_rhs",

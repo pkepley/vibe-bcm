@@ -26,6 +26,7 @@ from bcm.redatuming.moving_receivers import (
 from bcm.redatuming.moving_sources import (
     assemble_mixed_blagoveshchenskii_rhs,
     move_source_snapshot,
+    precompute_source_L_correlations,
     shift_source_snapshots,
     synthesize_boundary_trace,
 )
@@ -46,6 +47,7 @@ __all__ = [
     "project_boundary_source",
     "move_receiver_snapshot",
     "build_moving_receivers_operator",
+    "precompute_source_L_correlations",
     "shift_source_snapshots",
     "synthesize_boundary_trace",
     "assemble_mixed_blagoveshchenskii_rhs",
