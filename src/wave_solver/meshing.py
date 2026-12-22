@@ -665,14 +665,23 @@ def create_box_with_active_top_3d(
         for dim, tag in gmsh.model.getBoundary([(3, v) for v in vols], oriented=False):
             if dim != 2:
                 continue
-            cx, cy, cz = occ.getCenterOfMass(dim, tag)
-            if abs(cz - z1) < tol and (gx0 - tol <= cx <= gx1 + tol) and (gy0 - tol <= cy <= gy1 + tol):
+            b_x0, b_y0, b_z0, b_x1, b_y1, b_z1 = occ.getBoundingBox(dim, tag)
+            on_top = abs(b_z0 - z1) < tol and abs(b_z1 - z1) < tol
+            if (
+                on_top
+                and (b_x0 >= gx0 - tol)
+                and (b_x1 <= gx1 + tol)
+                and (b_y0 >= gy0 - tol)
+                and (b_y1 <= gy1 + tol)
+            ):
                 active_surfs.append(tag)
             elif (
                 has_ext
-                and abs(cz - z1) < tol
-                and (rx0 - tol <= cx <= rx1 + tol)
-                and (ry0 - tol <= cy <= ry1 + tol)
+                and on_top
+                and (b_x0 >= rx0 - tol)
+                and (b_x1 <= rx1 + tol)
+                and (b_y0 >= ry0 - tol)
+                and (b_y1 <= ry1 + tol)
             ):
                 ext_rec_surfs.append(tag)
             else:
