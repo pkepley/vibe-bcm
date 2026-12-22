@@ -230,12 +230,41 @@ flowchart TD
 
 ---
 
-### Component 4 (Optional in Phase 1): 3D Exact Redatuming (`src/bcm/redatuming/`)
+### Component 4: 3D Exact Redatuming (Step 1 Moving Receivers + Step 2 Moving Sources)
 
-If you want 3D redatuming included alongside 3D wave speed reconstruction:
 - [collar.py](file:///home/publius/projects/vibe-bcm/src/bcm/redatuming/collar.py): generalize `CollarGrid` to `gdim in (2, 3)`, add `z_coords` in `build_collar_grid`, `exact_linear_depth_distance_3d`, and `_project_to_ref_cell` in `build_point_eval_matrix`.
-- [local_solver.py](file:///home/publius/projects/vibe-bcm/src/bcm/redatuming/local_solver.py): add `create_local_box_collar_mesh_3d` and parallel `n_workers > 1` support in `LocalCollarPropagator.precompute`.
+- [local_solver.py](file:///home/publius/projects/vibe-bcm/src/bcm/redatuming/local_solver.py): add `create_local_box_collar_mesh_3d`, optional `source_indices` subsetting on `LocalCollarPropagator.precompute`, and `LocalCollarPropagator.precompute_parallel(..., n_workers)` via `spawn` multiprocessing workers for 10×–14× faster 3D local collar precomputation.
 - [moving_receivers.py](file:///home/publius/projects/vibe-bcm/src/bcm/redatuming/moving_receivers.py): support `GeometricSurfaceBasis` in `project_boundary_source` and optional `point_indices` restriction in `build_moving_receivers_operator`.
+- [moving_sources.py](file:///home/publius/projects/vibe-bcm/src/bcm/redatuming/moving_sources.py) & [forward.py](file:///home/publius/projects/vibe-bcm/src/bcm/forward.py): verify dimension-agnostic Step 2 (`synthesize_boundary_trace`, `assemble_mixed_blagoveshchenskii_rhs`, `move_source_snapshot`, `solve_interior_source`) end-to-end in 3D.
+- **3D Exact Redatuming Demo** (`examples/bcm/demo_redatuming_3d.py`):
+  - Anti-inverse-crime 3D half-space box $M = [-L, L]^2 \times [-1, 0]$ with linear-depth speed $c(x_1, x_2, x_3) = 1 - x_3$ (and optional deep hidden 3D scatterer below the collar truncation $z_{\text{loc}}$), Hex Q2 GLL SEM on independent full and truncated local meshes.
+  - **Step 1 (Moving Receivers $\mathcal{L}$):** reconstructs the interior 3D wavefield (including deep bottom-wall reflections absent from $\Omega_{\text{loc}}$) on orthogonal `xz` and `xy` collar slices.
+  - **Step 2 (Moving Sources $\mathcal{L}_{\text{cal}}$):** verifies Eq. (40) synthesized boundary trace and reconstructs the 3D interior wavefield from a buried 3D Gaussian point source $F(t, x)$ purely from boundary traces.
+
+---
+
+### Component 5: 3D Wave Focusing & Domain-of-Influence Steering
+
+- **3D Wave Focusing Demo** (`examples/bcm/demo_wave_focusing_3d.py`):
+  - Demonstrates both fundamental BC focusing primitives in a 3D inhomogeneous medium (default: 3D Eq. (26) slow-lens half-space, reusing cached traces from `demo_wavespeed_and_bdf_3d.py` when present or recording standalone via `--tier {smoke,baseline}`):
+    1. **3D Domain-of-Influence Steering:** solves $(K_s + \alpha G_s) f_{\text{slab}} = b_s$ and propagates $u^{f_{\text{slab}}}(t, x)$ forward in 3D so $u^{f_{\text{slab}}}(T, x) \approx 1_{M(\Gamma, s)}$ matches the warped 3D travel-time slab.
+    2. **3D Localized Wave-Cap Focusing:** computes $f_{\text{cap}} = f_A - f_{\text{slab}}$ (where $f_A$ steers onto $M(\Gamma, s) \cup B(y_0, s + h)$ using oracle-free 3D first-arrival boundary distances) so the 3D wavefield focuses sharply into the localized 3D interior wave cap $W(y_0, s, h)$ centered at $\Phi_c(y_0, s + h/2)$ while canceling elsewhere at $t = T$.
+  - Outputs:
+    - Orthogonal `xz`, `yz`, and `xy` slices at $t = T$ + 1D lateral/depth focusing profiles and focal contrast metrics (`outputs/wave_focusing_3d_slices_<tier>.png`).
+    - Multi-time evolution strip across $t \in (0, T]$ (`outputs/wave_focusing_3d_snapshots_<tier>.png`).
+    - Fixed-palette animated GIF of the converging 3D wavefield (`outputs/wave_focusing_3d_<tier>.gif`).
+
+---
+
+### N-to-D 2D → 3D Demo Parity Matrix
+
+| Capability | 2D N-to-D Demo(s) | 3D N-to-D Demo | Status |
+| :--- | :--- | :--- | :--- |
+| Wave Speed Reconstruction | `demo_wavespeed_halfspace.py`, `demo_wavespeed_two_lenses.py` | `examples/bcm/demo_wavespeed_and_bdf_3d.py` | Implemented & verified |
+| Oracle-Free BDF Reconstruction | `demo_bdf_curves.py`, `demo_bdf_two_lenses.py` | `examples/bcm/demo_wavespeed_and_bdf_3d.py` | Implemented & verified |
+| Exact Redatuming (Step 1 + Step 2) | `demo_redatuming_2d.py`, `demo_redatuming_disk_2d.py` | `examples/bcm/demo_redatuming_3d.py` | Implemented in this phase |
+| Wave Focusing & Steering (+ GIF) | `demo_bcm_control_wave_gif.py`, `demo_bcm_two_lenses_gif.py` | `examples/bcm/demo_wave_focusing_3d.py` | Implemented in this phase |
+| Standalone $\alpha$-Selection / Noise Sweep | `demo_bcm_validation_2d.py` | *(Optional follow-up; Stage 0/reciprocity/spectrum covered in 3D tests & demos)* | Optional |
 
 ---
 
@@ -249,14 +278,16 @@ If you want 3D redatuming included alongside 3D wave speed reconstruction:
    - `create_box_with_active_top_3d` facet area & tag checks for both `hex` and `tet`.
    - Command: `pixi run pytest -v tests/test_hex_sem_3d.py`
 
-2. **Exact Slab-Schur Equivalence & Speedup (`tests/test_wavespeed_recovery.py` + `tests/test_wavespeed_3d.py`):**
-   - Verify `reconstruct_coordinate_transform(..., use_slab_schur=True)` matches `use_slab_schur=False` to `< 1e-11` on existing 2D tests AND on 3D smoke tests.
-   - Stage 0 3D checks: `GeometricSurfaceBasis` partition of unity & Gram symmetry; 3D discrete reciprocity; 3D Blagoveshchenskii identity; 3D `check_harmonic_functional_identity` across $(1, x_1, x_2, x_3)$; batched-matmul `ConnectingLinearOperator` `< 1e-14` vs. dense; 3D oracle-free first-arrival distance matrix accuracy.
-   - Stage 1 3D end-to-end wave speed recovery on Tier 1 constant + linear-depth / 3D lens half-space verifying coordinate RMSE and recovered $\hat{c}(x)$ RMSE against true $c(x)$ (zero oracle in inversion path).
-   - Command: `pixi run pytest -v tests/test_wavespeed_3d.py`
+2. **3D Stage 0, BDF, Wave Speed & Full Redatuming (`tests/test_3d_bcm_wavespeed_bdf.py`):**
+   - Stage 0 3D checks: `GeometricSurfaceBasis` partition of unity & Gram symmetry; 3D discrete reciprocity; 3D Blagoveshchenskii identity; 3D `check_harmonic_functional_identity` across $(1, x_1, x_2, x_3)$; batched-matmul `ConnectingLinearOperator` `< 1e-13` vs. dense; exact depth-slab Schur equivalence on both `reconstruct_coordinate_transform` and `BCVolumeEstimator.prepare_slab`.
+   - End-to-end 3D oracle-free first-arrival picking, 3D BDF curve, 3D Proposition 6 wave speed recovery, and 3D Cartesian interpolation.
+   - End-to-end 3D Exact Redatuming: parallel `LocalCollarPropagator.precompute_parallel` exactness vs. serial, Step 1 Moving Receivers (capturing bottom-wall reflection), and Step 2 Moving Sources (Eq. (40) boundary trace synthesis + interior 3D source snapshot correlation).
+   - Command: `pixi run test-3d`
 
 3. **Full Regression Check (Existing 1D/2D Suites):**
-   - Command: `pixi run pytest -v tests/test_dimensions.py tests/test_bcm_spatial.py tests/test_bcm_pipeline.py tests/test_wavespeed_recovery.py tests/test_redatuming.py`
+   - Command: `pixi run pytest -q tests/test_dimensions.py tests/test_meshing_cfl.py tests/test_high_order.py tests/test_hex_sem_3d.py tests/test_bcm_temporal.py tests/test_bcm_spatial.py tests/test_bcm_geometric_acquisition.py tests/test_bcm_pipeline.py tests/test_bcm_noise_and_alpha.py tests/test_bdf_oracle_free.py tests/test_wavespeed_recovery.py tests/test_redatuming.py tests/test_3d_bcm_wavespeed_bdf.py`
 
 ### Manual Verification
-- Run `pixi run python examples/bcm/demo_wavespeed_halfspace_3d.py --tier baseline --workers 14` (~1 min) and `--tier production --workers 14` (~2.5 min), inspecting the generated `xz`/`yz`/`xy` reconstructed wave-speed slice figures and 1D ray profiles through the 3D slow lens.
+- `pixi run demo-wavespeed-3d --tier baseline --workers 14` (3D Eq. (26) wave speed + oracle-free BDF)
+- `pixi run demo-redatuming-3d --tier baseline --workers 14` (3D Step 1 Moving Receivers + Step 2 Moving Sources)
+- `pixi run demo-focusing-3d --tier baseline` (3D slab steering + localized wave-cap focusing slices, snapshots, and GIF)
