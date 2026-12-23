@@ -66,14 +66,15 @@ class GeneralizedSpectrumReport:
 
 @dataclass(frozen=True)
 class HarmonicFunctionalReport:
-    """Result of the Stage 0 Proposition 6 harmonic functional identity check."""
+    """Result of the Stage 0 Proposition 6 harmonic functional identity check (2D or 3D)."""
 
     max_rel_error: float
     rel_errors_one: np.ndarray
     rel_errors_x1: np.ndarray
     rel_errors_x2: np.ndarray
-    exact_values: np.ndarray  # shape (n_trials, 3) for (1, x1, x2)
-    boundary_values: np.ndarray  # shape (n_trials, 3) for (1, x1, x2)
+    exact_values: np.ndarray  # shape (n_trials, 1 + gdim) for (1, x1, ..., x_gdim)
+    boundary_values: np.ndarray  # shape (n_trials, 1 + gdim)
+    rel_errors_x3: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -356,6 +357,8 @@ def check_harmonic_functional_identity(
     # Precompile exact weighted interior scalar forms int_Omega (1/c^2) u * phi dx
     mesh = solver.problem.mesh
     V = solver.V
+    gdim = int(mesh.geometry.dim)
+    n_comp = 1 + gdim
     n_owned = int(V.dofmap.index_map.size_local * V.dofmap.index_map_bs)
     quad_deg = solver.solver_config.quadrature_degree
     quad_meta = {"quadrature_degree": quad_deg} if quad_deg is not None else None
@@ -365,28 +368,22 @@ def check_harmonic_functional_identity(
     x_ufl = ufl.SpatialCoordinate(mesh)
     u_fn = fem.Function(V, name="harmonic_check_u")
     inv_c2 = 1.0 / (c_expr * c_expr)
-    forms = (
-        fem.form(inv_c2 * u_fn * dx_m),
-        fem.form(inv_c2 * u_fn * x_ufl[0] * dx_m),
-        fem.form(inv_c2 * u_fn * x_ufl[1] * dx_m),
-    )
-    q_vecs = (
-        np.asarray(functionals.q_one, dtype=np.float64).reshape(-1),
-        np.asarray(functionals.q_x1, dtype=np.float64).reshape(-1),
-        np.asarray(functionals.q_x2, dtype=np.float64).reshape(-1),
-    )
+    forms = [fem.form(inv_c2 * u_fn * dx_m)] + [
+        fem.form(inv_c2 * u_fn * x_ufl[m] * dx_m) for m in range(gdim)
+    ]
+    q_vecs = [np.asarray(functionals.q_one, dtype=np.float64).reshape(-1)] + [
+        np.asarray(functionals.q_coords[m], dtype=np.float64).reshape(-1) for m in range(gdim)
+    ]
 
-    exact_vals = np.empty((n_trials, 3), dtype=np.float64)
-    bc_vals = np.empty((n_trials, 3), dtype=np.float64)
-    rel_errs = np.empty((n_trials, 3), dtype=np.float64)
+    exact_vals = np.empty((n_trials, n_comp), dtype=np.float64)
+    bc_vals = np.empty((n_trials, n_comp), dtype=np.float64)
+    rel_errs = np.empty((n_trials, n_comp), dtype=np.float64)
 
     use_lumped_ip = bool(solver.solver_config.mass_lumping)
     fem_coords = np.asarray(V.tabulate_dof_coordinates()[:n_owned], dtype=np.float64)
-    phi_nodal = (
-        np.ones(n_owned, dtype=np.float64),
-        fem_coords[:, 0].copy(),
-        fem_coords[:, 1].copy(),
-    )
+    phi_nodal = [np.ones(n_owned, dtype=np.float64)] + [
+        fem_coords[:, m].copy() for m in range(gdim)
+    ]
 
     for trial in range(n_trials):
         # Smooth temporal weights (low-order cosine basis + smooth spline modulation)
@@ -411,7 +408,7 @@ def check_harmonic_functional_identity(
             u_fn.x.array[:n_owned] = u_T
             u_fn.x.scatter_forward()
 
-        for m in range(3):
+        for m in range(n_comp):
             ex_m = (
                 forward_solver.mass_inner_product(u_T, phi_nodal[m])
                 if use_lumped_ip
@@ -430,6 +427,7 @@ def check_harmonic_functional_identity(
         rel_errors_x2=rel_errs[:, 2].copy(),
         exact_values=exact_vals,
         boundary_values=bc_vals,
+        rel_errors_x3=rel_errs[:, 3].copy() if gdim == 3 else None,
     )
 
 

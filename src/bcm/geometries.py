@@ -460,3 +460,99 @@ def make_halfspace_paper_speed() -> AffineGaussianSpeed:
         grad=(0.0, -0.5),
         lenses=((0.0, -0.375, 1.0 / math.sqrt(8.0), -0.5),),
     )
+
+
+@dataclass(frozen=True)
+class GaussianLensSpeed3D:
+    """Picklable 3D multi-lens wave speed ``c(x) = c0 + sum_k amp_k * exp(-|x - center_k|^2 / (2 * sigma_k^2))``.
+
+    Each entry of ``lenses`` is ``(cx, cy, cz, sigma, amplitude)``.
+    """
+
+    c0: float = 1.0
+    lenses: tuple[tuple[float, float, float, float, float], ...] = ()
+
+    def __call__(self, x: np.ndarray) -> np.ndarray:
+        pts = np.asarray(x, dtype=np.float64)
+        vals = np.full(pts.shape[1], float(self.c0), dtype=np.float64)
+        for cx, cy, cz, sigma, amp in self.lenses:
+            r2 = (
+                (pts[0] - float(cx)) ** 2
+                + (pts[1] - float(cy)) ** 2
+                + (pts[2] - float(cz)) ** 2
+            )
+            vals += float(amp) * np.exp(-r2 / (2.0 * float(sigma) ** 2))
+        return vals
+
+    def c_and_grad(self, pt: np.ndarray) -> tuple[float, np.ndarray]:
+        """Return ``(c(pt), grad_c(pt))`` for a 3D point ``pt`` of shape ``(3,)``."""
+        x0, x1, x2 = float(pt[0]), float(pt[1]), float(pt[2])
+        val = float(self.c0)
+        gx, gy, gz = 0.0, 0.0, 0.0
+        for cx, cy, cz, sigma, amp in self.lenses:
+            dx = x0 - float(cx)
+            dy = x1 - float(cy)
+            dz = x2 - float(cz)
+            inv_s2 = 1.0 / (float(sigma) ** 2)
+            bump = float(amp) * math.exp(-0.5 * (dx * dx + dy * dy + dz * dz) * inv_s2)
+            val += bump
+            gx -= bump * dx * inv_s2
+            gy -= bump * dy * inv_s2
+            gz -= bump * dz * inv_s2
+        return float(val), np.array([gx, gy, gz], dtype=np.float64)
+
+
+@dataclass(frozen=True)
+class AffineGaussianSpeed3D:
+    """Picklable 3D heterogeneous speed ``c(x) = c0 + a . x + sum_k amp_k * exp(-|x - c_k|^2 / (2 * sigma_k^2))``.
+
+    Each entry of ``lenses`` is ``(cx, cy, cz, sigma, amplitude)``.
+    """
+
+    c0: float = 1.0
+    grad: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    lenses: tuple[tuple[float, float, float, float, float], ...] = ()
+
+    def __call__(self, x: np.ndarray) -> np.ndarray:
+        pts = np.asarray(x, dtype=np.float64)
+        ax, ay, az = float(self.grad[0]), float(self.grad[1]), float(self.grad[2])
+        vals = float(self.c0) + ax * pts[0] + ay * pts[1] + az * pts[2]
+        for cx, cy, cz, sigma, amp in self.lenses:
+            r2 = (
+                (pts[0] - float(cx)) ** 2
+                + (pts[1] - float(cy)) ** 2
+                + (pts[2] - float(cz)) ** 2
+            )
+            vals = vals + float(amp) * np.exp(-r2 / (2.0 * float(sigma) ** 2))
+        return np.asarray(vals, dtype=np.float64)
+
+    def c_and_grad(self, pt: np.ndarray) -> tuple[float, np.ndarray]:
+        """Return ``(c(pt), grad_c(pt))`` for a 3D point ``pt`` of shape ``(3,)``."""
+        x0, x1, x2 = float(pt[0]), float(pt[1]), float(pt[2])
+        ax, ay, az = float(self.grad[0]), float(self.grad[1]), float(self.grad[2])
+        val = float(self.c0) + ax * x0 + ay * x1 + az * x2
+        gx, gy, gz = ax, ay, az
+        for cx, cy, cz, sigma, amp in self.lenses:
+            dx = x0 - float(cx)
+            dy = x1 - float(cy)
+            dz = x2 - float(cz)
+            inv_s2 = 1.0 / (float(sigma) ** 2)
+            bump = float(amp) * math.exp(-0.5 * (dx * dx + dy * dy + dz * dz) * inv_s2)
+            val += bump
+            gx -= bump * dx * inv_s2
+            gy -= bump * dy * inv_s2
+            gz -= bump * dz * inv_s2
+        return float(val), np.array([gx, gy, gz], dtype=np.float64)
+
+
+def make_halfspace_paper_speed_3d() -> AffineGaussianSpeed3D:
+    """Return the 3D analog of Eq. (26) half-space wave speed from de Hoop, Kepley, & Oksanen (2018).
+
+    For ``x_3 <= 0`` (depth ``d = -x_3 >= 0``):
+        ``c(x_1, x_2, x_3) = 1 + 0.5 * (-x_3) - 0.5 * exp(-4 * (x_1^2 + x_2^2 + (-x_3 - 0.375)^2))``.
+    """
+    return AffineGaussianSpeed3D(
+        c0=1.0,
+        grad=(0.0, 0.0, -0.5),
+        lenses=((0.0, 0.0, -0.375, 1.0 / math.sqrt(8.0), -0.5),),
+    )

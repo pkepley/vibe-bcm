@@ -3,6 +3,8 @@
 Launched by ``bcm.inversion.coord_transform.reconstruct_coordinate_transform(..., n_workers > 1)``
 with ``OMP_NUM_THREADS=1`` and ``OPENBLAS_NUM_THREADS=1`` set in the OS environment before
 importing NumPy/SciPy, reading ``K_tilde`` via zero-copy read-only ``mmap_mode='r'``.
+Supports both ``mode='slab_schur'`` (exact depth-slab Schur complement reduction) and
+``mode='per_mask'`` (general fallback for non-direct or non-monotone masks).
 """
 
 from __future__ import annotations
@@ -10,10 +12,12 @@ from __future__ import annotations
 from pathlib import Path
 import pickle
 import sys
+from typing import Any
 
 import numpy as np
 
 from bcm.control import solve_control_problem
+from bcm.inversion.coord_transform import _solve_depth_slab_schur
 
 
 def main(argv: list[str]) -> int:
@@ -29,10 +33,23 @@ def main(argv: list[str]) -> int:
 
     K_tilde = np.load(task["k_npy_path"], mmap_mode="r")
     G_csc = task["G_csc"]
-    q_one = task["q_one"]
-    q_x1 = task["q_x1"]
-    q_x2 = task["q_x2"]
+    Q_full = np.asarray(task["Q_full"], dtype=np.float64)
     alpha = float(task["alpha"])
+    mode = str(task.get("mode", "per_mask"))
+
+    if mode == "slab_schur":
+        depth_tasks: list[tuple[int, np.ndarray, list[np.ndarray]]] = task["depth_tasks"]
+        results_schur: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        for j_idx, active_1, deltas_j in depth_tasks:
+            results_schur[int(j_idx)] = _solve_depth_slab_schur(
+                K_tilde, G_csc, Q_full, active_1, deltas_j, alpha
+            )
+        with out_path.open("wb") as fh:
+            pickle.dump(results_schur, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        return 0
+
+    q_one = Q_full[:, 0]
+    n_cols = int(Q_full.shape[1])
     solver = str(task["solver"])
     preconditioner = str(task["preconditioner"])
     rtol = float(task["rtol"])
@@ -40,7 +57,7 @@ def main(argv: list[str]) -> int:
     alpha_floor = task["alpha_floor"]
     unique_tasks: list[tuple[int, np.ndarray]] = task["unique_tasks"]
 
-    results: dict[int, tuple[float, float, float, int, bool]] = {}
+    results: dict[int, tuple[Any, int, bool]] = {}
     for mask_id, active_idx in unique_tasks:
         res = solve_control_problem(
             K_tilde=K_tilde,
@@ -56,13 +73,10 @@ def main(argv: list[str]) -> int:
             alpha_floor=alpha_floor,
         )
         if active_idx.size == 0:
-            v2 = n2_1 = n2_2 = 0.0
+            vals = np.zeros(n_cols, dtype=np.float64)
         else:
-            f_act = res.f_active
-            v2 = float(np.dot(q_one[active_idx], f_act))
-            n2_1 = float(np.dot(q_x1[active_idx], f_act))
-            n2_2 = float(np.dot(q_x2[active_idx], f_act))
-        results[mask_id] = (v2, n2_1, n2_2, int(res.n_iters), bool(res.converged))
+            vals = np.asarray(Q_full[active_idx, :].T @ res.f_active, dtype=np.float64)
+        results[mask_id] = (vals, int(res.n_iters), bool(res.converged))
 
     with out_path.open("wb") as fh:
         pickle.dump(results, fh, protocol=pickle.HIGHEST_PROTOCOL)

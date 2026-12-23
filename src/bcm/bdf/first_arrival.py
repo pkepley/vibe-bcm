@@ -75,6 +75,28 @@ def _pick_first_positive_peak_time(
     return float(times[i_pk])
 
 
+def _detect_surface_manifold(pts: np.ndarray) -> bool:
+    """Return True if boundary sample points ``pts`` locally span a 2D surface (3D domain) vs. a 1D curve."""
+    arr = np.asarray(pts, dtype=np.float64)
+    n = int(arr.shape[0])
+    if n < 8:
+        return False
+    from scipy.spatial import cKDTree
+
+    k = min(7, n)
+    tree = cKDTree(arr)
+    center = np.mean(arr, axis=0)
+    _, probes = tree.query(center, k=min(5, n))
+    ratios: list[float] = []
+    for idx_p in np.atleast_1d(probes):
+        _, nbrs = tree.query(arr[int(idx_p)], k=k)
+        local = arr[nbrs] - np.mean(arr[nbrs], axis=0, keepdims=True)
+        svals = np.linalg.svd(local, compute_uv=False)
+        if svals.size >= 2 and svals[0] > 1e-14:
+            ratios.append(float(svals[1] / svals[0]))
+    return bool(ratios) and float(np.median(ratios)) > 0.30
+
+
 def pick_boundary_distances_from_traces(
     D: np.ndarray,
     times: np.ndarray,
@@ -91,6 +113,7 @@ def pick_boundary_distances_from_traces(
     enforce_metric_closure: bool = True,
     bc_type: Literal["neumann", "dirichlet"] = "neumann",
     spline_degree: int = 3,
+    spatial_dim: int | None = None,
 ) -> FirstArrivalResult:
     """Estimate symmetric boundary-to-boundary travel times ``D_gamma[k, j]`` purely from recorded traces.
 
@@ -131,9 +154,20 @@ def pick_boundary_distances_from_traces(
 
     n_xs = int(D_arr.shape[0])
     dt_r = float(t_arr[1] - t_arr[0])
-    pts = np.asarray(dof_coords, dtype=np.float64)[:, :2]
-    if pts.shape[0] != n_xs:
-        raise ValueError(f"dof_coords count {pts.shape[0]} != N_xs={n_xs}.")
+    raw_coords = np.asarray(dof_coords, dtype=np.float64)
+    if raw_coords.shape[0] != n_xs:
+        raise ValueError(f"dof_coords count {raw_coords.shape[0]} != N_xs={n_xs}.")
+    if spatial_dim is not None:
+        is_3d = int(spatial_dim) == 3
+    else:
+        has_z_var = raw_coords.shape[1] >= 3 and float(np.ptp(raw_coords[:, 2])) > 1e-12
+        is_3d = has_z_var or (raw_coords.shape[1] >= 3 and _detect_surface_manifold(raw_coords[:, :3]))
+    gdim = 3 if is_3d else 2
+    if raw_coords.shape[1] >= gdim:
+        pts = np.ascontiguousarray(raw_coords[:, :gdim], dtype=np.float64)
+    else:
+        pts = np.zeros((n_xs, gdim), dtype=np.float64)
+        pts[:, : raw_coords.shape[1]] = raw_coords
 
     sigma_est = estimate_trace_noise_from_reciprocity(D_arr)
     euclid = np.linalg.norm(pts[:, None, :] - pts[None, :, :], axis=2)
@@ -153,7 +187,12 @@ def pick_boundary_distances_from_traces(
     if use_raw:
         assert U_rec is not None and receiver_coords is not None
         U_arr = np.asarray(U_rec, dtype=np.float64)
-        rc = np.asarray(receiver_coords, dtype=np.float64)[:, :2]
+        rc_raw = np.asarray(receiver_coords, dtype=np.float64)
+        if rc_raw.shape[1] >= gdim:
+            rc = np.ascontiguousarray(rc_raw[:, :gdim], dtype=np.float64)
+        else:
+            rc = np.zeros((rc_raw.shape[0], gdim), dtype=np.float64)
+            rc[:, : rc_raw.shape[1]] = rc_raw
         # Map each control node k to its nearest discrete receiver index m(k)
         rec_dists = np.linalg.norm(pts[:, None, :] - rc[None, :, :], axis=2)
         nearest_rec = np.argmin(rec_dists, axis=1)
@@ -244,12 +283,22 @@ def pick_boundary_distances_from_traces(
     elif bc_type == "dirichlet":
         # Exact cardinal B-spline center 0.5 * (p + 1) * dt_s preserved by zero-phase Gaussian smoothing
         t_cal = 0.5 * float(p_deg + 1) * float(dt_s)
+    elif gdim == 3:
+        # 3D Huygens sharp direct arrival: far-field delta(t - d)/r peaks cleanly at the
+        # cardinal B-spline center 0.5 * (p + 1) * dt_s (whereas the self-response peak is
+        # delayed by convolution over the 2D panel support).
+        t_cal = 0.5 * float(p_deg + 1) * float(dt_s)
     else:
         t_cal = max(0.0, t_self_peak - 0.5 * float(p_deg) * float(dt_s))
 
     D_hat = np.full((n_xs, n_xs), np.nan, dtype=np.float64)
     np.fill_diagonal(D_hat, 0.0)
     t_horizon = float(t_arr[-1]) - float(p_deg) * float(dt_s)
+    rec_to_src = (
+        np.linalg.norm(rc[nearest_rec][:, None, :] - pts[None, :, :], axis=2)
+        if (use_raw and gdim == 3)
+        else None
+    )
 
     for k in range(n_xs):
         for j in range(n_xs):
@@ -265,7 +314,13 @@ def pick_boundary_distances_from_traces(
                 snr_mult=snr_mult,
             )
             if t_pk < t_horizon:
-                D_hat[k, j] = max(0.0, t_pk - t_cal + float(conservative_shift))
+                d_est = max(0.0, t_pk - t_cal + float(conservative_shift))
+                if rec_to_src is not None:
+                    d_rec = float(rec_to_src[k, j])
+                    d_node = float(euclid[k, j])
+                    if d_rec > 0.5 * d_node and d_rec > 1e-12:
+                        d_est *= d_node / d_rec
+                D_hat[k, j] = d_est
 
     # Symmetrize picked entries (handling one-sided valid picks cleanly)
     D_sym = np.full((n_xs, n_xs), np.nan, dtype=np.float64)
@@ -325,10 +380,16 @@ def pick_boundary_distances_from_traces(
 def make_first_arrival_provider(result: FirstArrivalResult) -> BoundaryDistanceProvider:
     """Wrap a ``FirstArrivalResult`` as a ``BoundaryDistanceProvider`` for ``BoundaryDistanceLookup``."""
     pts_ref = result.pts_gamma
+    gdim = int(pts_ref.shape[1])
     D_ref = result.D_gamma
 
     def _provider(pts_gamma: np.ndarray) -> np.ndarray:
-        pts = np.asarray(pts_gamma, dtype=np.float64)[:, :2]
+        raw = np.asarray(pts_gamma, dtype=np.float64)
+        if raw.shape[1] >= gdim:
+            pts = raw[:, :gdim]
+        else:
+            pts = np.zeros((raw.shape[0], gdim), dtype=np.float64)
+            pts[:, : raw.shape[1]] = raw
         if pts.shape == pts_ref.shape and np.allclose(pts, pts_ref, atol=1e-10):
             return D_ref.copy()
         # Map requested points to nearest nodes in pts_ref

@@ -25,7 +25,7 @@ def _round_key(val: float, digits: int = 12) -> float:
 
 
 def _pt_key(pt: np.ndarray) -> tuple[float, ...]:
-    arr = np.asarray(pt, dtype=np.float64).reshape(-1)[:2]
+    arr = np.asarray(pt, dtype=np.float64).reshape(-1)
     return tuple(round(float(v), 10) for v in arr)
 
 

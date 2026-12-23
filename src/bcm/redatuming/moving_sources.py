@@ -16,6 +16,75 @@ from bcm.temporal import (
 )
 
 
+def _correlate_L_with_source(
+    L_arr: np.ndarray,
+    X: np.ndarray,
+    n_ts_out: int,
+) -> np.ndarray:
+    """Compute ``out[i, j] = sum_{m=0}^{N_T - i} <L[j, m, :], X[i + m, :]>`` via BLAS3 dgemm."""
+    n_xs, n_t, _ = L_arr.shape
+    out = np.zeros((n_ts_out, n_xs), dtype=np.float64)
+    for m in range(n_t):
+        len_i = min(n_ts_out, n_t - m)
+        if len_i <= 0:
+            break
+        X_sl = X[m : m + len_i, :]
+        if not np.any(X_sl):
+            continue
+        Lm = L_arr[:, m, :]
+        if not np.any(Lm):
+            continue
+        out[:len_i, :] += X_sl @ Lm.T
+    return out
+
+
+def precompute_source_L_correlations(
+    F_vals: np.ndarray,
+    L_tensor: np.ndarray,
+    collar: CollarGrid,
+    *,
+    n_time: int | None = None,
+) -> np.ndarray:
+    """Precompute ``G_LF[p, m, j] = <L_tensor[j, m, :], F_vals[p, :] * dV>`` for fast Step 2 sweeps.
+
+    Allows ``move_source_snapshot`` to reconstruct many snapshots ``t_l in [0, T/2]`` for the same
+    interior source ``F_vals`` without repeating the ``O(N_p)`` spatial contraction at every ``t_l``.
+    """
+    L_arr = np.asarray(L_tensor, dtype=np.float64)
+    F_arr = np.asarray(F_vals, dtype=np.float64)
+    if L_arr.ndim != 3:
+        raise ValueError(f"Expected 3D L_tensor of shape (N_xs, N_T+1, N_p), got {L_arr.shape}.")
+    n_xs, n_t_L, n_p = L_arr.shape
+    if n_p != collar.n_points:
+        raise ValueError(
+            f"L_tensor point count {n_p} does not match collar.n_points={collar.n_points}."
+        )
+    if F_arr.ndim != 2 or F_arr.shape[1] != n_p:
+        raise ValueError(f"Expected 2D F_vals of shape (N_t, {n_p}), got {F_arr.shape}.")
+    n_p_rows = F_arr.shape[0] if n_time is None else int(n_time)
+    if n_p_rows < 0 or n_p_rows > F_arr.shape[0]:
+        raise ValueError(
+            f"n_time={n_p_rows} out of bounds for F_vals with {F_arr.shape[0]} time steps."
+        )
+
+    G_LF = np.zeros((n_p_rows, n_t_L, n_xs), dtype=np.float64)
+    if n_p_rows == 0:
+        return G_LF
+    F_sub = F_arr[:n_p_rows, :]
+    nz_rows = np.flatnonzero(np.any(F_sub != 0.0, axis=1))
+    if nz_rows.size == 0:
+        return G_LF
+    F_w_nz = np.ascontiguousarray(
+        F_sub[nz_rows, :] * collar.dV_weights[None, :], dtype=np.float64
+    )
+    for m in range(n_t_L):
+        Lm = L_arr[:, m, :]
+        if not np.any(Lm):
+            continue
+        G_LF[nz_rows, m, :] = F_w_nz @ Lm.T
+    return G_LF
+
+
 def shift_source_snapshots(F_vals: np.ndarray, shift_steps: int) -> np.ndarray:
     """Shift sampled source snapshots ``F_vals`` of shape ``(N_t, ...)`` forward by ``shift_steps`` with zero-padding.
 
@@ -89,10 +158,7 @@ def synthesize_boundary_trace(
     RF_w = (w_t[:, None] * collar.dV_weights[None, :]) * F_arr[::-1, :]  # (N_T + 1, N_p)
 
     n_ts_proj = basis_proj.n_ts
-    rhs = np.zeros((n_ts_proj, n_xs), dtype=np.float64)
-    for i in range(n_ts_proj):
-        m_len = n_T + 1 - i
-        rhs[i, :] = L_arr[:, :m_len, :].reshape(n_xs, -1) @ RF_w[i:, :].reshape(-1)
+    rhs = _correlate_L_with_source(L_arr, RF_w, n_ts_proj)
 
     G_t_proj = basis_proj.gram_matrix().tocsc()
     G_x_csc = sp.csc_matrix(G_x, dtype=np.float64)
@@ -121,6 +187,8 @@ def assemble_mixed_blagoveshchenskii_rhs(
     *,
     quadrature: str = "trapezoidal",
     W_gamma_weak_t: np.ndarray | None = None,
+    G_LF: np.ndarray | None = None,
+    G_LF_shift: int = 0,
 ) -> np.ndarray:
     """Assemble Section 4.4's mixed Blagoveshchenskii RHS ``b_t[i, j] = <phi_{i, j}, (W^{T/2})^* w^{F_t}(T/2)>``.
 
@@ -137,6 +205,10 @@ def assemble_mixed_blagoveshchenskii_rhs(
     Provide either ``W_spatial_t`` (spatial basis coefficients of shape ``(>= N_half + 1, N_xs)``)
     or ``W_gamma_weak_t`` (pre-projected weak boundary inner products ``<w^{F_t}(tau), phi_j>_Gamma``
     of shape ``(N_xs, >= N_half + 1)`` or ``(>= N_half + 1, N_xs)``).
+
+    When precomputed ``G_LF`` (from ``precompute_source_L_correlations(F_vals, L_tensor, collar)``)
+    and ``G_LF_shift`` are provided, evaluates the interior term directly via a single BLAS3 GEMM
+    without repeating the ``O(N_p)`` spatial contraction.
     """
     if (W_spatial_t is None) == (W_gamma_weak_t is None):
         raise ValueError("Specify exactly one of W_spatial_t or W_gamma_weak_t.")
@@ -156,12 +228,6 @@ def assemble_mixed_blagoveshchenskii_rhs(
             f"L_tensor shape {L_arr.shape} incompatible with N_T+1={n_T + 1}, N_p={collar.n_points}."
         )
 
-    F_arr = np.asarray(F_t_vals, dtype=np.float64)
-    if F_arr.ndim != 2 or F_arr.shape[0] < n_half + 1 or F_arr.shape[1] != n_p:
-        raise ValueError(
-            f"Expected F_t_vals of shape (>= {n_half + 1}, {n_p}), got {F_arr.shape}."
-        )
-
     w_tau = quadrature_weights(n_half + 1, dt_s, rule=quadrature)
 
     # Term 1: 0.5 * int_0^{T/2} int_tau^{T - tau} <F_t(tau), (L Theta phi_{i, j})(sigma)>_{dV} dsigma dtau
@@ -171,14 +237,47 @@ def assemble_mixed_blagoveshchenskii_rhs(
         w_sig = quadrature_weights(len_sigma, dt_s, rule=quadrature)
         W_tri[a, a : n_T - a + 1] = 0.5 * w_tau[a] * w_sig
 
-    F_int = W_tri.T @ F_arr[: n_half + 1, :]  # (N_T + 1, N_p)
-    F_int_w = F_int * collar.dV_weights[None, :]
-
     n_ts_half = basis_half.n_ts
-    term1 = np.zeros((n_ts_half, n_xs), dtype=np.float64)
-    for i in range(n_ts_half):
-        m_len = n_T + 1 - i
-        term1[i, :] = L_arr[:, :m_len, :].reshape(n_xs, -1) @ F_int_w[i:, :].reshape(-1)
+    if G_LF is not None:
+        G_arr = np.asarray(G_LF, dtype=np.float64)
+        if G_arr.ndim != 3 or G_arr.shape[1:] != (n_T + 1, n_xs):
+            raise ValueError(
+                f"Expected G_LF of shape (n_p_rows, {n_T + 1}, {n_xs}), got {G_arr.shape}."
+            )
+        shift = int(G_LF_shift)
+        if shift < 0:
+            raise ValueError(f"G_LF_shift must be non-negative, got {G_LF_shift}.")
+        p_max = min(G_arr.shape[0], max(0, n_half - shift))
+        if p_max <= 0:
+            term1 = np.zeros((n_ts_half, n_xs), dtype=np.float64)
+        else:
+            nz_p = np.flatnonzero(np.any(G_arr[:p_max] != 0.0, axis=(1, 2)))
+            if nz_p.size == 0:
+                term1 = np.zeros((n_ts_half, n_xs), dtype=np.float64)
+            else:
+                nz_a = shift + nz_p
+                W_pad = np.pad(W_tri[nz_a, :], ((0, 0), (0, n_ts_half - 1)))
+                W_win = np.lib.stride_tricks.sliding_window_view(
+                    W_pad, window_shape=n_T + 1, axis=1
+                )  # (n_nz, n_ts_half, n_T + 1)
+                W_2d = np.ascontiguousarray(
+                    W_win.transpose(1, 0, 2).reshape(n_ts_half, nz_p.size * (n_T + 1)),
+                    dtype=np.float64,
+                )
+                G_2d = np.ascontiguousarray(
+                    G_arr[nz_p, :, :].reshape(nz_p.size * (n_T + 1), n_xs),
+                    dtype=np.float64,
+                )
+                term1 = W_2d @ G_2d
+    else:
+        F_arr = np.asarray(F_t_vals, dtype=np.float64)
+        if F_arr.ndim != 2 or F_arr.shape[0] < n_half + 1 or F_arr.shape[1] != n_p:
+            raise ValueError(
+                f"Expected F_t_vals of shape (>= {n_half + 1}, {n_p}), got {F_arr.shape}."
+            )
+        F_int = W_tri.T @ F_arr[: n_half + 1, :]  # (N_T + 1, N_p)
+        F_int_w = F_int * collar.dV_weights[None, :]
+        term1 = _correlate_L_with_source(L_arr, F_int_w, n_ts_half)
 
     # Term 2: 0.5 * int_0^{T/2} <w^{F_t}(tau)|_Gamma, phi_j>_Gamma * (int_tau^{T-tau} psi_i(sigma) dsigma) dtau
     if W_gamma_weak_t is not None:
@@ -239,6 +338,7 @@ def move_source_snapshot(
     basis_half: BSplineBasis,
     factor_half: CollarControlFactor | None = None,
     W_spatial_F: np.ndarray | None = None,
+    G_LF: np.ndarray | None = None,
     quadrature: str = "trapezoidal",
     clamped_projection: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -248,6 +348,8 @@ def move_source_snapshot(
     shape ``(basis_half.n_ts, N_xs)``. When ``W_spatial_F`` (precomputed from
     ``synthesize_boundary_trace(F_vals, ...)``) is passed, shifts it by ``T/2 - t_l`` via
     time-translation invariance instead of re-solving Eq. (40) for every ``t_idx``.
+    When ``G_LF`` (precomputed from ``precompute_source_L_correlations(F_vals, L_tensor, collar)``)
+    is passed, reuses the spatial inner products across all ``t_idx`` snapshots.
     """
     l = int(t_idx)
     n_half = basis_half.n_intervals
@@ -261,7 +363,7 @@ def move_source_snapshot(
         )
 
     shift_steps = n_half - l
-    F_t = shift_source_snapshots(F_vals, shift_steps)
+    F_t = shift_source_snapshots(F_vals, shift_steps) if (W_spatial_F is None or G_LF is None) else F_vals
 
     if W_spatial_F is not None:
         W_spatial_t = shift_source_snapshots(W_spatial_F, shift_steps)
@@ -285,6 +387,8 @@ def move_source_snapshot(
         basis_half,
         basis_T.T,
         quadrature=quadrature,
+        G_LF=G_LF,
+        G_LF_shift=shift_steps if G_LF is not None else 0,
     )
     h_flat = solve_collar_control(
         K_half, G_half, active_idx_half, b_t, alpha, factor=factor_half

@@ -28,7 +28,6 @@ _BSPLINE3_STIFF_DIAG = (
     -1.0 / 120.0,
 )
 
-
 def _validate_spline_degree(degree: int) -> int:
     p = int(degree)
     if p < 2:
@@ -360,6 +359,10 @@ def eval_cubic_bspline_d1(xi: float | np.ndarray) -> float | np.ndarray:
     return out
 
 
+# Backwards-compatible alias for wave-focusing callers
+eval_cubic_bspline_derivative = eval_cubic_bspline_d1
+
+
 def bspline_d1(
     t: float | np.ndarray, dt_s: float, degree: int = 3
 ) -> float | np.ndarray:
@@ -386,8 +389,6 @@ def bspline_d2(
         return float(eval_cardinal_bspline_d2(float(t) / dt, degree=degree)) * inv_dt2
     arr = np.asarray(t, dtype=np.float64)
     return np.asarray(eval_cardinal_bspline_d2(arr / dt, degree=degree), dtype=np.float64) * inv_dt2
-
-
 def eval_cubic_bspline_antiderivative(xi: float | np.ndarray) -> float | np.ndarray:
     """Evaluate exact ``I_3(xi) = int_0^xi B_3(u) du`` (piecewise degree-4, ``0`` for ``xi<=0``, ``1`` for ``xi>=4``)."""
     is_scalar = np.isscalar(xi)
@@ -607,6 +608,18 @@ class BSplineBasis:
             eval_cardinal_bspline((t_arr - t_i) / self.dt_s, degree=self.degree), dtype=np.float64
         )
 
+    def eval_derivative_matrix(self, times: np.ndarray) -> np.ndarray:
+        """Evaluate all ``n_ts`` basis derivatives ``psi'_i(t)`` at ``times``, shape ``(n_ts, len(times))``."""
+        t_arr = np.asarray(times, dtype=np.float64).reshape(1, -1)
+        t_i = self.knots.reshape(-1, 1)
+        return (
+            np.asarray(
+                eval_cardinal_bspline_d1((t_arr - t_i) / self.dt_s, degree=self.degree),
+                dtype=np.float64,
+            )
+            / self.dt_s
+        )
+
     def gram_matrix(self) -> sp.csc_matrix:
         """Assemble the exact sparse ``(2p + 1)``-diagonal symmetric SPD temporal Gram matrix ``G_t`` on ``[0, T]``."""
         n = self.n_ts
@@ -696,6 +709,17 @@ class BSplineBasis:
                     if i != m:
                         K_mat[m, i] = val_im
         return K_mat.tocsc()
+
+    def integral_vector(self) -> np.ndarray:
+        """Exact temporal integrals ``int_0^T psi_i(t) dt`` for all ``i = 0, ..., n_ts - 1``."""
+        if self.right_unclamped == 0:
+            return np.full(self.n_ts, self.dt_s, dtype=np.float64)
+        return self.dt_s * np.asarray(
+            eval_cardinal_bspline_antiderivative(
+                (self.T - self.knots) / self.dt_s, degree=self.degree
+            ),
+            dtype=np.float64,
+        )
 
     def volume_rhs(self) -> np.ndarray:
         """Exact temporal RHS vector ``b_t[i] = int_0^T (T - t) psi_i(t) dt``.

@@ -13,6 +13,7 @@ from bcm.boundary_basis import DiscreteReceiverArray, GeometricBoundaryBasis, Li
 from bcm.connecting import (
     assemble_collar_connecting_blocks,
     assemble_connecting_matrix,
+    assemble_subhorizon_collar_connecting_blocks,
     assemble_subhorizon_connecting_matrix,
 )
 from bcm.control import build_spacetime_gram, compute_support_mask
@@ -33,6 +34,7 @@ from bcm.redatuming import (
     factor_collar_system,
     move_receiver_snapshot,
     move_source_snapshot,
+    precompute_source_L_correlations,
     project_boundary_source,
     shift_control_coefficients,
     shift_source_snapshots,
@@ -978,3 +980,143 @@ def test_stage2_moving_sources_benchmark(pde_form: str) -> None:
         )
         diff_rel = collar.norm(w_cached - w_direct) / collar.norm(w_direct)
         assert diff_rel < 0.05, f"Cached vs direct Eq. (40) shift mismatch ({pde_form}): {diff_rel:.3e}"
+
+
+def test_memory_lean_step2_primitives() -> None:
+    """Verify pre-sliced K_act_full L_tensor, sub-horizon collar blocks, and G_LF fast path match dense paths to machine precision."""
+    import scipy.sparse as sp
+    from bcm.forward import TraceDataset
+
+    rng = np.random.default_rng(12345)
+    T = 2.0
+    dt_s = 0.1
+    r = 0.4
+    n_xs = 6
+    n_p = 15
+
+    basis_T = BSplineBasis.from_dt_s(T=T, dt_s=dt_s, degree=3, right_unclamped=0)
+    grid_T = basis_T.recording_grid(substeps_per_spline=2)
+    n_T = basis_T.n_intervals
+    n_ts = basis_T.n_ts
+
+    # Synthetic symmetric causal response tensor D(t)
+    raw = rng.standard_normal((n_xs, n_xs, grid_T.n_tr))
+    D = 0.5 * (raw + raw.transpose(1, 0, 2))
+    D[:, :, 0] = 0.0
+    dataset = TraceDataset(
+        D=D,
+        T=T,
+        n_ts=n_ts,
+        dt_s=dt_s,
+        dt_r=grid_T.dt_r,
+        substeps_per_spline=2,
+        G_x=sp.eye(n_xs, format="csc"),
+        b_x=np.ones(n_xs, dtype=np.float64),
+        dof_coords=np.zeros((n_xs, 3), dtype=np.float64),
+        spline_degree=3,
+        right_unclamped=0,
+    )
+
+    # Full dense vs memory-lean active collar blocks at T and T/2
+    conn_T = assemble_connecting_matrix(D, basis_T, grid_T, quadrature="simpson")
+    # Make strictly SPD for clean factorization tests
+    n_full = n_ts * n_xs
+    K_full = conn_T.K_tilde + 5.0 * np.eye(n_full)
+
+    active_t_T = np.flatnonzero(basis_T.knots >= (T - r) - 1e-12 * dt_s)
+    K_act_T, K_act_full_T, active_idx_T = assemble_collar_connecting_blocks(
+        D, basis_T, grid_T, active_t_T, quadrature="simpson"
+    )
+    assert np.allclose(K_act_full_T, conn_T.K_tilde[active_idx_T, :], atol=1e-13, rtol=1e-13)
+    assert np.allclose(K_act_T, conn_T.K_tilde[np.ix_(active_idx_T, active_idx_T)], atol=1e-13, rtol=1e-13)
+
+    # Sub-horizon T/2 collar blocks vs full sub-horizon connecting matrix
+    conn_half, basis_half_ref, _ = assemble_subhorizon_connecting_matrix(
+        dataset, T_sub=0.5 * T, right_unclamped=0, quadrature="simpson"
+    )
+    K_act_h, K_act_full_h, active_idx_h, basis_half, _ = assemble_subhorizon_collar_connecting_blocks(
+        dataset, T_sub=0.5 * T, r=r, right_unclamped=0, quadrature="simpson"
+    )
+    assert basis_half.n_ts == basis_half_ref.n_ts
+    assert np.allclose(K_act_full_h, conn_half.K_tilde[active_idx_h, :], atol=1e-13, rtol=1e-13)
+    assert np.allclose(K_act_h, conn_half.K_tilde[np.ix_(active_idx_h, active_idx_h)], atol=1e-13, rtol=1e-13)
+
+    # Shift both K_full and K_act_full_T by the same +5*I so both are SPD
+    K_act_full_spd = K_act_full_T.copy()
+    K_act_full_spd[np.arange(active_idx_T.size), active_idx_T] += 5.0
+    K_act_spd = K_act_T + 5.0 * np.eye(active_idx_T.size)
+
+    G_x = np.eye(n_xs)
+    G_T = build_spacetime_gram(basis_T.gram_matrix(), G_x)
+    G_half = build_spacetime_gram(basis_half.gram_matrix(), G_x)
+
+    n_r = round(r / dt_s)
+    U_loc = rng.standard_normal((n_xs, n_r + 1, n_p))
+    U_loc[:, 0, :] = 0.0
+    local_prop = LocalCollarPropagator(
+        U_loc=U_loc,
+        dt_s=dt_s,
+        r=r,
+        basis_degree=3,
+        times=np.arange(n_r + 1, dtype=np.float64) * dt_s,
+    )
+
+    alpha = 1e-2
+    L_dense = build_moving_receivers_operator(
+        K_full, G_T, active_idx_T, local_prop, alpha,
+        basis_T=basis_T, use_exact_local_for_early_times=True, chunk_size=7,
+    )
+    L_lean_nofac = build_moving_receivers_operator(
+        K_act_full_spd, G_T, active_idx_T, local_prop, alpha,
+        basis_T=basis_T, use_exact_local_for_early_times=True, chunk_size=3,
+    )
+    fac_lean = factor_collar_system(K_act_spd, G_T, active_idx_T, alpha, n_full=n_full)
+    L_lean_fac = build_moving_receivers_operator(
+        K_act_full_spd, G_T, active_idx_T, local_prop, alpha,
+        basis_T=basis_T, factor=fac_lean, use_exact_local_for_early_times=True, chunk_size=5,
+    )
+    assert np.allclose(L_lean_nofac, L_dense, atol=1e-13, rtol=1e-13)
+    assert np.allclose(L_lean_fac, L_dense, atol=1e-13, rtol=1e-13)
+
+    # Verify G_LF fast path matches direct path in assemble_mixed_blagoveshchenskii_rhs & move_source_snapshot
+    xs_c = np.linspace(0.0, 1.0, 5)
+    ys_c = np.linspace(-0.3, -0.1, 3)
+    collar = build_collar_grid(r=r, c=1.0, x_coords=xs_c, y_coords=ys_c, quadrature="trapezoidal")
+    assert collar.n_points == n_p
+
+    F_vals = np.zeros((n_T + 1, n_p), dtype=np.float64)
+    F_vals[1:6, :] = rng.standard_normal((5, n_p))
+    W_spatial_F, _ = synthesize_boundary_trace(F_vals, L_dense, collar, G_x, basis_T)
+
+    N_half = basis_half.n_intervals
+    G_LF = precompute_source_L_correlations(F_vals, L_dense, collar, n_time=N_half)
+
+    K_act_h_spd = K_act_h + 5.0 * np.eye(active_idx_h.size)
+    K_half_spd = conn_half.K_tilde + 5.0 * np.eye(basis_half.n_ts * n_xs)
+    fac_half_lean = factor_collar_system(K_act_h_spd, G_half, active_idx_h, alpha, n_full=basis_half.n_ts * n_xs)
+
+    for l_idx in (1, 3, 6, N_half):
+        shift = N_half - l_idx
+        F_t = shift_source_snapshots(F_vals, shift)
+        W_t = shift_source_snapshots(W_spatial_F, shift)
+        b_direct = assemble_mixed_blagoveshchenskii_rhs(
+            F_t, W_t, L_dense, collar, G_x, basis_half, T, quadrature="trapezoidal"
+        )
+        b_fast = assemble_mixed_blagoveshchenskii_rhs(
+            F_t, W_t, L_dense, collar, G_x, basis_half, T, quadrature="trapezoidal",
+            G_LF=G_LF, G_LF_shift=shift,
+        )
+        assert np.allclose(b_fast, b_direct, atol=1e-13, rtol=1e-13)
+
+        w_direct, h_direct = move_source_snapshot(
+            F_vals, l_idx, L_dense, collar, K_half_spd, G_half, G_x, active_idx_h,
+            local_prop, alpha, basis_T=basis_T, basis_half=basis_half,
+            W_spatial_F=W_spatial_F,
+        )
+        w_fast, h_fast = move_source_snapshot(
+            F_vals, l_idx, L_dense, collar, K_act_h_spd, G_half, G_x, active_idx_h,
+            local_prop, alpha, basis_T=basis_T, basis_half=basis_half,
+            factor_half=fac_half_lean, W_spatial_F=W_spatial_F, G_LF=G_LF,
+        )
+        assert np.allclose(w_fast, w_direct, atol=1e-13, rtol=1e-13)
+        assert np.allclose(h_fast, h_direct, atol=1e-13, rtol=1e-13)

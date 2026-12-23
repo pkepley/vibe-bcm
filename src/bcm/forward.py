@@ -20,7 +20,13 @@ import numpy as np
 from scipy.interpolate import CubicSpline
 import scipy.sparse as sp
 
-from bcm.boundary_basis import DiscreteReceiverArray, GeometricBoundaryBasis
+from bcm.boundary_basis import (
+    DiscreteReceiverArray,
+    DiscreteReceiverGrid2D,
+    GeometricBoundaryBasis,
+    GeometricSurfaceBasis,
+    control_basis_from_dict,
+)
 from bcm.spatial import (
     BoundaryControlSpace,
     ConsistentBoundaryFluxOperator,
@@ -149,10 +155,12 @@ class WaveSolverForwardAdapter:
         if return_normal_trace and w_dnu_eff is None:
             raise ValueError("return_normal_trace=True requires W_dnu on call or adapter.W_dnu.")
         w_dnu_op: Any = None
+        n_s_comp = 0
         if w_dnu_eff is not None:
             w_dnu_op = w_dnu_eff.tocsr() if sp.issparse(w_dnu_eff) else np.asarray(w_dnu_eff, dtype=np.float64)
-            if w_dnu_op.shape[0] != 2:
-                raise ValueError(f"Expected W_dnu of shape (2, N_fem), got {w_dnu_op.shape}.")
+            if w_dnu_op.shape[0] not in (2, 3):
+                raise ValueError(f"Expected W_dnu of shape (2 or 3, N_fem), got {w_dnu_op.shape}.")
+            n_s_comp = int(w_dnu_op.shape[0])
 
         if sp.issparse(g_j):
             row = g_j.tocsr()
@@ -197,7 +205,7 @@ class WaveSolverForwardAdapter:
             n_steps_2T = (grid.n_tr - 1) * substeps
             obs_trace = np.zeros((n_obs, grid.n_tr), dtype=np.float64)
             if w_dnu_op is not None:
-                s_trace = np.zeros((2, grid.n_tr), dtype=np.float64)
+                s_trace = np.zeros((n_s_comp, grid.n_tr), dtype=np.float64)
             recorded = 0
 
             def _on_record_exact(rec_idx: int, _t_val: float, u_owned: np.ndarray) -> None:
@@ -234,7 +242,7 @@ class WaveSolverForwardAdapter:
             n_sim_rec = (n_steps_sim // sim_stride) + 1
             t_sim = np.empty(n_sim_rec, dtype=np.float64)
             y_sim = np.empty((n_obs, n_sim_rec), dtype=np.float64)
-            s_sim = np.empty((2, n_sim_rec), dtype=np.float64) if w_dnu_op is not None else None
+            s_sim = np.empty((n_s_comp, n_sim_rec), dtype=np.float64) if w_dnu_op is not None else None
             recorded = 0
 
             def _on_record_spline(rec_idx: int, t_val: float, u_owned: np.ndarray) -> None:
@@ -602,12 +610,15 @@ class WaveSolverForwardAdapter:
         basis: CubicBSplineBasis,
         C: sp.csr_matrix | None = None,
         grid: RecordingGrid | None = None,
-    ) -> np.ndarray:
+        *,
+        return_velocity: bool = False,
+    ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
         """Run the forward solver on ``[0, T]`` for a general control ``f = sum f_{i,j} psi_i phi_j``.
 
         Supports both ``bc_type='neumann'`` (passing coupling ``C`` of shape ``(N_xs, N_fem)``)
         and ``bc_type='dirichlet'`` (using ``self.P_dirichlet`` or passing prolongation ``P`` of
-        shape ``(|B|, N_xs)``). Returns the final FEM DOF vector ``u^f(T)`` in ``float64``.
+        shape ``(|B|, N_xs)``). Returns the final FEM DOF vector ``u^f(T)`` in ``float64`` (or
+        ``(u^f(T), d_t u^f(T))`` when ``return_velocity=True``).
         """
         from petsc4py import PETSc
 
@@ -677,6 +688,14 @@ class WaveSolverForwardAdapter:
             if idx0_T.size > 0:
                 u_T = u_T.copy()
                 u_T[blk.boundary_dofs] = P_csr @ (vals0_T @ F_mat[idx0_T, :])
+            if return_velocity:
+                n_owned = self.solver.V.dofmap.index_map.size_local * self.solver.V.dofmap.index_map_bs
+                v_T = self.solver.v.x.array[:n_owned].astype(np.float64, copy=True)
+                if basis.right_unclamped > 0:
+                    dpsi_T = basis.eval_derivative_matrix(np.array([basis.T], dtype=np.float64))[:, 0]
+                    if np.any(dpsi_T != 0.0):
+                        v_T[blk.boundary_dofs] = P_csr @ (dpsi_T @ F_mat)
+                return u_T, v_T
             return u_T
 
         if C is None:
@@ -710,11 +729,134 @@ class WaveSolverForwardAdapter:
             zero_initial_conditions=True,
         )
         assert u_T is not None
+        if return_velocity:
+            v_T = self.solver.v.x.array[:n_owned].astype(np.float64, copy=True)
+            return u_T, v_T
         return u_T
+
+    def run_control_trajectory(
+        self,
+        f_coeffs: np.ndarray,
+        basis: CubicBSplineBasis,
+        C: sp.csr_matrix | None = None,
+        *,
+        t_end: float | None = None,
+        grid: RecordingGrid | None = None,
+        record_every: int = 1,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Run the forward solver on ``[0, t_end]`` recording both ``u`` and ``v = d_t u``.
+
+        For ``t > basis.T``, ``basis.eval_active(t)`` returns empty (zero Neumann forcing),
+        allowing continuous replay through focusing (``[0, T]``) and free radiation (``(T, t_end]``).
+        Returns ``(times, u_snapshots, v_snapshots)`` with snapshot shapes ``(n_frames, n_owned)``.
+        """
+        from petsc4py import PETSc
+
+        if self.bc_type == "dirichlet":
+            raise NotImplementedError(
+                "run_control_trajectory is currently implemented for bc_type='neumann' only."
+            )
+        if C is None:
+            raise ValueError(
+                "run_control_trajectory in bc_type='neumann' requires coupling matrix C."
+            )
+
+        n_xs = C.shape[0]
+        F_mat = np.asarray(f_coeffs, dtype=np.float64).reshape(basis.n_ts, n_xs)
+        CT = C.T.tocsr()
+        dt_fem = float(self.solver.time_config.dt)
+        t_final = float(basis.T if t_end is None else t_end)
+        if t_final <= 0.0:
+            raise ValueError(f"t_end must be positive, got {t_final}")
+
+        if (
+            grid is not None
+            and abs(t_final - basis.T) <= 1e-12 * max(1.0, basis.T)
+            and self._exact_substeps_if_commensurate(grid) is not None
+        ):
+            substeps = self._substeps_per_record(grid)
+            n_steps = (grid.n_tr_T - 1) * substeps
+        elif (
+            grid is not None
+            and abs(t_final - 2.0 * basis.T) <= 1e-12 * max(1.0, basis.T)
+            and self._exact_substeps_if_commensurate(grid) is not None
+        ):
+            substeps = self._substeps_per_record(grid)
+            n_steps = (grid.n_tr - 1) * substeps
+        else:
+            ratio = t_final / dt_fem
+            n_steps = round(ratio)
+            if abs(n_steps * dt_fem - t_final) > 1e-9 * max(1.0, t_final):
+                raise ValueError(
+                    f"t_end={t_final} must be an integer multiple of solver dt_fem={dt_fem}."
+                )
+
+        n_owned = self.solver.V.dofmap.index_map.size_local * self.solver.V.dofmap.index_map_bs
+        is_mpi = self._is_parallel_comm
+        stride = max(1, int(record_every))
+
+        def _rhs_fn(t_val: float, out_vec: Any) -> bool:
+            idx, vals = basis.eval_active(t_val)
+            if idx.size == 0:
+                return False
+            spatial_w = vals @ F_mat[idx, :]
+            rhs_arr = CT @ spatial_w
+            with out_vec.localForm() as loc:
+                loc.array[:n_owned] = rhs_arr
+            if is_mpi:
+                out_vec.ghostUpdate(
+                    addv=PETSc.InsertMode.INSERT, mode=PETSc.ScatterMode.FORWARD
+                )
+            return True
+
+        times_list: list[float] = []
+        u_list: list[np.ndarray] = []
+        v_list: list[np.ndarray] = []
+
+        def _on_record(_rec_idx: int, t_val: float, u_owned: np.ndarray) -> None:
+            times_list.append(float(t_val))
+            u_list.append(u_owned.astype(np.float64, copy=True))
+            v_list.append(self.solver.v.x.array[:n_owned].astype(np.float64, copy=True))
+
+        u_final = self.solver.solve_with_rhs_callable(
+            rhs_fn=_rhs_fn,
+            n_steps=n_steps,
+            record_every=stride,
+            on_record=_on_record,
+            return_final_u=True,
+            zero_initial_conditions=True,
+        )
+        assert u_final is not None
+        if not times_list or abs(times_list[-1] - n_steps * dt_fem) > 1e-12:
+            times_list.append(float(n_steps * dt_fem))
+            u_list.append(u_final)
+            v_list.append(self.solver.v.x.array[:n_owned].astype(np.float64, copy=True))
+
+        return (
+            np.asarray(times_list, dtype=np.float64),
+            np.vstack(u_list),
+            np.vstack(v_list),
+        )
 
     def mass_inner_product(self, u1: np.ndarray, u2: np.ndarray) -> float:
         """Compute ``u1^T M_Omega u2`` using the underlying ``WaveSolver`` mass matrix."""
         return float(self.solver.mass_inner_product(u1, u2))
+
+    def stiffness_inner_product(self, u1: np.ndarray, u2: np.ndarray) -> float:
+        """Compute ``u1^T K_Omega u2`` using the underlying ``WaveSolver`` stiffness matrix."""
+        return float(self.solver.stiffness_inner_product(u1, u2))
+
+    def energy_inner_product(
+        self,
+        u1: np.ndarray,
+        v1: np.ndarray,
+        u2: np.ndarray | None = None,
+        v2: np.ndarray | None = None,
+    ) -> float:
+        """Compute ``v1^T M v2 + u1^T K u2`` (equals ``2 * E_mech`` when ``u2 is None``)."""
+        u_b = u1 if u2 is None else u2
+        v_b = v1 if v2 is None else v2
+        return self.mass_inner_product(v1, v_b) + self.stiffness_inner_product(u1, u_b)
 
     def solve_interior_source(
         self,
@@ -1248,7 +1390,7 @@ class TraceDataset:
                 )
                 meta = json.loads(str(data["metadata_json"]))
                 cb_json = str(data["control_basis_json"]) if "control_basis_json" in data else ""
-                cb = GeometricBoundaryBasis.from_dict(json.loads(cb_json)) if cb_json else None
+                cb = control_basis_from_dict(json.loads(cb_json)) if cb_json else None
                 U_rec = np.asarray(data["U_rec"], dtype=np.float64) if "U_rec" in data else None
                 rec_coords = (
                     np.asarray(data["receiver_coords"], dtype=np.float64)
@@ -1365,7 +1507,7 @@ class TraceDataset:
                 )
                 meta = json.loads(str(hf.attrs.get("metadata_json", "{}")))
                 cb_json = str(hf.attrs.get("control_basis_json", ""))
-                cb = GeometricBoundaryBasis.from_dict(json.loads(cb_json)) if cb_json else None
+                cb = control_basis_from_dict(json.loads(cb_json)) if cb_json else None
                 pde_form = str(hf.attrs.get("pde_form", meta.get("pde_form", "divergence")))
                 bc_type_h5: Any = str(hf.attrs.get("bc_type", meta.get("bc_type", "neumann")))
                 spline_degree_h5 = int(hf.attrs.get("spline_degree", meta.get("spline_degree", 3)))
@@ -1419,8 +1561,8 @@ class WaveSolverWorkerFactory:
     c: Any = 1.0
     gamma_tags: int | Sequence[int] | None = None
     acquisition_mode: str = "discrete_receivers"
-    geom_basis: GeometricBoundaryBasis | None = None
-    receivers: DiscreteReceiverArray | None = None
+    geom_basis: GeometricBoundaryBasis | GeometricSurfaceBasis | None = None
+    receivers: DiscreteReceiverArray | DiscreteReceiverGrid2D | None = None
     receiver_oversampling: float = 2.0
     receiver_quadrature: str = "trapezoidal"
     source_quad_order: int = 6
@@ -1434,7 +1576,7 @@ class WaveSolverWorkerFactory:
     enforce_h01: bool = True
     record_normal_flux: bool = False
     receiver_aperture_tags: int | Sequence[int] | None = None
-    extended_receivers: DiscreteReceiverArray | None = None
+    extended_receivers: DiscreteReceiverArray | DiscreteReceiverGrid2D | None = None
     normal_flux_mode: str = "auto"
     dirichlet_flux_mode: Literal["variational", "consistent_flux", "direct_gradient"] = "variational"
 
@@ -1886,7 +2028,7 @@ def _worker_record_chunk(
                 else None
             )
             s_chunk = (
-                np.empty((2, source_indices.size, grid.n_tr), dtype=np.float64)
+                np.empty((int(w_dnu.shape[0]), source_indices.size, grid.n_tr), dtype=np.float64)
                 if w_dnu is not None
                 else None
             )
@@ -2122,7 +2264,7 @@ def record_response_tensor(
                 if store_receiver_traces and E_rec is not None:
                     U_rec_all = np.empty((E_rec.shape[0], n_src, grid.n_tr), dtype=np.float64)
                 if w_dnu_eff is not None:
-                    S_raw_all = np.empty((2, n_src, grid.n_tr), dtype=np.float64)
+                    S_raw_all = np.empty((int(w_dnu_eff.shape[0]), n_src, grid.n_tr), dtype=np.float64)
 
                 for j in range(n_src):
                     proj, raw, s_tr = _record_one_source_compat(
@@ -2302,7 +2444,7 @@ def record_response_tensor(
         d_normal_val = spatial_meta.get("d_normal")
         cb_dict = spatial_meta.get("control_basis_dict")
         if cb_dict is not None:
-            geom_basis_obj = GeometricBoundaryBasis.from_dict(cb_dict)
+            geom_basis_obj = control_basis_from_dict(cb_dict)
 
     S_normal_all: np.ndarray | None = None
     S_one_all: np.ndarray | None = None

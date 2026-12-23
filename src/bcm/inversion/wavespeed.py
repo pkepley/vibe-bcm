@@ -29,12 +29,49 @@ def _compute_jacobian_determinant(
     valid_mask: np.ndarray,
     *,
     periodic_y: bool = False,
+    y_grid_shape: tuple[int, int] | None = None,
 ) -> np.ndarray:
-    """Compute 2D finite-difference Jacobian ``det[d_y Phi_hat, d_s Phi_hat]`` across rays."""
-    n_y, n_s, _ = coords_sm.shape
+    """Compute 2D or 3D finite-difference Jacobian ``det[d_y Phi_hat, d_s Phi_hat]`` across rays."""
+    n_y, n_s, gdim = coords_sm.shape
     det_j = np.full((n_y, n_s), np.nan, dtype=np.float64)
     if n_y < 2:
         return det_j
+
+    if gdim == 3:
+        if y_grid_shape is None or int(y_grid_shape[0]) * int(y_grid_shape[1]) != n_y:
+            return det_j
+        nu, nv = int(y_grid_shape[0]), int(y_grid_shape[1])
+        c3 = coords_sm.reshape(nu, nv, n_s, 3)
+        ds3 = dphi_ds.reshape(nu, nv, n_s, 3)
+        v3 = valid_mask.reshape(nu, nv, n_s)
+        det3 = np.full((nu, nv, n_s), np.nan, dtype=np.float64)
+        for j in range(n_s):
+            for iu in range(nu):
+                for iv in range(nv):
+                    if not v3[iu, iv, j]:
+                        continue
+                    has_um = iu > 0 and bool(v3[iu - 1, iv, j])
+                    has_up = iu + 1 < nu and bool(v3[iu + 1, iv, j])
+                    if has_um and has_up:
+                        du = 0.5 * (c3[iu + 1, iv, j] - c3[iu - 1, iv, j])
+                    elif has_up:
+                        du = c3[iu + 1, iv, j] - c3[iu, iv, j]
+                    elif has_um:
+                        du = c3[iu, iv, j] - c3[iu - 1, iv, j]
+                    else:
+                        continue
+                    has_vm = iv > 0 and bool(v3[iu, iv - 1, j])
+                    has_vp = iv + 1 < nv and bool(v3[iu, iv + 1, j])
+                    if has_vm and has_vp:
+                        dv = 0.5 * (c3[iu, iv + 1, j] - c3[iu, iv - 1, j])
+                    elif has_vp:
+                        dv = c3[iu, iv + 1, j] - c3[iu, iv, j]
+                    elif has_vm:
+                        dv = c3[iu, iv, j] - c3[iu, iv - 1, j]
+                    else:
+                        continue
+                    det3[iu, iv, j] = float(np.dot(np.cross(du, dv), ds3[iu, iv, j]))
+        return det3.reshape(n_y, n_s)
 
     for j in range(n_s):
         for i in range(n_y):
@@ -60,18 +97,11 @@ def _compute_jacobian_determinant(
 
 
 def _estimate_ray_noise_std(s_v: np.ndarray, x_v: np.ndarray) -> np.ndarray:
-    """Estimate per-coordinate noise std ``(sigma_0, sigma_1)`` via normalized 3rd divided differences.
-
-    For any 4 ascending knots ``(s_0, s_1, s_2, s_3)``, the 3rd divided-difference weights
-    ``w_r = prod_{q != r} 1 / (s_r - s_q)`` annihilate all polynomials of degree <= 2 (so clean
-    constant-speed and constant-gradient rays have identically zero noise estimate). Normalizing
-    by ``||w||_2`` gives exact unit noise variance ``Var(sum_r (w_r / ||w||_2) eps_r) = sigma^2``
-    for i.i.d. noise (``1 / sqrt(20) * [1, -3, 3, -1]`` on uniform grids). Taking
-    ``1.4826 * median(|d3|)`` yields a robust, 100% data-driven coordinate noise estimate.
-    """
+    """Estimate per-coordinate noise std ``(sigma_0, ..., sigma_{gdim-1})`` via normalized 3rd divided differences."""
     m = int(s_v.size)
+    gdim = int(x_v.shape[1])
     if m < 5:
-        return np.zeros(2, dtype=np.float64)
+        return np.zeros(gdim, dtype=np.float64)
 
     # Exact 3rd divided-difference weights on every consecutive 4-point window
     n_win = m - 3
@@ -86,8 +116,8 @@ def _estimate_ray_noise_std(s_v: np.ndarray, x_v: np.ndarray) -> np.ndarray:
             w[j, r] = 1.0 / denom
         w[j] /= float(np.linalg.norm(w[j]))
 
-    out = np.zeros(2, dtype=np.float64)
-    for k in range(2):
+    out = np.zeros(gdim, dtype=np.float64)
+    for k in range(gdim):
         # Stack 4-point sliding windows of x_v[:, k]
         xw = np.column_stack([x_v[r : r + n_win, k] for r in range(4)])
         d3 = np.sum(w * xw, axis=1)
@@ -207,6 +237,7 @@ def recover_wave_speed(
     anchor_weight: float = 5.0,
     discrepancy_guard: bool = False,
     discrepancy_tau: float = 1.0,
+    y_grid_shape: tuple[int, int] | None = None,
 ) -> WaveSpeedResult:
     """Differentiate ``Phi_{c,h}(y_i, s_j)`` along each normal ray ``y_i`` via 1D cubic smoothing splines.
 
@@ -255,20 +286,20 @@ def recover_wave_speed(
     if float(discrepancy_tau) < 0.0:
         raise ValueError(f"discrepancy_tau must be >= 0, got {discrepancy_tau}.")
 
-    n_y, n_s, _ = coord_result.coords.shape
+    n_y, n_s, gdim = coord_result.coords.shape
     s_eff = np.asarray(coord_result.s_eff, dtype=np.float64).reshape(n_s)
-    y_coords = np.asarray(coord_result.y_coords, dtype=np.float64).reshape(n_y, 2)
+    y_coords = np.asarray(coord_result.y_coords, dtype=np.float64).reshape(n_y, gdim)
     volumes = np.asarray(coord_result.volumes, dtype=np.float64).reshape(n_y, n_s)
 
-    coords_sm = np.full((n_y, n_s, 2), np.nan, dtype=np.float64)
-    dphi_ds = np.full((n_y, n_s, 2), np.nan, dtype=np.float64)
+    coords_sm = np.full((n_y, n_s, gdim), np.nan, dtype=np.float64)
+    dphi_ds = np.full((n_y, n_s, gdim), np.nan, dtype=np.float64)
     valid_mask = np.zeros((n_y, n_s), dtype=bool)
 
     per_ray_n_pts = np.zeros(n_y, dtype=np.int32)
     per_ray_method: list[str] = []
-    per_ray_rms = np.full((n_y, 2), np.nan, dtype=np.float64)
-    per_ray_sigma = np.full((n_y, 2), np.nan, dtype=np.float64)
-    per_ray_lam_used = np.full((n_y, 2), np.nan, dtype=np.float64)
+    per_ray_rms = np.full((n_y, gdim), np.nan, dtype=np.float64)
+    per_ray_sigma = np.full((n_y, gdim), np.nan, dtype=np.float64)
+    per_ray_lam_used = np.full((n_y, gdim), np.nan, dtype=np.float64)
     n_discrepancy_triggered = 0
 
     # Pre-scan valid indices and per-ray 2nd-difference noise estimates so discrepancy_guard
@@ -284,9 +315,9 @@ def recover_wave_speed(
             per_ray_sigma[i] = _estimate_ray_noise_std(s_eff[idx_v], coord_result.coords[i, idx_v, :])
         ray_valid_idx.append(idx_v)
 
-    global_sigma_floor = np.zeros(2, dtype=np.float64)
+    global_sigma_floor = np.zeros(gdim, dtype=np.float64)
     if discrepancy_guard and n_y >= 5:
-        for k in range(2):
+        for k in range(gdim):
             fin_s = per_ray_sigma[:, k][np.isfinite(per_ray_sigma[:, k])]
             if fin_s.size >= 5:
                 global_sigma_floor[k] = 0.5 * float(np.median(fin_s))
@@ -298,7 +329,7 @@ def recover_wave_speed(
             continue
 
         s_v = s_eff[idx_v]
-        x_v = coord_result.coords[i, idx_v, :]  # (m, 2)
+        x_v = coord_result.coords[i, idx_v, :]  # (m, gdim)
         has_anchor = bool(anchor_boundary and float(s_v[0]) > 0.0)
 
         if has_anchor:
@@ -323,7 +354,7 @@ def recover_wave_speed(
         use_smoothing = s_fit.size >= 5
         per_ray_method.append("make_smoothing_spline" if use_smoothing else "cubic_spline_fallback")
 
-        for k in range(2):
+        for k in range(gdim):
             if use_smoothing:
                 if lam is None and discrepancy_guard:
                     sig_k = max(float(per_ray_sigma[i, k]), float(global_sigma_floor[k]))
@@ -355,12 +386,14 @@ def recover_wave_speed(
         valid_mask[i, idx_v] = True
 
     c_hat = np.full((n_y, n_s), np.nan, dtype=np.float64)
-    c_hat[valid_mask] = np.hypot(dphi_ds[valid_mask, 0], dphi_ds[valid_mask, 1])
+    c_hat[valid_mask] = np.linalg.norm(dphi_ds[valid_mask], axis=1)
 
     n_folds_masked = 0
     det_j: np.ndarray | None = None
     if mask_jacobian_folds and n_y >= 2:
-        det_j = _compute_jacobian_determinant(coords_sm, dphi_ds, valid_mask, periodic_y=periodic_y)
+        det_j = _compute_jacobian_determinant(
+            coords_sm, dphi_ds, valid_mask, periodic_y=periodic_y, y_grid_shape=y_grid_shape
+        )
         # Infer expected orientation sign from shallowest valid depth slice(s)
         expected_sign = 0.0
         for j in range(n_s):
@@ -416,16 +449,41 @@ def interpolate_to_cartesian(
     ws_result: WaveSpeedResult,
     x1_grid: np.ndarray,
     x2_grid: np.ndarray,
+    x3_grid: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Interpolate valid recovered wave speeds ``c_hat`` onto a Cartesian grid using ``LinearNDInterpolator``.
+    """Interpolate valid recovered wave speeds ``c_hat`` onto a 2D or 3D Cartesian grid using ``LinearNDInterpolator``.
 
-    Accepts either two 1D coordinate axes ``(x1_grid, x2_grid)`` (evaluated on
-    ``np.meshgrid(x1_grid, x2_grid, indexing='xy')``, returning shape ``(len(x2), len(x1))``)
-    or two 2D meshgrid arrays of identical shape. Points outside the convex hull of valid
-    reconstructed coordinates receive ``NaN``.
+    - **2D** (``x3_grid is None``): accepts two 1D axes (evaluated on ``meshgrid(x1, x2, indexing='xy')``)
+      or matching 2D arrays.
+    - **3D** (``x3_grid is not None``): accepts three 1D axes (evaluated on ``meshgrid(x1, x2, x3, indexing='ij')``)
+      or matching 3D (or 2D slice) arrays.
     """
     x1 = np.asarray(x1_grid, dtype=np.float64)
     x2 = np.asarray(x2_grid, dtype=np.float64)
+    mask = (
+        np.asarray(ws_result.valid_mask, dtype=bool)
+        & np.isfinite(ws_result.c_hat)
+        & np.all(np.isfinite(ws_result.coords), axis=2)
+    )
+    pts = ws_result.coords[mask]
+    vals = ws_result.c_hat[mask]
+
+    if x3_grid is not None:
+        x3 = np.asarray(x3_grid, dtype=np.float64)
+        if x1.ndim == 1 and x2.ndim == 1 and x3.ndim == 1:
+            X1, X2, X3 = np.meshgrid(x1, x2, x3, indexing="ij")
+        elif x1.shape == x2.shape == x3.shape:
+            X1, X2, X3 = x1, x2, x3
+        else:
+            raise ValueError(
+                f"x1_grid, x2_grid, x3_grid must all be 1D axes or matching arrays, "
+                f"got {x1.shape}, {x2.shape}, {x3.shape}."
+            )
+        if pts.shape[0] < 4 or pts.shape[1] != 3:
+            return np.full(X1.shape, np.nan, dtype=np.float64)
+        interp3 = LinearNDInterpolator(pts, vals, fill_value=np.nan)
+        return np.asarray(interp3(X1, X2, X3), dtype=np.float64)
+
     if x1.ndim == 1 and x2.ndim == 1:
         X1, X2 = np.meshgrid(x1, x2, indexing="xy")
     elif x1.ndim == 2 and x2.ndim == 2 and x1.shape == x2.shape:
@@ -435,15 +493,8 @@ def interpolate_to_cartesian(
             f"x1_grid and x2_grid must both be 1D axes or matching 2D grids, got {x1.shape} and {x2.shape}."
         )
 
-    mask = (
-        np.asarray(ws_result.valid_mask, dtype=bool)
-        & np.isfinite(ws_result.c_hat)
-        & np.all(np.isfinite(ws_result.coords), axis=2)
-    )
-    pts = ws_result.coords[mask]
-    vals = ws_result.c_hat[mask]
     if pts.shape[0] < 3:
         return np.full(X1.shape, np.nan, dtype=np.float64)
 
-    interp = LinearNDInterpolator(pts, vals, fill_value=np.nan)
+    interp = LinearNDInterpolator(pts[:, :2], vals, fill_value=np.nan)
     return np.asarray(interp(X1, X2), dtype=np.float64)
