@@ -99,6 +99,7 @@ BoundarySourceLike = TimeSourceLike | Mapping[int, TimeSourceLike]
 
 
 VALID_PDE_FORMS = frozenset({"divergence", "non_divergence"})
+VALID_BC_TYPES = frozenset({"neumann", "dirichlet"})
 
 
 @dataclass
@@ -108,10 +109,14 @@ class WaveProblem:
     Supports two weak forms via ``pde_form``:
     - ``"divergence"`` (default):
         u_tt - div(c(x)^2 * grad(u)) = F(t, x)   in (0, T) x Omega
-        c(x)^2 * du/dn               = f(t, x)   on (0, T) x dOmega
+        c(x)^2 * du/dn               = f(t, x)   on (0, T) x dOmega  (bc_type="neumann")
     - ``"non_divergence"`` (2D Laplace-Beltrami / Proposition 6):
         u_tt - c(x)^2 * Delta u      = F(t, x)   in (0, T) x Omega
-        du/dn                        = f(t, x)   on (0, T) x dOmega
+        du/dn                        = f(t, x)   on (0, T) x dOmega  (bc_type="neumann")
+    and two boundary condition types via ``bc_type``:
+    - ``"neumann"`` (default): natural Neumann boundary loading on all DOFs.
+    - ``"dirichlet"``: strong homogeneous Dirichlet elimination on exterior boundary DOFs ``B``
+      (for semi-discrete Dirichlet lifting on interior DOFs ``I`` with cached boundary blocks).
     with initial conditions ``u(0, x) = u0(x)``, ``u_t(0, x) = v0(x)``.
     """
 
@@ -123,11 +128,16 @@ class WaveProblem:
     f: BoundarySourceLike = None
     facet_tags: dmesh.MeshTags | None = None
     pde_form: Literal["divergence", "non_divergence"] = "divergence"
+    bc_type: Literal["neumann", "dirichlet"] = "neumann"
 
     def __post_init__(self) -> None:
         if self.pde_form not in VALID_PDE_FORMS:
             raise ValueError(
                 f"pde_form must be one of {sorted(VALID_PDE_FORMS)}, got {self.pde_form!r}"
+            )
+        if self.bc_type not in VALID_BC_TYPES:
+            raise ValueError(
+                f"bc_type must be one of {sorted(VALID_BC_TYPES)}, got {self.bc_type!r}"
             )
 
 

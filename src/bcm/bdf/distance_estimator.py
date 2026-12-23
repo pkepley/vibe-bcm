@@ -162,8 +162,9 @@ def compute_overlap_curve(
             raise ValueError("Provide either dist_lookup or oracle.")
         dist_lookup = BoundaryDistanceLookup.from_oracle(oracle)
 
-    y_arr = np.asarray(y, dtype=np.float64).reshape(-1)[:2]
-    z_arr = np.asarray(z, dtype=np.float64).reshape(-1)[:2]
+    gdim = int(dist_lookup.gdim)
+    y_arr = np.asarray(y, dtype=np.float64).reshape(-1)[:gdim]
+    z_arr = np.asarray(z, dtype=np.float64).reshape(-1)[:gdim]
     d_yz = dist_lookup.pair_distance(y_arr, z_arr)
     margin = 0.0 if dist_lookup.is_exact_metric else max(2.0 * float(dt_s), 0.15 * d_yz)
     r_min = max(0.0, d_yz - 2.0 * float(s) - float(h) - margin)
@@ -249,8 +250,11 @@ def estimate_single_distance(
         volume_fn, oracle=oracle, dist_lookup=dist_lookup, allow_oracle_for_bc=allow_oracle_for_bc
     )
 
-    y_arr = np.asarray(y, dtype=np.float64).reshape(-1)[:2]
-    z_arr = np.asarray(z, dtype=np.float64).reshape(-1)[:2]
+    y_raw = np.asarray(y, dtype=np.float64).reshape(-1)
+    z_raw = np.asarray(z, dtype=np.float64).reshape(-1)
+    gdim = int(dist_lookup.gdim) if dist_lookup is not None else int(min(y_raw.size, z_raw.size))
+    y_arr = y_raw[:gdim]
+    z_arr = z_raw[:gdim]
     s_val = float(s)
     h_val = float(h)
     T_val = float(T)
@@ -495,18 +499,29 @@ def compute_boundary_distance_curve(
     _assert_no_oracle_for_bc(
         volume_fn, oracle=oracle, dist_lookup=dist_lookup, allow_oracle_for_bc=allow_oracle_for_bc
     )
-    y_arr = np.asarray(y, dtype=np.float64).reshape(-1)[:2]
-    z_arr = np.asarray(z_pts, dtype=np.float64)
-    if z_arr.ndim == 1:
-        z_arr = z_arr.reshape(1, -1)
-    z_2d = np.ascontiguousarray(z_arr[:, :2], dtype=np.float64)
+    y_raw = np.asarray(y, dtype=np.float64).reshape(-1)
+    z_raw = np.asarray(z_pts, dtype=np.float64)
+    if z_raw.ndim == 1:
+        z_raw = z_raw.reshape(1, -1)
+    if dist_lookup is not None:
+        gdim = int(dist_lookup.gdim)
+    elif pts_gamma_for_provider is not None:
+        gdim = int(np.asarray(pts_gamma_for_provider).shape[1])
+    elif oracle is not None:
+        gdim = int(getattr(oracle, "gdim", 2))
+    else:
+        gdim = int(min(y_raw.size, z_raw.shape[1]))
+    y_arr = np.ascontiguousarray(y_raw[:gdim], dtype=np.float64)
+    z_nd = np.ascontiguousarray(z_raw[:, :gdim], dtype=np.float64)
 
     if dist_lookup is None:
         if boundary_distance_provider is not None:
             pts_src = (
-                np.asarray(pts_gamma_for_provider, dtype=np.float64)[:, :2]
+                np.ascontiguousarray(
+                    np.asarray(pts_gamma_for_provider, dtype=np.float64)[:, :gdim], dtype=np.float64
+                )
                 if pts_gamma_for_provider is not None
-                else np.vstack([y_arr.reshape(1, 2), z_2d])
+                else np.vstack([y_arr.reshape(1, gdim), z_nd])
             )
             dist_lookup = BoundaryDistanceLookup.from_provider(
                 pts_src, boundary_distance_provider, is_exact_metric=False
@@ -517,6 +532,14 @@ def compute_boundary_distance_curve(
             raise ValueError(
                 "Provide one of oracle, boundary_distance_provider, or dist_lookup."
             )
+
+    # Pre-factorize the shared depth-s slab once when backed by a dense BCVolumeEstimator
+    from bcm.control import BCVolumeEstimator
+
+    if isinstance(volume_fn, BCVolumeEstimator):
+        volume_fn.prepare_slab(float(s), float(alpha))
+    elif isinstance(getattr(volume_fn, "__self__", None), BCVolumeEstimator):
+        getattr(volume_fn, "__self__").prepare_slab(float(s), float(alpha))
 
     vol_cache = cache if cache is not None else VolumeCache()
     dist_y = dist_lookup.distance_from(y_arr)
@@ -532,7 +555,7 @@ def compute_boundary_distance_curve(
         is_exact_cap_profile=dist_lookup.is_exact_metric,
     )
 
-    n_z = z_2d.shape[0]
+    n_z = z_nd.shape[0]
     d_hat = np.empty(n_z, dtype=np.float64)
     out_of_horizon = np.zeros(n_z, dtype=bool)
     per_point: list[SingleDistanceResult] = []
@@ -543,7 +566,7 @@ def compute_boundary_distance_curve(
             y=y_arr,
             s=float(s),
             h=float(h),
-            z=z_2d[i],
+            z=z_nd[i],
             T=float(T),
             dt_s=float(dt_s),
             alpha=float(alpha),
@@ -565,7 +588,7 @@ def compute_boundary_distance_curve(
         s=float(s),
         h=float(h),
         alpha=float(alpha),
-        z_pts=z_2d.copy(),
+        z_pts=z_nd.copy(),
         d_hat=d_hat,
         out_of_horizon=out_of_horizon,
         V_y=V_y,

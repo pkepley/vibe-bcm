@@ -166,6 +166,7 @@ class SolverConfig:
     source_space_degree: int | None = None
     lagrange_variant: str = "auto"
     quadrature_degree: int | None = None
+    quadrature_rule: str | None = None
     mass_solver: str = "auto"
 
     def __post_init__(self) -> None:

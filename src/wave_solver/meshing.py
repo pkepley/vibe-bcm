@@ -37,6 +37,59 @@ class MeshBundle:
     facet_tags: dmesh.MeshTags | None = None
 
 
+@dataclass(frozen=True)
+class BoundaryRefinementSpec:
+    """Geometry-agnostic Gmsh supersampling near receiver/source coordinates.
+
+    Refines the mesh to local edge length ``h_target`` near ``points`` and grades smoothly
+    (cosine ramp over ``transition_width``) back to the bulk adaptive size ``h_scale * c(x)``.
+    Eliminates source-receiver Moire aliasing when independent control panels or discrete
+    receivers on ``Gamma`` (or extended aperture ``R``) are finer than the bulk FEM mesh.
+    """
+
+    points: np.ndarray
+    h_target: float
+    transition_width: float = 0.25
+
+    def __post_init__(self) -> None:
+        pts = np.asarray(self.points, dtype=np.float64)
+        if pts.ndim == 1:
+            pts = pts.reshape(1, -1)
+        if pts.ndim != 2 or pts.shape[0] == 0 or pts.shape[1] not in (2, 3):
+            raise ValueError(
+                f"BoundaryRefinementSpec.points must have shape (N, 2) or (N, 3) with N >= 1, got {pts.shape}."
+            )
+        if pts.shape[1] == 2:
+            pts = np.column_stack([pts, np.zeros(pts.shape[0], dtype=np.float64)])
+        else:
+            pts = np.ascontiguousarray(pts, dtype=np.float64)
+        object.__setattr__(self, "points", pts)
+        if float(self.h_target) <= 0.0:
+            raise ValueError(f"h_target must be > 0, got {self.h_target}")
+        if float(self.transition_width) <= 0.0:
+            raise ValueError(f"transition_width must be > 0, got {self.transition_width}")
+
+    @classmethod
+    def from_panel_width(
+        cls,
+        points: np.ndarray,
+        h_panel: float,
+        *,
+        elements_per_panel: float = 2.5,
+        transition_width: float | None = None,
+    ) -> BoundaryRefinementSpec:
+        """Construct supersampling spec targeting ``elements_per_panel`` FEM edges per control panel."""
+        epp = float(elements_per_panel)
+        if epp <= 0.0:
+            raise ValueError(f"elements_per_panel must be > 0, got {elements_per_panel}")
+        hp = float(h_panel)
+        if hp <= 0.0:
+            raise ValueError(f"h_panel must be > 0, got {h_panel}")
+        h_tgt = hp / epp
+        tw = max(3.0 * hp, 0.20) if transition_width is None else float(transition_width)
+        return cls(points=points, h_target=h_tgt, transition_width=tw)
+
+
 @dataclass
 class CFLDiagnostics:
     """Local cell-wise mesh size, wave speed, and CFL statistics."""
@@ -81,8 +134,16 @@ def create_uniform_mesh(
     n: int | tuple[int, ...],
     bounds: tuple[tuple[float, ...], tuple[float, ...]] | None = None,
     comm: MPI.Comm = MPI.COMM_WORLD,
+    cell_type: str = "simplex",
 ) -> dmesh.Mesh:
-    """Create a uniform simplicial mesh (interval/triangle/tetrahedron) in 1D, 2D, or 3D."""
+    """Create a uniform simplicial or tensor-product (quad/hex) mesh in 1D, 2D, or 3D."""
+    ct_norm = str(cell_type).strip().lower()
+    is_tp = ct_norm in {"quad", "quadrilateral", "hex", "hexahedron", "tensor_product"}
+    if not is_tp and ct_norm not in {"simplex", "interval", "triangle", "tetrahedron"}:
+        raise ValueError(
+            f"Unsupported cell_type {cell_type!r}; expected 'simplex', 'quad', or 'hex'."
+        )
+
     if dim == 1:
         nx = n if isinstance(n, int) else n[0]
         if bounds is None:
@@ -91,23 +152,25 @@ def create_uniform_mesh(
         return dmesh.create_interval(comm, nx, [a, b])
     if dim == 2:
         nx, ny = (n, n) if isinstance(n, int) else (n[0], n[1])
+        ct2 = dmesh.CellType.quadrilateral if is_tp else dmesh.CellType.triangle
         if bounds is None:
-            return dmesh.create_unit_square(comm, nx, ny, cell_type=dmesh.CellType.triangle)
+            return dmesh.create_unit_square(comm, nx, ny, cell_type=ct2)
         return dmesh.create_rectangle(
             comm,
             [np.array(bounds[0], dtype=np.float64), np.array(bounds[1], dtype=np.float64)],
             [nx, ny],
-            cell_type=dmesh.CellType.triangle,
+            cell_type=ct2,
         )
     if dim == 3:
         nx, ny, nz = (n, n, n) if isinstance(n, int) else (n[0], n[1], n[2])
+        ct3 = dmesh.CellType.hexahedron if is_tp else dmesh.CellType.tetrahedron
         if bounds is None:
-            return dmesh.create_unit_cube(comm, nx, ny, nz, cell_type=dmesh.CellType.tetrahedron)
+            return dmesh.create_unit_cube(comm, nx, ny, nz, cell_type=ct3)
         return dmesh.create_box(
             comm,
             [np.array(bounds[0], dtype=np.float64), np.array(bounds[1], dtype=np.float64)],
             [nx, ny, nz],
-            cell_type=dmesh.CellType.tetrahedron,
+            cell_type=ct3,
         )
     raise ValueError(f"dim must be 1, 2, or 3, got {dim}")
 
@@ -161,12 +224,15 @@ def create_adapted_gmsh_mesh(
     model_name: str = "adapted_wave_domain",
     mesh_order: int = 1,
     high_order_optimize: int = 2,
+    boundary_refinement: BoundaryRefinementSpec | None = None,
 ) -> MeshBundle:
     """Generate a 2D/3D simplicial mesh in Gmsh with local size ``h(x) = clip(h_scale * c(x))``.
 
     ``geometry_fn(gmsh)`` should construct the OCC geometry, synchronize it, and assign
     physical groups of dimension ``gdim`` (domain) and ``gdim - 1`` (boundary).
     Set ``mesh_order > 1`` to generate isoparametric curved higher-order meshes.
+    Pass ``boundary_refinement`` (a ``BoundaryRefinementSpec``) to smoothly supersample the mesh
+    near receiver/source coordinates independently of the geometry.
     """
     import gmsh
 
@@ -187,8 +253,23 @@ def create_adapted_gmsh_mesh(
             gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
             gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
             gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0)
-            gmsh.option.setNumber("Mesh.MeshSizeMin", float(h_min))
+            eff_h_min = (
+                min(float(h_min), float(boundary_refinement.h_target))
+                if boundary_refinement is not None
+                else float(h_min)
+            )
+            gmsh.option.setNumber("Mesh.MeshSizeMin", eff_h_min)
             gmsh.option.setNumber("Mesh.MeshSizeMax", float(h_max))
+
+            ref_tree = None
+            ref_h_tgt = 0.0
+            ref_width = 1.0
+            if boundary_refinement is not None:
+                from scipy.spatial import cKDTree
+
+                ref_tree = cKDTree(boundary_refinement.points)
+                ref_h_tgt = float(boundary_refinement.h_target)
+                ref_width = float(boundary_refinement.transition_width)
 
             pt_buf = np.zeros((3, 1), dtype=np.float64)
 
@@ -201,7 +282,16 @@ def create_adapted_gmsh_mesh(
                 c_val = float(eval_speed_at_points(c_func, pt_buf)[0])
                 if c_val <= 0.0:
                     raise ValueError(f"Non-positive wave speed {c_val} at ({x}, {y}, {z})")
-                return float(np.clip(h_scale * c_val, h_min, h_max))
+                h_val = float(np.clip(h_scale * c_val, h_min, h_max))
+                if ref_tree is not None:
+                    d_ref = float(ref_tree.query((x, y, z), k=1)[0])
+                    if d_ref < ref_width:
+                        s = d_ref / ref_width
+                        blend = 0.5 * (1.0 - math.cos(math.pi * s))
+                        h_bdy = ref_h_tgt + (h_val - ref_h_tgt) * blend
+                        if h_bdy < h_val:
+                            h_val = h_bdy
+                return float(max(eff_h_min, min(h_val, float(h_max))))
 
             gmsh.model.mesh.setSizeCallback(_size_callback)
             gmsh.model.mesh.generate(gdim)
@@ -240,6 +330,7 @@ def create_adapted_rectangle_2d(
     h_max: float = 1.0,
     comm: MPI.Comm = MPI.COMM_WORLD,
     mesh_order: int = 1,
+    boundary_refinement: BoundaryRefinementSpec | None = None,
 ) -> MeshBundle:
     """Create a 2D adapted rectangular triangular mesh.
 
@@ -278,6 +369,7 @@ def create_adapted_rectangle_2d(
         comm=comm,
         model_name="adapted_rectangle_2d",
         mesh_order=mesh_order,
+        boundary_refinement=boundary_refinement,
     )
 
 
@@ -290,6 +382,7 @@ def create_adapted_disk_2d(
     h_max: float = 1.0,
     comm: MPI.Comm = MPI.COMM_WORLD,
     mesh_order: int = 1,
+    boundary_refinement: BoundaryRefinementSpec | None = None,
 ) -> MeshBundle:
     """Create a 2D adapted disk triangular mesh (boundary facet tag = 1)."""
 
@@ -310,6 +403,7 @@ def create_adapted_disk_2d(
         comm=comm,
         model_name="adapted_disk_2d",
         mesh_order=mesh_order,
+        boundary_refinement=boundary_refinement,
     )
 
 
@@ -322,6 +416,7 @@ def create_adapted_box_3d(
     h_max: float = 1.0,
     comm: MPI.Comm = MPI.COMM_WORLD,
     mesh_order: int = 1,
+    boundary_refinement: BoundaryRefinementSpec | None = None,
 ) -> MeshBundle:
     """Create a 3D adapted box tetrahedral mesh (boundary tags 1..6 for -x/+x/-y/+y/-z/+z)."""
 
@@ -357,6 +452,7 @@ def create_adapted_box_3d(
         comm=comm,
         model_name="adapted_box_3d",
         mesh_order=mesh_order,
+        boundary_refinement=boundary_refinement,
     )
 
 
@@ -369,6 +465,7 @@ def create_adapted_ball_3d(
     h_max: float = 1.0,
     comm: MPI.Comm = MPI.COMM_WORLD,
     mesh_order: int = 1,
+    boundary_refinement: BoundaryRefinementSpec | None = None,
 ) -> MeshBundle:
     """Create a 3D adapted sphere tetrahedral mesh (boundary facet tag = 1)."""
 
@@ -389,6 +486,223 @@ def create_adapted_ball_3d(
         comm=comm,
         model_name="adapted_ball_3d",
         mesh_order=mesh_order,
+        boundary_refinement=boundary_refinement,
+    )
+
+
+def _build_piecewise_1d_axis(
+    lo: float,
+    hi: float,
+    breakpoints: list[float],
+    n_total: int,
+) -> np.ndarray:
+    """Build a 1D coordinate array on ``[lo, hi]`` with ``~n_total`` intervals hitting all breakpoints exactly."""
+    span = float(hi) - float(lo)
+    tol = 1e-10 * max(span, 1.0)
+    raw = sorted([float(lo), float(hi)] + [float(b) for b in breakpoints if lo + tol < b < hi - tol])
+    knots = [raw[0]]
+    for v in raw[1:]:
+        if v - knots[-1] > tol:
+            knots.append(v)
+    knots[0] = float(lo)
+    knots[-1] = float(hi)
+
+    n_segs = len(knots) - 1
+    seg_lens = np.diff(knots)
+    target_h = span / float(max(n_segs, int(n_total)))
+    seg_counts = [max(1, int(round(float(sl) / target_h))) for sl in seg_lens]
+
+    parts: list[np.ndarray] = []
+    for k in range(n_segs):
+        seg = np.linspace(knots[k], knots[k + 1], seg_counts[k] + 1, dtype=np.float64)
+        parts.append(seg if k == 0 else seg[1:])
+    return np.concatenate(parts)
+
+
+def create_box_with_active_top_3d(
+    x_bounds: tuple[float, float] = (-2.0, 2.0),
+    y_bounds: tuple[float, float] = (-2.0, 2.0),
+    z_bounds: tuple[float, float] = (-1.0, 0.0),
+    gamma_x: tuple[float, float] = (-1.2, 1.2),
+    gamma_y: tuple[float, float] = (-1.2, 1.2),
+    *,
+    receiver_x: tuple[float, float] | None = None,
+    receiver_y: tuple[float, float] | None = None,
+    cell_type: str = "hex",
+    n: tuple[int, int, int] = (24, 24, 10),
+    c_func: Callable[[np.ndarray], np.ndarray] | float = 1.0,
+    h_scale: float = 0.2,
+    h_min: float = 5e-3,
+    h_max: float = 1.0,
+    comm: MPI.Comm = MPI.COMM_WORLD,
+    mesh_order: int = 1,
+    boundary_refinement: BoundaryRefinementSpec | None = None,
+) -> MeshBundle:
+    """Create a 3D box mesh with an exact tagged active rectangular patch ``Gamma`` on ``z = z_bounds[1]``.
+
+    Boundary facet tags (matching ``create_adapted_rectangle_with_active_top_2d``):
+        1: active top patch ``[gamma_x[0], gamma_x[1]] x [gamma_y[0], gamma_y[1]] x {z_top}``
+        2: remaining inactive boundary ``dOmega \\ R`` (or ``dOmega \\ Gamma`` if no extended receiver patch)
+        3: optional extended receiver aperture ``R \\ Gamma`` on ``z = z_top`` when ``receiver_x`` / ``receiver_y`` is given
+
+    Supports both ``cell_type="hex"`` (fast structured hexahedral mesh for Q2/Q3 GLL SEM, snapping grid
+    planes exactly to ``gamma_x/y`` and ``receiver_x/y``) and ``cell_type="tet"`` (Gmsh adaptive tetrahedral mesh).
+    """
+    x0, x1 = float(x_bounds[0]), float(x_bounds[1])
+    y0, y1 = float(y_bounds[0]), float(y_bounds[1])
+    z0, z1 = float(z_bounds[0]), float(z_bounds[1])
+    gx0, gx1 = float(gamma_x[0]), float(gamma_x[1])
+    gy0, gy1 = float(gamma_y[0]), float(gamma_y[1])
+
+    if x1 <= x0 or y1 <= y0 or z1 <= z0:
+        raise ValueError(f"Invalid box bounds: x={x_bounds}, y={y_bounds}, z={z_bounds}.")
+    if not (x0 - 1e-12 <= gx0 < gx1 <= x1 + 1e-12):
+        raise ValueError(f"gamma_x={gamma_x} must lie inside x_bounds={x_bounds}.")
+    if not (y0 - 1e-12 <= gy0 < gy1 <= y1 + 1e-12):
+        raise ValueError(f"gamma_y={gamma_y} must lie inside y_bounds={y_bounds}.")
+
+    has_ext = (receiver_x is not None) or (receiver_y is not None)
+    rx0, rx1 = (float(receiver_x[0]), float(receiver_x[1])) if receiver_x is not None else (gx0, gx1)
+    ry0, ry1 = (float(receiver_y[0]), float(receiver_y[1])) if receiver_y is not None else (gy0, gy1)
+    if has_ext:
+        if not (x0 - 1e-12 <= rx0 <= gx0 + 1e-12 and gx1 - 1e-12 <= rx1 <= x1 + 1e-12):
+            raise ValueError(f"receiver_x={(rx0, rx1)} must contain gamma_x={gamma_x} within x_bounds={x_bounds}.")
+        if not (y0 - 1e-12 <= ry0 <= gy0 + 1e-12 and gy1 - 1e-12 <= ry1 <= y1 + 1e-12):
+            raise ValueError(f"receiver_y={(ry0, ry1)} must contain gamma_y={gamma_y} within y_bounds={y_bounds}.")
+
+    ct_norm = str(cell_type).strip().lower()
+    if ct_norm in {"hex", "hexahedron", "tensor_product"}:
+        nx_req, ny_req, nz_req = int(n[0]), int(n[1]), int(n[2])
+        xs = _build_piecewise_1d_axis(x0, x1, [rx0, gx0, gx1, rx1], nx_req)
+        ys = _build_piecewise_1d_axis(y0, y1, [ry0, gy0, gy1, ry1], ny_req)
+        zs = np.linspace(z0, z1, max(2, nz_req) + 1, dtype=np.float64)
+
+        nx, ny, nz = xs.size - 1, ys.size - 1, zs.size - 1
+        # Build structured hexahedral mesh with exact plane alignment
+        XX, YY, ZZ = np.meshgrid(xs, ys, zs, indexing="ij")
+        coords = np.column_stack([XX.ravel(), YY.ravel(), ZZ.ravel()])
+
+        stride_x = (ny + 1) * (nz + 1)
+        stride_y = nz + 1
+        ix = np.arange(nx, dtype=np.int64)[:, None, None]
+        iy = np.arange(ny, dtype=np.int64)[None, :, None]
+        iz = np.arange(nz, dtype=np.int64)[None, None, :]
+        base = ix * stride_x + iy * stride_y + iz
+        # DOLFINx hexahedron vertex ordering: (0,0,0),(1,0,0),(0,1,0),(1,1,0),(0,0,1),(1,0,1),(0,1,1),(1,1,1)
+        c0 = base
+        c1 = base + stride_x
+        c2 = base + stride_y
+        c3 = base + stride_x + stride_y
+        c4 = base + 1
+        c5 = base + stride_x + 1
+        c6 = base + stride_y + 1
+        c7 = base + stride_x + stride_y + 1
+        cells = np.column_stack(
+            [c0.ravel(), c1.ravel(), c2.ravel(), c3.ravel(), c4.ravel(), c5.ravel(), c6.ravel(), c7.ravel()]
+        )
+
+        coord_el = basix.ufl.element("Lagrange", "hexahedron", 1, shape=(3,))
+        ufl_dom = ufl.Mesh(coord_el)
+        try:
+            domain = dmesh.create_mesh(comm, cells, ufl_dom, coords)
+        except TypeError:  # pragma: no cover - DOLFINx <=0.9 fallback
+            domain = dmesh.create_mesh(comm, cells, coords, ufl_dom)
+
+        domain.topology.create_connectivity(2, 3)
+        domain.topology.create_connectivity(2, 0)
+        ext_facets = np.sort(dmesh.exterior_facet_indices(domain.topology)).astype(np.int32)
+        f_mids = dmesh.compute_midpoints(domain, 2, ext_facets)
+
+        tol = 1e-9 * max(x1 - x0, y1 - y0, z1 - z0, 1.0)
+        on_top = np.abs(f_mids[:, 2] - z1) < tol
+        in_gamma = (
+            on_top
+            & (f_mids[:, 0] > gx0 - tol)
+            & (f_mids[:, 0] < gx1 + tol)
+            & (f_mids[:, 1] > gy0 - tol)
+            & (f_mids[:, 1] < gy1 + tol)
+        )
+        tags = np.full(ext_facets.size, 2, dtype=np.int32)
+        if has_ext:
+            in_rec = (
+                on_top
+                & (f_mids[:, 0] > rx0 - tol)
+                & (f_mids[:, 0] < rx1 + tol)
+                & (f_mids[:, 1] > ry0 - tol)
+                & (f_mids[:, 1] < ry1 + tol)
+            )
+            tags[in_rec & (~in_gamma)] = 3
+        tags[in_gamma] = 1
+
+        facet_tags = dmesh.meshtags(domain, 2, ext_facets, tags)
+        return MeshBundle(mesh=domain, cell_tags=None, facet_tags=facet_tags)
+
+    if ct_norm not in {"tet", "tetrahedron", "simplex"}:
+        raise ValueError(f"Unsupported cell_type {cell_type!r}; expected 'hex' or 'tet'.")
+
+    tol = 1e-7 * max(x1 - x0, y1 - y0, z1 - z0, 1.0)
+
+    def _geom(gmsh: Any) -> None:
+        occ = gmsh.model.occ
+        box = occ.addBox(x0, y0, z0, x1 - x0, y1 - y0, z1 - z0)
+        tools: list[tuple[int, int]] = []
+        rect_g = occ.addRectangle(gx0, gy0, z1, gx1 - gx0, gy1 - gy0)
+        tools.append((2, rect_g))
+        if has_ext and (
+            abs(rx0 - gx0) > tol or abs(rx1 - gx1) > tol or abs(ry0 - gy0) > tol or abs(ry1 - gy1) > tol
+        ):
+            rect_r = occ.addRectangle(rx0, ry0, z1, rx1 - rx0, ry1 - ry0)
+            tools.append((2, rect_r))
+        out_dt, _ = occ.fragment([(3, box)], tools)
+        occ.synchronize()
+
+        vols = [tag for dim, tag in out_dt if dim == 3]
+        gmsh.model.addPhysicalGroup(3, vols, tag=1, name="domain")
+
+        active_surfs: list[int] = []
+        ext_rec_surfs: list[int] = []
+        inactive_surfs: list[int] = []
+        for dim, tag in gmsh.model.getBoundary([(3, v) for v in vols], oriented=False):
+            if dim != 2:
+                continue
+            b_x0, b_y0, b_z0, b_x1, b_y1, b_z1 = occ.getBoundingBox(dim, tag)
+            on_top = abs(b_z0 - z1) < tol and abs(b_z1 - z1) < tol
+            if (
+                on_top
+                and (b_x0 >= gx0 - tol)
+                and (b_x1 <= gx1 + tol)
+                and (b_y0 >= gy0 - tol)
+                and (b_y1 <= gy1 + tol)
+            ):
+                active_surfs.append(tag)
+            elif (
+                has_ext
+                and on_top
+                and (b_x0 >= rx0 - tol)
+                and (b_x1 <= rx1 + tol)
+                and (b_y0 >= ry0 - tol)
+                and (b_y1 <= ry1 + tol)
+            ):
+                ext_rec_surfs.append(tag)
+            else:
+                inactive_surfs.append(tag)
+
+        gmsh.model.addPhysicalGroup(2, active_surfs, tag=1, name="active_top")
+        gmsh.model.addPhysicalGroup(2, inactive_surfs, tag=2, name="inactive_boundary")
+        if ext_rec_surfs:
+            gmsh.model.addPhysicalGroup(2, ext_rec_surfs, tag=3, name="extended_receiver_top")
+
+    return create_adapted_gmsh_mesh(
+        geometry_fn=_geom,
+        c_func=c_func,
+        gdim=3,
+        h_scale=h_scale,
+        h_min=h_min,
+        h_max=h_max,
+        comm=comm,
+        model_name="adapted_box_active_top_3d",
+        mesh_order=mesh_order,
+        boundary_refinement=boundary_refinement,
     )
 
 
@@ -406,23 +720,47 @@ def _geometry_cmap(domain: dmesh.Mesh) -> Any:
     return domain.geometry.cmap
 
 
-def compute_cell_sizes(domain: dmesh.Mesh) -> np.ndarray:
-    """Compute dimension-agnostic local cell size ``h_K`` (inscribed diameter for simplices).
+def _cell_num_corners(cell_name: str, tdim: int) -> int:
+    if cell_name == "quadrilateral":
+        return 4
+    if cell_name == "hexahedron":
+        return 8
+    return tdim + 1
 
-    For higher-order curved meshes (``mesh_order > 1``), uses the corner-vertex
-    simplex chord formed by the first ``tdim + 1`` geometry nodes of each cell.
+
+def compute_cell_sizes(domain: dmesh.Mesh) -> np.ndarray:
+    """Compute dimension-agnostic local cell size ``h_K`` (inscribed diameter for simplices/quads/hexes).
+
+    For higher-order curved meshes (``mesh_order > 1``), uses the corner vertices of each cell.
 
     - 1D interval: exact edge length ``|v1 - v0|``
-    - 2D triangle: inscribed diameter ``2 * r_in = 4 * Area / Perimeter``
-    - 3D tetrahedron: inscribed diameter ``2 * r_in = 6 * Volume / SurfaceArea``
+    - 2D triangle / quad: ``4 * Area / Perimeter`` (equals ``h`` for a square)
+    - 3D tetrahedron / hex: ``6 * Volume / SurfaceArea`` (equals ``h`` for a cube)
     """
     tdim = domain.topology.dim
+    cell_name = domain.topology.cell_name()
     n_cells = domain.topology.index_map(tdim).size_local
-    corner_dofs = _geometry_dofmap(domain)[:n_cells, : tdim + 1]
-    coords = domain.geometry.x[corner_dofs]  # (n_cells, tdim + 1, 3)
+    n_corners = _cell_num_corners(cell_name, tdim)
+    corner_dofs = _geometry_dofmap(domain)[:n_cells, :n_corners]
+    coords = domain.geometry.x[corner_dofs]  # (n_cells, n_corners, 3)
 
     if tdim == 1:
         return np.linalg.norm(coords[:, 1, :] - coords[:, 0, :], axis=1)
+
+    if cell_name == "quadrilateral":
+        # DOLFINx quad vertex ordering: (0,0), (1,0), (0,1), (1,1)
+        v0, v1, v2, v3 = coords[:, 0, :], coords[:, 1, :], coords[:, 2, :], coords[:, 3, :]
+        area = 0.5 * (
+            np.linalg.norm(np.cross(v1 - v0, v3 - v0), axis=1)
+            + np.linalg.norm(np.cross(v3 - v0, v2 - v0), axis=1)
+        )
+        perim = (
+            np.linalg.norm(v1 - v0, axis=1)
+            + np.linalg.norm(v3 - v1, axis=1)
+            + np.linalg.norm(v2 - v3, axis=1)
+            + np.linalg.norm(v0 - v2, axis=1)
+        )
+        return 4.0 * area / np.maximum(perim, 1e-15)
 
     if tdim == 2:
         v0, v1, v2 = coords[:, 0, :], coords[:, 1, :], coords[:, 2, :]
@@ -436,6 +774,41 @@ def compute_cell_sizes(domain: dmesh.Mesh) -> np.ndarray:
             + np.linalg.norm(e12, axis=1)
         )
         return 4.0 * area / np.maximum(perim, 1e-15)
+
+    if cell_name == "hexahedron":
+        # DOLFINx hex vertex ordering: (0,0,0),(1,0,0),(0,1,0),(1,1,0),(0,0,1),(1,0,1),(0,1,1),(1,1,1)
+        # Decompose into 6 tetrahedra along main diagonal (0 -> 7) for general convex/trilinear hexes
+        tet_idx = (
+            (0, 1, 3, 7),
+            (0, 3, 2, 7),
+            (0, 2, 6, 7),
+            (0, 6, 4, 7),
+            (0, 4, 5, 7),
+            (0, 5, 1, 7),
+        )
+        vol = np.zeros(n_cells, dtype=np.float64)
+        for i0, i1, i2, i3 in tet_idx:
+            a = coords[:, i1, :] - coords[:, i0, :]
+            b = coords[:, i2, :] - coords[:, i0, :]
+            c = coords[:, i3, :] - coords[:, i0, :]
+            vol += np.abs(np.einsum("ij,ij->i", a, np.cross(b, c))) / 6.0
+
+        faces = (
+            (0, 1, 3, 2),
+            (4, 5, 7, 6),
+            (0, 1, 5, 4),
+            (2, 3, 7, 6),
+            (0, 2, 6, 4),
+            (1, 3, 7, 5),
+        )
+        surf = np.zeros(n_cells, dtype=np.float64)
+        for f0, f1, f2, f3 in faces:
+            p0, p1, p2, p3 = coords[:, f0, :], coords[:, f1, :], coords[:, f2, :], coords[:, f3, :]
+            surf += 0.5 * (
+                np.linalg.norm(np.cross(p1 - p0, p2 - p0), axis=1)
+                + np.linalg.norm(np.cross(p2 - p0, p3 - p0), axis=1)
+            )
+        return 6.0 * vol / np.maximum(surf, 1e-15)
 
     if tdim == 3:
         v0, v1, v2, v3 = coords[:, 0, :], coords[:, 1, :], coords[:, 2, :], coords[:, 3, :]
@@ -456,13 +829,14 @@ def compute_cell_sizes(domain: dmesh.Mesh) -> np.ndarray:
 def compute_cell_midpoints(domain: dmesh.Mesh) -> np.ndarray:
     """Compute cell midpoints as an array of shape ``(3, n_cells)``.
 
-    Uses the corner vertices ``coords[:, :tdim + 1, :]`` so curved higher-order
-    cells yield the corner-simplex centroid.
+    Uses the corner vertices of each cell (simplices, quadrilaterals, or hexahedra).
     """
     tdim = domain.topology.dim
+    cell_name = domain.topology.cell_name()
     n_cells = domain.topology.index_map(tdim).size_local
-    corner_dofs = _geometry_dofmap(domain)[:n_cells, : tdim + 1]
-    coords = domain.geometry.x[corner_dofs]  # (n_cells, tdim + 1, 3)
+    n_corners = _cell_num_corners(cell_name, tdim)
+    corner_dofs = _geometry_dofmap(domain)[:n_cells, :n_corners]
+    coords = domain.geometry.x[corner_dofs]  # (n_cells, n_corners, 3)
     midpoints = np.mean(coords, axis=1)  # (n_cells, 3)
     return np.ascontiguousarray(midpoints.T, dtype=np.float64)
 

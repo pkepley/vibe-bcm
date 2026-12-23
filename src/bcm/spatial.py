@@ -18,7 +18,12 @@ import ufl
 
 from wave_solver.meshing import _geometry_cmap, _geometry_dofmap
 from wave_solver.sources import create_lagrange_space
-from bcm.boundary_basis import DiscreteReceiverArray, GeometricBoundaryBasis
+from bcm.boundary_basis import (
+    DiscreteReceiverArray,
+    DiscreteReceiverGrid2D,
+    GeometricBoundaryBasis,
+    GeometricSurfaceBasis,
+)
 
 
 def _petsc_mat_to_csr(mat: Any) -> sp.csr_matrix:
@@ -113,6 +118,26 @@ def _assemble_native_coupling_and_gram(
     return C_csr, G_x
 
 
+def _assemble_native_stiffness(
+    submesh: dmesh.Mesh,
+    V_sub: fem.FunctionSpace,
+    quadrature_degree: int | None = None,
+) -> sp.csc_matrix:
+    """Assemble exact tangential ``H^1(Gamma)`` stiffness matrix ``K_x`` on the boundary submesh."""
+    quad_meta = {"quadrature_degree": int(quadrature_degree)} if quadrature_degree is not None else None
+    dx_sub = ufl.Measure("dx", domain=submesh, metadata=quad_meta)
+    u_s = ufl.TrialFunction(V_sub)
+    v_s = ufl.TestFunction(V_sub)
+    Kx_form = fem.form(ufl.inner(ufl.grad(u_s), ufl.grad(v_s)) * dx_sub)
+    Kx_petsc = fem_petsc.assemble_matrix(Kx_form)
+    Kx_petsc.assemble()
+    try:
+        Kx_csr = _petsc_mat_to_csr(Kx_petsc)
+    finally:
+        Kx_petsc.destroy()
+    return (0.5 * (Kx_csr + Kx_csr.T)).tocsc()
+
+
 def _assemble_native_harmonic_vectors(
     domain: dmesh.Mesh,
     entity_map: Any,
@@ -134,10 +159,11 @@ def _assemble_native_harmonic_vectors(
     x_dom = ufl.SpatialCoordinate(domain)
     phi_k = ufl.TestFunction(V_sub)
     n_xs = int(V_sub.dofmap.index_map.size_local * V_sub.dofmap.index_map_bs)
+    gdim = int(domain.geometry.dim)
 
-    b_x_coords = np.empty((2, n_xs), dtype=np.float64)
-    d_normal = np.empty((2, n_xs), dtype=np.float64)
-    for m in range(2):
+    b_x_coords = np.empty((gdim, n_xs), dtype=np.float64)
+    d_normal = np.empty((gdim, n_xs), dtype=np.float64)
+    for m in range(gdim):
         b_vec = fem.assemble_vector(fem.form(x_dom[m] * phi_k * ds_gamma, entity_maps=[entity_map]))
         b_x_coords[m, :] = np.asarray(b_vec.array[:n_xs], dtype=np.float64)
         d_vec = fem.assemble_vector(fem.form(n_out[m] * phi_k * ds_gamma, entity_maps=[entity_map]))
@@ -152,17 +178,18 @@ def assemble_normal_flux_operator(
     facet_tags: dmesh.MeshTags | None = None,
     receiver_tags: int | Sequence[int] | None = None,
     marker: Callable[[np.ndarray], np.ndarray] | None = None,
-    receivers: DiscreteReceiverArray | None = None,
+    receivers: DiscreteReceiverArray | DiscreteReceiverGrid2D | None = None,
     outward_normals: np.ndarray | None = None,
     quadrature_degree: int | None = None,
 ) -> sp.csr_matrix:
-    """Assemble sparse ``(2, N_fem)`` operator ``W_dnu`` such that ``(W_dnu @ u)[k] = int_R u * nu_out_k dS_e``.
+    """Assemble sparse ``(gdim, N_fem)`` operator ``W_dnu`` such that ``(W_dnu @ u)[k] = int_R u * nu_out_k dS_e``.
 
     When ``receivers`` is None, integrates ``ufl.FacetNormal(domain)[k] * v * ds(R)`` directly
     on the curved boundary facets of ``domain`` (exact, zero projection error). When ``receivers``
     is provided, builds the discrete-receiver quadrature operator ``(w_R * nu_out[:, k]) @ E_R``.
     """
     n_fem = int(V_fem.dofmap.index_map.size_local * V_fem.dofmap.index_map_bs)
+    gdim = int(domain.geometry.dim)
 
     if receivers is not None:
         E_R, _ = assemble_receiver_eval_matrix(
@@ -174,11 +201,11 @@ def assemble_normal_flux_operator(
             marker=marker,
         )
         nu = (
-            np.asarray(outward_normals, dtype=np.float64).reshape(receivers.n_receivers, 2)
+            np.asarray(outward_normals, dtype=np.float64).reshape(receivers.n_receivers, gdim)
             if outward_normals is not None
-            else receivers.outward_normals
+            else np.asarray(receivers.outward_normals, dtype=np.float64).reshape(receivers.n_receivers, gdim)
         )
-        rows_w = np.vstack([receivers.weights * nu[:, 0], receivers.weights * nu[:, 1]])  # (2, N_xr)
+        rows_w = np.vstack([receivers.weights * nu[:, k] for k in range(gdim)])  # (gdim, N_xr)
         return (sp.csr_matrix(rows_w) @ E_R).tocsr()
 
     active_facets = _select_active_facets(domain, facet_tags, receiver_tags, marker)
@@ -194,15 +221,15 @@ def assemble_normal_flux_operator(
     n_out = ufl.FacetNormal(domain)
     v = ufl.TestFunction(V_fem)
 
-    W_dense = np.empty((2, n_fem), dtype=np.float64)
-    for k in range(2):
+    W_dense = np.empty((gdim, n_fem), dtype=np.float64)
+    for k in range(gdim):
         vec = fem.assemble_vector(fem.form(n_out[k] * v * ds_R))
         W_dense[k, :] = np.asarray(vec.array[:n_fem], dtype=np.float64)
     return sp.csr_matrix(W_dense, dtype=np.float64)
 
 
 def _project_to_ref_simplex(xi: np.ndarray, tdim: int) -> np.ndarray:
-    """Euclidean projection onto the reference simplex (interval [0,1] or standard 2-simplex)."""
+    """Euclidean projection onto the reference simplex (interval, 2-simplex, or 3-simplex)."""
     if tdim == 1:
         return np.array([float(np.clip(xi[0], 0.0, 1.0))], dtype=np.float64)
     if tdim == 2:
@@ -217,22 +244,61 @@ def _project_to_ref_simplex(xi: np.ndarray, tdim: int) -> np.ndarray:
         candidates = (c1, c2, c3)
         best = min(candidates, key=lambda c: (c[0] - x0) ** 2 + (c[1] - x1) ** 2)
         return best
-    raise ValueError(f"Unsupported boundary cell topological dimension {tdim}")
+    if tdim == 3:
+        x = np.asarray(xi[:3], dtype=np.float64)
+        if np.all(x >= 0.0) and float(np.sum(x)) <= 1.0:
+            return x.copy()
+        # First clip negative coordinates; if sum <= 1 we hit a coordinate face/edge/origin
+        xp = np.maximum(x, 0.0)
+        if float(np.sum(xp)) <= 1.0:
+            return xp
+        # Otherwise project onto the probability simplex {v >= 0, sum(v) = 1} (Duchi et al. 2008)
+        u = np.sort(x)[::-1]
+        cssv = np.cumsum(u) - 1.0
+        ind = np.arange(1, 4, dtype=np.float64)
+        cond = u - cssv / ind > 0.0
+        rho = int(np.flatnonzero(cond)[-1])
+        theta = cssv[rho] / float(rho + 1)
+        return np.maximum(x - theta, 0.0)
+    raise ValueError(f"Unsupported reference simplex dimension {tdim}")
 
 
-def _initial_linear_simplex_guess(pt: np.ndarray, corners: np.ndarray, tdim: int) -> np.ndarray:
-    """Least-squares projection of ``pt`` onto the affine simplex spanned by ``corners``."""
+def _project_to_ref_cell(xi: np.ndarray, cell_name: str) -> np.ndarray:
+    """Euclidean projection onto a reference simplex or tensor-product cell (quad/hex)."""
+    if cell_name == "quadrilateral":
+        return np.clip(np.asarray(xi[:2], dtype=np.float64), 0.0, 1.0)
+    if cell_name == "hexahedron":
+        return np.clip(np.asarray(xi[:3], dtype=np.float64), 0.0, 1.0)
+    if cell_name == "interval":
+        return _project_to_ref_simplex(xi, 1)
+    if cell_name == "triangle":
+        return _project_to_ref_simplex(xi, 2)
+    if cell_name == "tetrahedron":
+        return _project_to_ref_simplex(xi, 3)
+    raise ValueError(f"Unsupported reference cell {cell_name!r}.")
+
+
+def _initial_linear_simplex_guess(
+    pt: np.ndarray,
+    corners: np.ndarray,
+    tdim: int,
+    cell_name: str | None = None,
+) -> np.ndarray:
+    """Least-squares projection of ``pt`` onto the affine cell spanned by ``corners``."""
     v0 = corners[0]
+    cname = cell_name if cell_name is not None else ("interval" if tdim == 1 else "triangle")
     if tdim == 1:
         edge = corners[1] - v0
         denom = float(np.dot(edge, edge))
         t = float(np.dot(pt - v0, edge)) / denom if denom > 1e-30 else 0.5
-        return _project_to_ref_simplex(np.array([t], dtype=np.float64), 1)
+        return _project_to_ref_cell(np.array([t], dtype=np.float64), cname)
     if tdim == 2:
+        # For both DOLFINx triangle (v0,v1,v2) and quad (v0=(0,0), v1=(1,0), v2=(0,1), v3=(1,1)),
+        # the tangent vectors along xi_0 and xi_1 are (v1 - v0) and (v2 - v0).
         A = np.column_stack([corners[1] - v0, corners[2] - v0])  # (3, 2)
         ata = A.T @ A + 1e-30 * np.eye(2)
         xi = np.linalg.solve(ata, A.T @ (pt - v0))
-        return _project_to_ref_simplex(xi, 2)
+        return _project_to_ref_cell(xi, cname)
     raise ValueError(f"Unsupported boundary cell topological dimension {tdim}")
 
 
@@ -242,9 +308,12 @@ def _closest_point_on_curved_cell(
     geom_el: Any,
     tdim: int,
     max_iter: int = 10,
+    cell_name: str | None = None,
 ) -> tuple[np.ndarray, float]:
     """Solve ``min_{xi in K_ref} ||F_e(xi) - pt||_2`` on a curved isoparametric cell."""
-    xi = _initial_linear_simplex_guess(pt, cell_coords[: tdim + 1], tdim)
+    cname = cell_name if cell_name is not None else ("interval" if tdim == 1 else "triangle")
+    n_c = 4 if cname == "quadrilateral" else (tdim + 1)
+    xi = _initial_linear_simplex_guess(pt, cell_coords[:n_c], tdim, cell_name=cname)
     tab = geom_el.tabulate(1, xi.reshape(1, -1))
     F = tab[0, 0, :, 0] @ cell_coords
     r = F - pt
@@ -267,7 +336,7 @@ def _closest_point_on_curved_cell(
         step = 1.0
         improved = False
         for _bt in range(6):
-            xi_cand = _project_to_ref_simplex(xi + step * delta, tdim)
+            xi_cand = _project_to_ref_cell(xi + step * delta, cname)
             tab_cand = geom_el.tabulate(1, xi_cand.reshape(1, -1))
             F_cand = tab_cand[0, 0, :, 0] @ cell_coords
             r_cand = F_cand - pt
@@ -318,8 +387,10 @@ def build_coarse_to_fine_prolongation(
         basix.ElementFamily.P, coarse_mesh.basix_cell(), cmap_c.degree, cmap_c.variant
     )
 
-    # Build KD-tree on coarse cell corner-simplex centroids for fast candidate shortlisting
-    centroids = np.mean(x_geom_c[gdofs_c[:, : tdim + 1]], axis=1)
+    # Build KD-tree on coarse cell corner centroids for fast candidate shortlisting
+    c_cell_name = coarse_mesh.topology.cell_name()
+    n_c_corners = 4 if c_cell_name == "quadrilateral" else (tdim + 1)
+    centroids = np.mean(x_geom_c[gdofs_c[:, :n_c_corners]], axis=1)
     k_query = min(int(max_candidates), n_coarse_cells)
     tree = cKDTree(centroids)
 
@@ -345,7 +416,7 @@ def build_coarse_to_fine_prolongation(
         for cell_idx in cand_cells[a]:
             c_idx = int(cell_idx)
             xi_c, dist_c = _closest_point_on_curved_cell(
-                pt, x_geom_c[gdofs_c[c_idx]], geom_el_c, tdim
+                pt, x_geom_c[gdofs_c[c_idx]], geom_el_c, tdim, cell_name=c_cell_name
             )
             if dist_c < best_dist:
                 best_dist = dist_c
@@ -545,6 +616,10 @@ def _cell_sample_points(mesh: dmesh.Mesh, n_1d: int = 5) -> np.ndarray:
 
     if tdim == 1:
         ref_pts = np.linspace(0.0, 1.0, n_1d, dtype=np.float64).reshape(-1, 1)
+    elif mesh.topology.cell_name() == "quadrilateral":
+        g = np.linspace(0.0, 1.0, n_1d, dtype=np.float64)
+        G0, G1 = np.meshgrid(g, g, indexing="ij")
+        ref_pts = np.column_stack([G0.ravel(), G1.ravel()])
     elif tdim == 2:
         pts_list = []
         for i in range(n_1d):
@@ -578,6 +653,27 @@ def _build_dof_support_cells(V: fem.FunctionSpace) -> list[np.ndarray]:
     return [np.unique(np.asarray(cs, dtype=np.int32)) for cs in dof_cells]
 
 
+def _drop_open_boundary_endpoints(
+    control_mesh: dmesh.Mesh,
+    V_ctrl: fem.FunctionSpace,
+) -> np.ndarray | None:
+    """Return sorted interior DOF indices of ``V_ctrl`` dropping ``dGamma``, or ``None`` if closed."""
+    ctrl_tdim = control_mesh.topology.dim
+    ctrl_fdim = ctrl_tdim - 1
+    control_mesh.topology.create_connectivity(ctrl_fdim, ctrl_tdim)
+    bd_entities = dmesh.exterior_facet_indices(control_mesh.topology)
+    if bd_entities.size == 0:
+        return None
+    endpoint_dofs = np.unique(
+        fem.locate_dofs_topological(V_ctrl, ctrl_fdim, bd_entities)
+    ).astype(np.int64)
+    n_full = int(V_ctrl.dofmap.index_map.size_local * V_ctrl.dofmap.index_map_bs)
+    keep = np.setdiff1d(np.arange(n_full, dtype=np.int64), endpoint_dofs)
+    if keep.size == 0:
+        raise ValueError("Dropping partial-boundary endpoints left zero active H_0^1(Gamma) DOFs.")
+    return keep
+
+
 @dataclass
 class BoundaryControlSpace:
     """Spatial control basis on the active curved boundary ``Gamma subset dOmega``.
@@ -599,6 +695,8 @@ class BoundaryControlSpace:
     max_projection_distance: float = 0.0
     b_x_coords: np.ndarray | None = None
     d_normal: np.ndarray | None = None
+    active_ctrl_dofs: np.ndarray | None = None
+    K_x: sp.csc_matrix | None = None
     _ctrl_cell_samples: np.ndarray | None = None
     _ctrl_dof_cells: list[np.ndarray] | None = None
     _fine_cell_samples: np.ndarray | None = None
@@ -628,6 +726,7 @@ class BoundaryControlSpace:
         control_degree: int = 1,
         lagrange_variant: str = "auto",
         quadrature_degree: int | None = None,
+        zero_endpoints: bool = False,
     ) -> BoundaryControlSpace:
         """Construct ``V_Gamma`` directly on the codimension-1 curved boundary submesh of ``domain``."""
         active_facets = _select_active_facets(domain, facet_tags, gamma_tags, marker)
@@ -638,12 +737,28 @@ class BoundaryControlSpace:
         C, G_x = _assemble_native_coupling_and_gram(
             domain, V_fem, submesh, entity_map, active_facets, V_ctrl, quadrature_degree
         )
+        K_x = _assemble_native_stiffness(submesh, V_ctrl, quadrature_degree)
         b_x_coords, d_normal = _assemble_native_harmonic_vectors(
             domain, entity_map, active_facets, V_ctrl, quadrature_degree
         )
-        n_xs = C.shape[0]
-        b_x = np.asarray(G_x @ np.ones(n_xs, dtype=np.float64), dtype=np.float64)
-        dof_coords = np.asarray(V_ctrl.tabulate_dof_coordinates()[:n_xs], dtype=np.float64)
+        n_full = C.shape[0]
+        b_x = np.asarray(G_x @ np.ones(n_full, dtype=np.float64), dtype=np.float64)
+        dof_coords = np.asarray(V_ctrl.tabulate_dof_coordinates()[:n_full], dtype=np.float64)
+        ctrl_dof_cells = _build_dof_support_cells(V_ctrl)
+
+        active_ctrl_dofs: np.ndarray | None = None
+        if zero_endpoints:
+            keep = _drop_open_boundary_endpoints(submesh, V_ctrl)
+            if keep is not None:
+                active_ctrl_dofs = keep
+                C = C[keep, :].tocsr()
+                G_x = G_x[keep, :][:, keep].tocsc()
+                K_x = K_x[keep, :][:, keep].tocsc()
+                b_x = b_x[keep].copy()
+                dof_coords = dof_coords[keep].copy()
+                b_x_coords = b_x_coords[:, keep].copy()
+                d_normal = d_normal[:, keep].copy()
+                ctrl_dof_cells = [ctrl_dof_cells[int(j)] for j in keep]
 
         return cls(
             submesh=submesh,
@@ -657,8 +772,10 @@ class BoundaryControlSpace:
             max_projection_distance=0.0,
             b_x_coords=b_x_coords,
             d_normal=d_normal,
+            active_ctrl_dofs=active_ctrl_dofs,
+            K_x=K_x,
             _ctrl_cell_samples=_cell_sample_points(submesh),
-            _ctrl_dof_cells=_build_dof_support_cells(V_ctrl),
+            _ctrl_dof_cells=ctrl_dof_cells,
         )
 
     @classmethod
@@ -674,6 +791,7 @@ class BoundaryControlSpace:
         lagrange_variant: str = "auto",
         fine_trace_degree: int | None = None,
         quadrature_degree: int | None = None,
+        zero_endpoints: bool = False,
     ) -> BoundaryControlSpace:
         """Construct ``V_Gamma`` on an independent coarser boundary mesh projected onto ``Gamma_h``.
 
@@ -701,18 +819,20 @@ class BoundaryControlSpace:
         C = (P.T @ C_fine).tocsr()
         G_x_raw = (P.T @ G_x_fine @ P).tocsr()
         G_x = (0.5 * (G_x_raw + G_x_raw.T)).tocsc()
+        K_x = _assemble_native_stiffness(coarse_mesh, V_coarse, quadrature_degree)
         b_x_coords = np.ascontiguousarray((P.T @ b_x_coords_fine.T).T, dtype=np.float64)
         d_normal = np.ascontiguousarray((P.T @ d_normal_fine.T).T, dtype=np.float64)
 
-        n_xs = C.shape[0]
-        b_x = np.asarray(G_x @ np.ones(n_xs, dtype=np.float64), dtype=np.float64)
-        dof_coords = np.asarray(V_coarse.tabulate_dof_coordinates()[:n_xs], dtype=np.float64)
+        n_full = C.shape[0]
+        b_x = np.asarray(G_x @ np.ones(n_full, dtype=np.float64), dtype=np.float64)
+        dof_coords = np.asarray(V_coarse.tabulate_dof_coordinates()[:n_full], dtype=np.float64)
+        ctrl_dof_cells = _build_dof_support_cells(V_coarse)
 
         # Track both coarse support cells and fine cells touched by P[:, k] for strict support masking
         fine_dof_cells = _build_dof_support_cells(V_fine)
         P_csc = P.tocsc()
         ctrl_to_fine: list[np.ndarray] = []
-        for k in range(n_xs):
+        for k in range(n_full):
             start, end = P_csc.indptr[k], P_csc.indptr[k + 1]
             fine_dofs = P_csc.indices[start:end]
             fine_vals = P_csc.data[start:end]
@@ -721,6 +841,22 @@ class BoundaryControlSpace:
                 ctrl_to_fine.append(np.unique(np.concatenate(touched)))
             else:
                 ctrl_to_fine.append(np.empty(0, dtype=np.int32))
+
+        active_ctrl_dofs: np.ndarray | None = None
+        if zero_endpoints:
+            keep = _drop_open_boundary_endpoints(coarse_mesh, V_coarse)
+            if keep is not None:
+                active_ctrl_dofs = keep
+                P = P[:, keep].tocsr()
+                C = C[keep, :].tocsr()
+                G_x = G_x[keep, :][:, keep].tocsc()
+                K_x = K_x[keep, :][:, keep].tocsc()
+                b_x = b_x[keep].copy()
+                dof_coords = dof_coords[keep].copy()
+                b_x_coords = b_x_coords[:, keep].copy()
+                d_normal = d_normal[:, keep].copy()
+                ctrl_dof_cells = [ctrl_dof_cells[int(j)] for j in keep]
+                ctrl_to_fine = [ctrl_to_fine[int(j)] for j in keep]
 
         return cls(
             submesh=fine_submesh,
@@ -734,8 +870,10 @@ class BoundaryControlSpace:
             max_projection_distance=max_dist,
             b_x_coords=b_x_coords,
             d_normal=d_normal,
+            active_ctrl_dofs=active_ctrl_dofs,
+            K_x=K_x,
             _ctrl_cell_samples=_cell_sample_points(coarse_mesh),
-            _ctrl_dof_cells=_build_dof_support_cells(V_coarse),
+            _ctrl_dof_cells=ctrl_dof_cells,
             _fine_cell_samples=_cell_sample_points(fine_submesh),
             _ctrl_to_fine_cells=ctrl_to_fine,
         )
@@ -758,7 +896,8 @@ class BoundaryControlSpace:
         if isinstance(tau, fem.Function):
             if tau.function_space is not self.V_ctrl and tau.function_space.mesh is not self.control_mesh:
                 raise ValueError("fem.Function tau must be defined on control_space.control_mesh.")
-            dof_vals = np.asarray(tau.x.array[:n_xs], dtype=np.float64)
+            n_full_ctrl = self.V_ctrl.dofmap.index_map.size_local * self.V_ctrl.dofmap.index_map_bs
+            dof_vals = np.asarray(tau.x.array[:n_full_ctrl], dtype=np.float64)
             dofmap = self.V_ctrl.dofmap
             n_cells = self.control_mesh.topology.index_map(self.control_mesh.topology.dim).size_local
             cell_mins = np.empty(n_cells, dtype=np.float64)
@@ -810,6 +949,8 @@ class BoundaryControlSpace:
         if isinstance(tau, fem.Function):
             if tau.function_space is not self.V_ctrl and tau.function_space.mesh is not self.control_mesh:
                 raise ValueError("fem.Function tau must be defined on control_space.control_mesh.")
+            if self.active_ctrl_dofs is not None:
+                return np.asarray(tau.x.array[self.active_ctrl_dofs], dtype=np.float64).copy()
             return np.asarray(tau.x.array[:n_xs], dtype=np.float64).copy()
         if callable(tau):
             pts_3xN = np.ascontiguousarray(self.dof_coords[:n_xs].T, dtype=np.float64)
@@ -825,7 +966,11 @@ class BoundaryControlSpace:
         if arr.size != self.n_xs:
             raise ValueError(f"Expected {self.n_xs} boundary DOF values, got {arr.size}.")
         fn = fem.Function(self.V_ctrl)
-        fn.x.array[: self.n_xs] = arr
+        fn.x.array[:] = 0.0
+        if self.active_ctrl_dofs is not None:
+            fn.x.array[self.active_ctrl_dofs] = arr
+        else:
+            fn.x.array[: self.n_xs] = arr
         fn.x.scatter_forward()
         return fn
 
@@ -835,36 +980,218 @@ def _pull_back_to_parent_cell(
     cell_coords: np.ndarray,
     cmap_dom: Any,
     tdim_dom: int,
+    cell_name: str | None = None,
 ) -> np.ndarray:
-    """Pull physical points ``(M, 3)`` back to reference coordinates ``(M, tdim_dom)`` clamped to simplex."""
+    """Pull physical points ``(M, 3)`` back to reference coordinates ``(M, tdim_dom)`` clamped to cell."""
     xi = np.asarray(cmap_dom.pull_back(pts_3d, cell_coords), dtype=np.float64)
     if xi.ndim == 1:
         xi = xi.reshape(1, -1)
     out = np.empty((xi.shape[0], tdim_dom), dtype=np.float64)
-    for i in range(xi.shape[0]):
-        out[i] = _project_to_ref_simplex(xi[i, :tdim_dom], tdim_dom)
+    if cell_name is not None:
+        for i in range(xi.shape[0]):
+            out[i] = _project_to_ref_cell(xi[i, :tdim_dom], cell_name)
+    else:
+        for i in range(xi.shape[0]):
+            out[i] = _project_to_ref_simplex(xi[i, :tdim_dom], tdim_dom)
     return out
 
 
-def assemble_geometric_source_matrix(
+def _assemble_geometric_source_matrix_3d(
     domain: dmesh.Mesh,
     V_fem: fem.FunctionSpace,
-    geom_basis: GeometricBoundaryBasis,
+    geom_basis: GeometricSurfaceBasis,
     *,
     facet_tags: dmesh.MeshTags | None = None,
     gamma_tags: int | Sequence[int] | None = None,
     marker: Callable[[np.ndarray], np.ndarray] | None = None,
     quad_order: int = 6,
 ) -> sp.csr_matrix:
-    """Assemble ``C_src[j, p] = int_Gamma phi_j(x) varphi_p^data(x) dS`` on an arbitrary FEM mesh.
+    """Assemble 3D surface coupling ``C_src[j, p] = int_Gamma phi_j(x) varphi_p^data(x) dS``."""
+    active_facets = _select_active_facets(domain, facet_tags, gamma_tags, marker)
+    submesh, emap, _, _ = dmesh.create_submesh(domain, 2, active_facets)
+    n_sub = submesh.topology.index_map(2).size_local
+    mapped_facets = emap.sub_topology_to_topology(np.arange(n_sub, dtype=np.int32), inverse=False)
 
-    Integrates the fixed, mesh-independent ``geom_basis`` against the interior FEM space ``V_fem``
-    over the curved boundary facets of ``domain`` using 1D Gauss-Legendre quadrature (split at
-    any interior panel knots of ``geom_basis`` so piecewise-polynomial kinks are integrated cleanly).
-    """
+    domain.topology.create_connectivity(2, 3)
+    f2c = domain.topology.connectivity(2, 3)
+
+    dom_cell_name = domain.topology.cell_name()
+    sub_cell_name = submesh.topology.cell_name()
+
+    cmap_dom = _geometry_cmap(domain)
+    gdofs_dom = _geometry_dofmap(domain)
+    x_dom = domain.geometry.x
+
+    cmap_sub = _geometry_cmap(submesh)
+    gdofs_sub = _geometry_dofmap(submesh)[:n_sub]
+    x_sub = submesh.geometry.x
+    geom_el_sub = basix.create_element(
+        basix.ElementFamily.P, submesh.basix_cell(), cmap_sub.degree, cmap_sub.variant
+    )
+
+    basix_fem = V_fem.element.basix_element
+    dofmap_fem = V_fem.dofmap
+    n_fem = dofmap_fem.index_map.size_local * dofmap_fem.index_map_bs
+    n_xs = geom_basis.n_xs
+    npu, npv = geom_basis.n_panels_u, geom_basis.n_panels_v
+
+    is_quad_sub = sub_cell_name == "quadrilateral"
+    if is_quad_sub:
+        gp_1d, gw_1d = np.polynomial.legendre.leggauss(max(2, int(quad_order)))
+        s_1d = 0.5 * (gp_1d + 1.0)
+        w_1d = 0.5 * gw_1d
+    else:
+        q_pts_tri, q_wts_tri = basix.make_quadrature(submesh.basix_cell(), max(2, int(quad_order)))
+        q_pts_tri = np.asarray(q_pts_tri, dtype=np.float64)
+        q_wts_tri = np.asarray(q_wts_tri, dtype=np.float64)
+
+    rows: list[int] = []
+    cols: list[int] = []
+    vals: list[float] = []
+
+    for s_idx in range(n_sub):
+        parent_facet = int(mapped_facets[s_idx])
+        parent_cells = f2c.links(parent_facet)
+        if parent_cells.size == 0:
+            continue
+        parent_cell = int(parent_cells[0])
+
+        facet_coords = x_sub[gdofs_sub[s_idx]]
+        cell_coords = x_dom[gdofs_dom[parent_cell]]
+        cell_dofs = dofmap_fem.cell_dofs(parent_cell)
+
+        if is_quad_sub:
+            # Split reference quad [0, 1]^2 at any interior panel knot lines of geom_basis
+            # (for axis-aligned planar facets, maps cleanly along xi_0 and xi_1)
+            c_u, c_v, _ = geom_basis.surface.project_points(facet_coords[:4])
+            # Determine if facet edges align with u/v axes for exact knot splitting
+            du0, dv0 = float(c_u[1] - c_u[0]), float(c_v[1] - c_v[0])
+            du1, dv1 = float(c_u[2] - c_u[0]), float(c_v[2] - c_v[0])
+            breaks_0 = [0.0, 1.0]
+            breaks_1 = [0.0, 1.0]
+            if abs(dv0) < 1e-10 and abs(du1) < 1e-10 and abs(du0) > 1e-12 and abs(dv1) > 1e-12:
+                lo_u = int(np.floor(min(c_u[0], c_u[1]) * npu)) + 1
+                hi_u = int(np.ceil(max(c_u[0], c_u[1]) * npu)) - 1
+                for m_k in range(lo_u, hi_u + 1):
+                    s_k = (m_k / float(npu) - c_u[0]) / du0
+                    if 1e-7 < s_k < 1.0 - 1e-7:
+                        breaks_0.append(float(s_k))
+                lo_v = int(np.floor(min(c_v[0], c_v[2]) * npv)) + 1
+                hi_v = int(np.ceil(max(c_v[0], c_v[2]) * npv)) - 1
+                for m_k in range(lo_v, hi_v + 1):
+                    s_k = (m_k / float(npv) - c_v[0]) / dv1
+                    if 1e-7 < s_k < 1.0 - 1e-7:
+                        breaks_1.append(float(s_k))
+            elif abs(du0) < 1e-10 and abs(dv1) < 1e-10 and abs(dv0) > 1e-12 and abs(du1) > 1e-12:
+                lo_v = int(np.floor(min(c_v[0], c_v[1]) * npv)) + 1
+                hi_v = int(np.ceil(max(c_v[0], c_v[1]) * npv)) - 1
+                for m_k in range(lo_v, hi_v + 1):
+                    s_k = (m_k / float(npv) - c_v[0]) / dv0
+                    if 1e-7 < s_k < 1.0 - 1e-7:
+                        breaks_0.append(float(s_k))
+                lo_u = int(np.floor(min(c_u[0], c_u[2]) * npu)) + 1
+                hi_u = int(np.ceil(max(c_u[0], c_u[2]) * npu)) - 1
+                for m_k in range(lo_u, hi_u + 1):
+                    s_k = (m_k / float(npu) - c_u[0]) / du1
+                    if 1e-7 < s_k < 1.0 - 1e-7:
+                        breaks_1.append(float(s_k))
+            breaks_0.sort()
+            breaks_1.sort()
+
+            q0_list: list[np.ndarray] = []
+            w0_list: list[np.ndarray] = []
+            for a, b in zip(breaks_0[:-1], breaks_0[1:]):
+                if b - a > 1e-14:
+                    q0_list.append(a + (b - a) * s_1d)
+                    w0_list.append((b - a) * w_1d)
+            q1_list: list[np.ndarray] = []
+            w1_list: list[np.ndarray] = []
+            for a, b in zip(breaks_1[:-1], breaks_1[1:]):
+                if b - a > 1e-14:
+                    q1_list.append(a + (b - a) * s_1d)
+                    w1_list.append((b - a) * w_1d)
+            q0 = np.concatenate(q0_list)
+            w0 = np.concatenate(w0_list)
+            q1 = np.concatenate(q1_list)
+            w1 = np.concatenate(w1_list)
+            Q0, Q1 = np.meshgrid(q0, q1, indexing="ij")
+            q_pts = np.column_stack([Q0.ravel(), Q1.ravel()])
+            q_wts = np.outer(w0, w1).ravel()
+        else:
+            q_pts = q_pts_tri
+            q_wts = q_wts_tri
+
+        tab_f = geom_el_sub.tabulate(1, q_pts)
+        x_q = tab_f[0, :, :, 0] @ facet_coords  # (nq, 3)
+        dx_d0 = tab_f[1, :, :, 0] @ facet_coords
+        dx_d1 = tab_f[2, :, :, 0] @ facet_coords
+        jac = np.linalg.norm(np.cross(dx_d0, dx_d1), axis=1)
+        w_area = q_wts * jac
+
+        u_q, v_q, _ = geom_basis.surface.project_points(x_q)
+        Phi_ctrl = geom_basis.eval_basis(u_q, v_q)  # (nq, n_xs) sparse
+
+        xi_q = _pull_back_to_parent_cell(x_q, cell_coords, cmap_dom, 3, cell_name=dom_cell_name)
+        Phi_fem = basix_fem.tabulate(0, xi_q)[0, :, :, 0]
+
+        active_j = np.unique(Phi_ctrl.indices)
+        if active_j.size == 0:
+            continue
+        Phi_ctrl_act = Phi_ctrl[:, active_j].toarray()
+        loc_block = (Phi_ctrl_act.T * w_area[None, :]) @ Phi_fem
+
+        for i_loc, j_glob in enumerate(active_j):
+            for p_loc, p_glob in enumerate(cell_dofs):
+                p_int = int(p_glob)
+                if p_int < n_fem:
+                    val = float(loc_block[i_loc, p_loc])
+                    if abs(val) > 1e-18:
+                        rows.append(int(j_glob))
+                        cols.append(p_int)
+                        vals.append(val)
+
+    return sp.coo_matrix(
+        (
+            np.asarray(vals, dtype=np.float64),
+            (np.asarray(rows, dtype=np.int32), np.asarray(cols, dtype=np.int32)),
+        ),
+        shape=(n_xs, n_fem),
+        dtype=np.float64,
+    ).tocsr()
+
+
+def assemble_geometric_source_matrix(
+    domain: dmesh.Mesh,
+    V_fem: fem.FunctionSpace,
+    geom_basis: GeometricBoundaryBasis | GeometricSurfaceBasis,
+    *,
+    facet_tags: dmesh.MeshTags | None = None,
+    gamma_tags: int | Sequence[int] | None = None,
+    marker: Callable[[np.ndarray], np.ndarray] | None = None,
+    quad_order: int = 6,
+) -> sp.csr_matrix:
+    """Assemble ``C_src[j, p] = int_Gamma phi_j(x) varphi_p^data(x) dS`` on an arbitrary 2D or 3D FEM mesh."""
     tdim = domain.topology.dim
+    if tdim == 3:
+        if not isinstance(geom_basis, GeometricSurfaceBasis):
+            raise TypeError(
+                f"3D domains require GeometricSurfaceBasis, got {type(geom_basis).__name__}."
+            )
+        return _assemble_geometric_source_matrix_3d(
+            domain,
+            V_fem,
+            geom_basis,
+            facet_tags=facet_tags,
+            gamma_tags=gamma_tags,
+            marker=marker,
+            quad_order=quad_order,
+        )
     if tdim != 2:
-        raise ValueError(f"assemble_geometric_source_matrix currently supports 2D domains, got tdim={tdim}.")
+        raise ValueError(f"assemble_geometric_source_matrix supports 2D or 3D domains, got tdim={tdim}.")
+    if not isinstance(geom_basis, GeometricBoundaryBasis):
+        raise TypeError(
+            f"2D domains require GeometricBoundaryBasis, got {type(geom_basis).__name__}."
+        )
 
     active_facets = _select_active_facets(domain, facet_tags, gamma_tags, marker)
     submesh, emap, _, _ = dmesh.create_submesh(domain, 1, active_facets)
@@ -990,15 +1317,16 @@ def assemble_receiver_eval_matrix(
     marker: Callable[[np.ndarray], np.ndarray] | None = None,
     max_candidates: int = 12,
 ) -> tuple[sp.csr_matrix, float]:
-    """Build sparse point-evaluation matrix ``E[m, p] = varphi_p^data(x_{r,m})`` on curved boundaries.
+    """Build sparse point-evaluation matrix ``E[m, p] = varphi_p^data(x_{r,m})`` on 2D or 3D boundaries.
 
     Projects each receiver coordinate ``x_{r,m}`` onto its closest curved boundary facet of
     ``domain`` (handling ``O(h^{q+1})`` curved-boundary sagitta without point misses), pulls back
-    into the parent 2D cell, and tabulates ``V_fem`` so ``E @ u_owned`` evaluates ``u_h(x_{r,m})``.
+    into the parent cell, and tabulates ``V_fem`` so ``E @ u_owned`` evaluates ``u_h(x_{r,m})``.
     """
     tdim = domain.topology.dim
-    if tdim != 2:
-        raise ValueError(f"assemble_receiver_eval_matrix currently supports 2D domains, got tdim={tdim}.")
+    if tdim not in (2, 3):
+        raise ValueError(f"assemble_receiver_eval_matrix supports 2D or 3D domains, got tdim={tdim}.")
+    fdim = tdim - 1
 
     pts = np.asarray(receiver_coords, dtype=np.float64)
     if pts.ndim == 1:
@@ -1009,12 +1337,16 @@ def assemble_receiver_eval_matrix(
         pts_3d = np.ascontiguousarray(pts[:, :3], dtype=np.float64)
 
     active_facets = _select_active_facets(domain, facet_tags, gamma_tags, marker)
-    submesh, emap, _, _ = dmesh.create_submesh(domain, 1, active_facets)
-    n_sub = submesh.topology.index_map(1).size_local
+    submesh, emap, _, _ = dmesh.create_submesh(domain, fdim, active_facets)
+    n_sub = submesh.topology.index_map(fdim).size_local
     mapped_facets = emap.sub_topology_to_topology(np.arange(n_sub, dtype=np.int32), inverse=False)
 
-    domain.topology.create_connectivity(1, tdim)
-    f2c = domain.topology.connectivity(1, tdim)
+    domain.topology.create_connectivity(fdim, tdim)
+    f2c = domain.topology.connectivity(fdim, tdim)
+
+    dom_cell_name = domain.topology.cell_name()
+    sub_cell_name = submesh.topology.cell_name()
+    n_sub_corners = 4 if sub_cell_name == "quadrilateral" else (fdim + 1)
 
     cmap_dom = _geometry_cmap(domain)
     gdofs_dom = _geometry_dofmap(domain)
@@ -1027,7 +1359,7 @@ def assemble_receiver_eval_matrix(
         basix.ElementFamily.P, submesh.basix_cell(), cmap_sub.degree, cmap_sub.variant
     )
 
-    centroids = np.mean(x_sub[gdofs_sub[:, :2]], axis=1)
+    centroids = np.mean(x_sub[gdofs_sub[:, :n_sub_corners]], axis=1)
     k_query = min(int(max_candidates), n_sub)
     tree = cKDTree(centroids)
     _, cand_facets = tree.query(pts_3d, k=k_query)
@@ -1047,11 +1379,13 @@ def assemble_receiver_eval_matrix(
     for m in range(n_rec):
         pt = pts_3d[m]
         best_s = -1
-        best_xi_f = np.zeros(1, dtype=np.float64)
+        best_xi_f = np.zeros(fdim, dtype=np.float64)
         best_dist = float("inf")
         for f_sub in cand_facets[m]:
             s_i = int(f_sub)
-            xi_f, dist_f = _closest_point_on_curved_cell(pt, x_sub[gdofs_sub[s_i]], geom_el_sub, 1)
+            xi_f, dist_f = _closest_point_on_curved_cell(
+                pt, x_sub[gdofs_sub[s_i]], geom_el_sub, fdim, cell_name=sub_cell_name
+            )
             if dist_f < best_dist:
                 best_dist = dist_f
                 best_xi_f = xi_f
@@ -1062,11 +1396,11 @@ def assemble_receiver_eval_matrix(
         if best_dist > max_snap:
             max_snap = best_dist
 
-        x_snap = geom_el_sub.tabulate(0, best_xi_f.reshape(1, 1))[0, 0, :, 0] @ x_sub[gdofs_sub[best_s]]
+        x_snap = geom_el_sub.tabulate(0, best_xi_f.reshape(1, fdim))[0, 0, :, 0] @ x_sub[gdofs_sub[best_s]]
         parent_facet = int(mapped_facets[best_s])
         parent_cell = int(f2c.links(parent_facet)[0])
         xi_cell = _pull_back_to_parent_cell(
-            x_snap.reshape(1, 3), x_dom[gdofs_dom[parent_cell]], cmap_dom, tdim
+            x_snap.reshape(1, 3), x_dom[gdofs_dom[parent_cell]], cmap_dom, tdim, cell_name=dom_cell_name
         )
         phi_vals = basix_fem.tabulate(0, xi_cell)[0, 0, :, 0]
         cell_dofs = dofmap_fem.cell_dofs(parent_cell)
@@ -1096,8 +1430,8 @@ class GeometricAcquisitionSpace:
     (discrete point sampling at ``receivers.coords`` + boundary quadrature) for trace acquisition.
     """
 
-    geom_basis: GeometricBoundaryBasis
-    receivers: DiscreteReceiverArray
+    geom_basis: GeometricBoundaryBasis | GeometricSurfaceBasis
+    receivers: DiscreteReceiverArray | DiscreteReceiverGrid2D
     C_src: sp.csr_matrix
     E_rec: sp.csr_matrix
     Q_rec: sp.csr_matrix
@@ -1126,6 +1460,10 @@ class GeometricAcquisitionSpace:
         return self.geom_basis.G_x
 
     @property
+    def K_x(self) -> sp.csc_matrix:
+        return self.geom_basis.K_x
+
+    @property
     def b_x(self) -> np.ndarray:
         return self.geom_basis.b_x
 
@@ -1143,7 +1481,7 @@ class GeometricAcquisitionSpace:
     def nodal_tau_values(self, tau: float | int | Callable[[np.ndarray], np.ndarray] | Any) -> np.ndarray:
         return self.geom_basis.nodal_tau_values(tau)
 
-    def coordinate_rhs(self) -> tuple[np.ndarray, np.ndarray]:
+    def coordinate_rhs(self) -> tuple[np.ndarray, ...]:
         return self.geom_basis.coordinate_rhs()
 
     def outward_normal_rhs(
@@ -1156,8 +1494,8 @@ class GeometricAcquisitionSpace:
         cls,
         domain: dmesh.Mesh,
         V_fem: fem.FunctionSpace,
-        geom_basis: GeometricBoundaryBasis,
-        receivers: DiscreteReceiverArray | None = None,
+        geom_basis: GeometricBoundaryBasis | GeometricSurfaceBasis,
+        receivers: DiscreteReceiverArray | DiscreteReceiverGrid2D | None = None,
         *,
         receiver_oversampling: float = 2.0,
         receiver_quadrature: str = "trapezoidal",
@@ -1168,22 +1506,39 @@ class GeometricAcquisitionSpace:
     ) -> GeometricAcquisitionSpace:
         """Assemble decoupled ``C_src`` and discrete-receiver ``C_rec = Q_rec @ E_rec`` on ``domain``."""
         if receivers is None:
-            sub_per_panel = max(2, int(round(float(receiver_oversampling) * geom_basis.degree)))
-            if receiver_quadrature == "simpson":
-                if sub_per_panel % 2 == 1:
-                    sub_per_panel += 1
-                n_rec = (
-                    sub_per_panel * geom_basis.n_panels
-                    if geom_basis.curve.closed
-                    else sub_per_panel * geom_basis.n_panels + 1
+            if isinstance(geom_basis, GeometricSurfaceBasis):
+                sub_per_panel = max(2, int(round(float(receiver_oversampling) * geom_basis.degree)))
+                if receiver_quadrature == "simpson":
+                    if sub_per_panel % 2 == 1:
+                        sub_per_panel += 1
+                    n_ru = sub_per_panel * geom_basis.n_panels_u + 1
+                    n_rv = sub_per_panel * geom_basis.n_panels_v + 1
+                elif receiver_quadrature == "gauss_panel":
+                    n_ru = 2 * geom_basis.n_panels_u * max(1, int(round(float(receiver_oversampling) * 0.5)))
+                    n_rv = 2 * geom_basis.n_panels_v * max(1, int(round(float(receiver_oversampling) * 0.5)))
+                else:
+                    n_ru = max(3, int(round(float(receiver_oversampling) * geom_basis.shape_2d[0])))
+                    n_rv = max(3, int(round(float(receiver_oversampling) * geom_basis.shape_2d[1])))
+                receivers = DiscreteReceiverGrid2D.uniform(
+                    geom_basis.surface, n_u=n_ru, n_v=n_rv, quadrature=receiver_quadrature
                 )
             else:
-                n_rec = max(4, int(round(float(receiver_oversampling) * geom_basis.n_xs)))
-                if receiver_quadrature == "gauss_panel" and n_rec % 2 == 1:
-                    n_rec += 1
-            receivers = DiscreteReceiverArray.uniform(
-                geom_basis.curve, n_receivers=n_rec, quadrature=receiver_quadrature
-            )
+                sub_per_panel = max(2, int(round(float(receiver_oversampling) * geom_basis.degree)))
+                if receiver_quadrature == "simpson":
+                    if sub_per_panel % 2 == 1:
+                        sub_per_panel += 1
+                    n_rec = (
+                        sub_per_panel * geom_basis.n_panels
+                        if geom_basis.curve.closed
+                        else sub_per_panel * geom_basis.n_panels + 1
+                    )
+                else:
+                    n_rec = max(4, int(round(float(receiver_oversampling) * geom_basis.n_xs)))
+                    if receiver_quadrature == "gauss_panel" and n_rec % 2 == 1:
+                        n_rec += 1
+                receivers = DiscreteReceiverArray.uniform(
+                    geom_basis.curve, n_receivers=n_rec, quadrature=receiver_quadrature
+                )
         C_src = assemble_geometric_source_matrix(
             domain,
             V_fem,
@@ -1201,7 +1556,7 @@ class GeometricAcquisitionSpace:
             gamma_tags=gamma_tags,
             marker=marker,
         )
-        Q_rec = receivers.projection_matrix(geom_basis)
+        Q_rec = receivers.projection_matrix(geom_basis)  # type: ignore[arg-type]
         C_rec = (Q_rec @ E_rec).tocsr()
         return cls(
             geom_basis=geom_basis,
@@ -1212,3 +1567,487 @@ class GeometricAcquisitionSpace:
             C_rec=C_rec,
             max_projection_distance=max_snap,
         )
+
+
+def _tabulate_space_at_points(
+    mesh: dmesh.Mesh,
+    V_src: fem.FunctionSpace,
+    pts: np.ndarray,
+    max_candidates: int = 12,
+) -> sp.csr_matrix:
+    """Evaluate all basis functions of ``V_src`` on curved boundary ``mesh`` at points ``pts``."""
+    tdim = mesh.topology.dim
+    n_src = int(V_src.dofmap.index_map.size_local * V_src.dofmap.index_map_bs)
+    n_cells = mesh.topology.index_map(tdim).size_local
+    n_pts = int(pts.shape[0])
+    if n_pts == 0:
+        return sp.csr_matrix((0, n_src), dtype=np.float64)
+
+    cmap = _geometry_cmap(mesh)
+    gdofs = _geometry_dofmap(mesh)[:n_cells]
+    x_geom = mesh.geometry.x
+    geom_el = basix.create_element(
+        basix.ElementFamily.P, mesh.basix_cell(), cmap.degree, cmap.variant
+    )
+    centroids = np.mean(x_geom[gdofs[:, : tdim + 1]], axis=1)
+    k_query = min(int(max_candidates), n_cells)
+    tree = cKDTree(centroids)
+    _, cand_cells = tree.query(pts, k=k_query)
+    if k_query == 1:
+        cand_cells = cand_cells.reshape(-1, 1)
+
+    basix_el = V_src.element.basix_element
+    dofmap = V_src.dofmap
+
+    rows: list[int] = []
+    cols: list[int] = []
+    vals: list[float] = []
+    for a in range(n_pts):
+        pt = pts[a]
+        best_cell = -1
+        best_xi = np.zeros(tdim, dtype=np.float64)
+        best_dist = float("inf")
+        for cell_idx in cand_cells[a]:
+            c_idx = int(cell_idx)
+            xi_c, dist_c = _closest_point_on_curved_cell(pt, x_geom[gdofs[c_idx]], geom_el, tdim)
+            if dist_c < best_dist:
+                best_dist = dist_c
+                best_xi = xi_c
+                best_cell = c_idx
+                if best_dist <= 1e-13:
+                    break
+        phi_vals = basix_el.tabulate(0, best_xi.reshape(1, -1))[0, 0, :, 0]
+        cell_dofs = dofmap.cell_dofs(best_cell)
+        for local_i, dof_k in enumerate(cell_dofs):
+            v = float(phi_vals[local_i])
+            if abs(v) > 1e-15:
+                rows.append(a)
+                cols.append(int(dof_k))
+                vals.append(v)
+
+    return sp.csr_matrix(
+        (
+            np.asarray(vals, dtype=np.float64),
+            (np.asarray(rows, dtype=np.int32), np.asarray(cols, dtype=np.int32)),
+        ),
+        shape=(n_pts, n_src),
+        dtype=np.float64,
+    )
+
+
+def assemble_dirichlet_prolongation(
+    domain: dmesh.Mesh,
+    V_fem: fem.FunctionSpace,
+    control_space: BoundaryControlSpace | GeometricAcquisitionSpace,
+    boundary_dofs: np.ndarray,
+    *,
+    facet_tags: dmesh.MeshTags | None = None,
+    gamma_tags: int | Sequence[int] | None = None,
+    marker: Callable[[np.ndarray], np.ndarray] | None = None,
+    enforce_zero_on_partial_endpoints: bool = True,
+    projection: str = "nodal",
+) -> sp.csr_matrix:
+    """Build sparse Dirichlet prolongation ``P: V_ctrl(Gamma) -> V_fem(dOmega)`` of shape ``(|B|, N_xs)``.
+
+    Rows correspond to ``boundary_dofs`` (all exterior DOFs on ``dOmega``). Rows outside the
+    active boundary ``Gamma`` (and shared corner/endpoint DOFs on ``dGamma`` when ``Gamma subsetneq dOmega``
+    and ``enforce_zero_on_partial_endpoints=True``) are strictly zero so homogeneous Dirichlet
+    values on ``dOmega \\ Gamma`` are preserved without corner discontinuities.
+
+    - ``projection="nodal"`` (default): pointwise nodal interpolation ``P[b, j] = phi_j(x_b)``.
+    - ``projection="l2"`` (recommended for decoupled ``GeometricAcquisitionSpace`` with discrete
+      pointwise flux receivers): exact ``L^2(dOmega)`` projection ``M_{B,act} P[act, :] = C_src[:, act]^T``
+      using exact panel-by-element Gauss quadrature ``C_src``, eliminating nodal-interpolation
+      aliasing when independent control panels do not align with FEM boundary nodes.
+    """
+    if projection not in ("nodal", "l2"):
+        raise ValueError(f"Unsupported projection {projection!r}; expected 'nodal' or 'l2'.")
+    b_arr = np.asarray(boundary_dofs, dtype=np.int64).reshape(-1)
+    n_B = int(b_arr.size)
+    n_xs = int(control_space.n_xs)
+    b_pos = {int(g): idx for idx, g in enumerate(b_arr)}
+
+    tdim = domain.topology.dim
+    fdim = tdim - 1
+    active_facets = _select_active_facets(domain, facet_tags, gamma_tags, marker)
+    ext_facets = np.unique(dmesh.exterior_facet_indices(domain.topology)).astype(np.int32)
+    gamma_dofs = np.unique(fem.locate_dofs_topological(V_fem, fdim, active_facets)).astype(np.int64)
+
+    inactive_facets = np.setdiff1d(ext_facets, active_facets)
+    if inactive_facets.size > 0 and enforce_zero_on_partial_endpoints:
+        inactive_dofs = np.unique(
+            fem.locate_dofs_topological(V_fem, fdim, inactive_facets)
+        ).astype(np.int64)
+        active_fem_dofs = np.setdiff1d(gamma_dofs, inactive_dofs)
+    else:
+        active_fem_dofs = gamma_dofs
+
+    if active_fem_dofs.size == 0:
+        return sp.csr_matrix((n_B, n_xs), dtype=np.float64)
+
+    b_rows = np.array([b_pos[int(d)] for d in active_fem_dofs], dtype=np.int32)
+
+    if projection == "l2" and isinstance(control_space, GeometricAcquisitionSpace):
+        from dolfinx.fem import petsc as fem_petsc
+        import scipy.sparse.linalg as spla
+
+        n_fem = int(V_fem.dofmap.index_map.size_local * V_fem.dofmap.index_map_bs)
+        u_tr = ufl.TrialFunction(V_fem)
+        v_te = ufl.TestFunction(V_fem)
+        M_petsc = fem_petsc.assemble_matrix(fem.form(u_tr * v_te * ufl.ds))
+        M_petsc.assemble()
+        try:
+            ai, aj, av = M_petsc.getValuesCSR()
+            M_full = sp.csr_matrix((av, aj, ai), shape=(n_fem, n_fem), dtype=np.float64)
+        finally:
+            M_petsc.destroy()
+
+        M_act = M_full[active_fem_dofs, :][:, active_fem_dofs].tocsc()
+        M_act_lu = spla.splu(M_act)
+        rhs = control_space.C_src[:, active_fem_dofs].toarray().T  # (n_act, n_xs)
+        P_act = M_act_lu.solve(rhs)  # (n_act, n_xs)
+        P_dense = np.zeros((n_B, n_xs), dtype=np.float64)
+        P_dense[b_rows, :] = P_act
+        P_dense[np.abs(P_dense) < 1e-14] = 0.0
+        return sp.csr_matrix(P_dense, dtype=np.float64)
+
+    fem_coords = np.asarray(V_fem.tabulate_dof_coordinates()[active_fem_dofs], dtype=np.float64)
+
+    if isinstance(control_space, GeometricAcquisitionSpace):
+        gb = control_space.geom_basis
+        if isinstance(gb, GeometricSurfaceBasis):
+            u_p, v_p, _ = gb.surface.project_points(fem_coords)
+            Phi_act = gb.eval_basis(u_p, v_p).tocsr()
+        else:
+            u_p, _ = gb.curve.project_points(fem_coords)
+            Phi_act = gb.eval_basis(u_p).tocsr()
+    else:
+        Phi_full = _tabulate_space_at_points(
+            control_space.control_mesh, control_space.V_ctrl, fem_coords
+        )
+        if control_space.active_ctrl_dofs is not None:
+            Phi_act = Phi_full[:, control_space.active_ctrl_dofs].tocsr()
+        else:
+            Phi_act = Phi_full.tocsr()
+
+    Phi_coo = Phi_act.tocoo()
+    mapped_rows = b_rows[Phi_coo.row]
+    return sp.csr_matrix(
+        (
+            Phi_coo.data.astype(np.float64, copy=False),
+            (mapped_rows, Phi_coo.col.astype(np.int32, copy=False)),
+        ),
+        shape=(n_B, n_xs),
+        dtype=np.float64,
+    )
+
+
+def assemble_dirichlet_receiver_weights(
+    domain: dmesh.Mesh,
+    V_fem: fem.FunctionSpace,
+    boundary_dofs: np.ndarray,
+    *,
+    facet_tags: dmesh.MeshTags | None = None,
+    receiver_tags: int | Sequence[int] | None = None,
+    marker: Callable[[np.ndarray], np.ndarray] | None = None,
+    pde_form: str = "divergence",
+) -> np.ndarray:
+    """Build nodal receiver evaluation matrix ``Phi_R`` on ``R subset dOmega`` for D-to-N flux traces.
+
+    Returns shape ``(1, |B|)`` containing ``[1_R]`` for ``pde_form='divergence'`` and shape
+    ``(3, |B|)`` containing ``[1_R, x1_R, x2_R]`` for ``pde_form='non_divergence'``, with zero
+    entries outside the receiver aperture ``R``.
+    """
+    if pde_form not in ("divergence", "non_divergence"):
+        raise ValueError(f"Unsupported pde_form {pde_form!r}; expected 'divergence' or 'non_divergence'.")
+
+    b_arr = np.asarray(boundary_dofs, dtype=np.int64).reshape(-1)
+    n_B = int(b_arr.size)
+    tdim = domain.topology.dim
+    fdim = tdim - 1
+    r_facets = _select_active_facets(domain, facet_tags, receiver_tags, marker)
+    r_dofs = np.unique(fem.locate_dofs_topological(V_fem, fdim, r_facets)).astype(np.int64)
+    in_R = np.isin(b_arr, r_dofs)
+
+    if pde_form == "divergence":
+        Phi_R = np.zeros((1, n_B), dtype=np.float64)
+        Phi_R[0, in_R] = 1.0
+        return Phi_R
+
+    coords_B = np.asarray(V_fem.tabulate_dof_coordinates()[b_arr], dtype=np.float64)
+    Phi_R = np.zeros((3, n_B), dtype=np.float64)
+    Phi_R[0, in_R] = 1.0
+    Phi_R[1, in_R] = coords_B[in_R, 0]
+    Phi_R[2, in_R] = coords_B[in_R, 1]
+    return Phi_R
+
+
+def assemble_dirichlet_discrete_receiver_weights(
+    receivers_R: DiscreteReceiverArray,
+    *,
+    pde_form: str = "divergence",
+) -> np.ndarray:
+    """Build quadrature weight matrix ``W_R`` integrating pointwise flux samples over ``receivers_R``.
+
+    Returns shape ``(1, N_rec_R)`` containing ``[w_R]`` for ``pde_form='divergence'`` and shape
+    ``(3, N_rec_R)`` containing ``[w_R, w_R * x1_R, w_R * x2_R]`` for ``pde_form='non_divergence'``,
+    so ``S_phi = W_R @ U_rec_R`` approximates ``[-int_R phi * alpha * d_nu u dS]`` strictly from
+    pointwise boundary flux readings ``U_rec_R``.
+    """
+    if pde_form not in ("divergence", "non_divergence"):
+        raise ValueError(
+            f"Unsupported pde_form {pde_form!r}; expected 'divergence' or 'non_divergence'."
+        )
+    w = np.asarray(receivers_R.weights, dtype=np.float64).reshape(-1)
+    if pde_form == "divergence":
+        return w.reshape(1, -1).copy()
+    coords = np.asarray(receivers_R.coords, dtype=np.float64)
+    return np.vstack([w, w * coords[:, 0], w * coords[:, 1]]).astype(np.float64, copy=False)
+
+
+def _eval_c_at_points(c: Any, pts_3d: np.ndarray) -> np.ndarray:
+    """Evaluate scalar/callable wave speed ``c`` at points of shape ``(N, 3)``."""
+    if isinstance(c, (int, float, np.floating)):
+        return np.full(pts_3d.shape[0], float(c), dtype=np.float64)
+    if callable(c):
+        vals = np.asarray(c(pts_3d.T), dtype=np.float64).reshape(-1)
+        if vals.size != pts_3d.shape[0]:
+            raise ValueError(
+                f"Callable c returned {vals.size} values for {pts_3d.shape[0]} receiver points."
+            )
+        return vals
+    raise TypeError(f"Unsupported wave speed c of type {type(c).__name__}; expected float or callable.")
+
+
+def assemble_dirichlet_direct_flux_matrix(
+    domain: dmesh.Mesh,
+    V_fem: fem.FunctionSpace,
+    receiver_coords: np.ndarray,
+    outward_normals: np.ndarray,
+    *,
+    c: Any = 1.0,
+    pde_form: str = "non_divergence",
+    facet_tags: dmesh.MeshTags | None = None,
+    gamma_tags: int | Sequence[int] | None = None,
+    marker: Callable[[np.ndarray], np.ndarray] | None = None,
+    max_candidates: int = 12,
+) -> tuple[sp.csr_matrix, float]:
+    """Build sparse pointwise normal-flux trace matrix ``E_dnu`` of shape ``(N_rec, N_fem)``.
+
+    For each receiver point ``x_{r,m}`` with outward unit normal ``nu_m``, snaps ``x_{r,m}`` onto
+    the closest curved boundary facet, pulls back to the parent 2D element, computes physical basis
+    gradients ``grad varphi_p(x_{snap}) = J^{-T} grad_hat varphi_p(xi)``, and stores
+    ``E_dnu[m, p] = -alpha(x_{snap}) * (nu_m . grad varphi_p(x_{snap}))``, where ``alpha = 1`` for
+    ``pde_form='non_divergence'`` and ``alpha = c^2`` for ``pde_form='divergence'``.
+
+    When applied to the full FEM nodal vector ``u_full = u_I + u_B``, ``(E_dnu @ u_full)[m]`` is the
+    direct pointwise boundary flux reading ``-alpha(x_m) * d_nu u_h(x_m)`` (matching the sign of
+    ``D`` and ``S_*``).
+    """
+    tdim = domain.topology.dim
+    if tdim != 2:
+        raise ValueError(
+            f"assemble_dirichlet_direct_flux_matrix currently supports 2D domains, got tdim={tdim}."
+        )
+    if pde_form not in ("divergence", "non_divergence"):
+        raise ValueError(
+            f"Unsupported pde_form {pde_form!r}; expected 'divergence' or 'non_divergence'."
+        )
+
+    pts = np.asarray(receiver_coords, dtype=np.float64)
+    if pts.ndim == 1:
+        pts = pts.reshape(1, -1)
+    if pts.shape[1] == 2:
+        pts_3d = np.column_stack([pts, np.zeros(pts.shape[0], dtype=np.float64)])
+    else:
+        pts_3d = np.ascontiguousarray(pts[:, :3], dtype=np.float64)
+
+    nu_arr = np.asarray(outward_normals, dtype=np.float64)
+    if nu_arr.ndim == 1:
+        nu_arr = nu_arr.reshape(1, -1)
+    nu_2d = np.ascontiguousarray(nu_arr[:, :2], dtype=np.float64)
+    if nu_2d.shape[0] != pts_3d.shape[0]:
+        raise ValueError(
+            f"outward_normals count {nu_2d.shape[0]} != receiver_coords count {pts_3d.shape[0]}."
+        )
+
+    active_facets = _select_active_facets(domain, facet_tags, gamma_tags, marker)
+    submesh, emap, _, _ = dmesh.create_submesh(domain, 1, active_facets)
+    n_sub = submesh.topology.index_map(1).size_local
+    mapped_facets = emap.sub_topology_to_topology(np.arange(n_sub, dtype=np.int32), inverse=False)
+
+    domain.topology.create_connectivity(1, tdim)
+    f2c = domain.topology.connectivity(1, tdim)
+
+    cmap_dom = _geometry_cmap(domain)
+    gdofs_dom = _geometry_dofmap(domain)
+    x_dom = domain.geometry.x
+    geom_el_dom = basix.create_element(
+        basix.ElementFamily.P, domain.basix_cell(), cmap_dom.degree, cmap_dom.variant
+    )
+
+    cmap_sub = _geometry_cmap(submesh)
+    gdofs_sub = _geometry_dofmap(submesh)[:n_sub]
+    x_sub = submesh.geometry.x
+    geom_el_sub = basix.create_element(
+        basix.ElementFamily.P, submesh.basix_cell(), cmap_sub.degree, cmap_sub.variant
+    )
+
+    centroids = np.mean(x_sub[gdofs_sub[:, :2]], axis=1)
+    k_query = min(int(max_candidates), n_sub)
+    tree = cKDTree(centroids)
+    _, cand_facets = tree.query(pts_3d, k=k_query)
+    if k_query == 1:
+        cand_facets = cand_facets.reshape(-1, 1)
+
+    basix_fem = V_fem.element.basix_element
+    dofmap_fem = V_fem.dofmap
+    n_fem = dofmap_fem.index_map.size_local * dofmap_fem.index_map_bs
+    n_rec = pts_3d.shape[0]
+
+    snap_pts = np.empty((n_rec, 3), dtype=np.float64)
+    snap_cells = np.empty(n_rec, dtype=np.int32)
+    snap_xis = np.empty((n_rec, 2), dtype=np.float64)
+    max_snap = 0.0
+
+    for m in range(n_rec):
+        pt = pts_3d[m]
+        best_s = -1
+        best_xi_f = np.zeros(1, dtype=np.float64)
+        best_dist = float("inf")
+        for f_sub in cand_facets[m]:
+            s_i = int(f_sub)
+            xi_f, dist_f = _closest_point_on_curved_cell(pt, x_sub[gdofs_sub[s_i]], geom_el_sub, 1)
+            if dist_f < best_dist:
+                best_dist = dist_f
+                best_xi_f = xi_f
+                best_s = s_i
+                if best_dist <= 1e-13:
+                    break
+        if best_dist > max_snap:
+            max_snap = best_dist
+        x_snap = geom_el_sub.tabulate(0, best_xi_f.reshape(1, 1))[0, 0, :, 0] @ x_sub[gdofs_sub[best_s]]
+        parent_facet = int(mapped_facets[best_s])
+        parent_cell = int(f2c.links(parent_facet)[0])
+        xi_cell = _pull_back_to_parent_cell(
+            x_snap.reshape(1, 3), x_dom[gdofs_dom[parent_cell]], cmap_dom, tdim
+        )
+        snap_pts[m] = x_snap
+        snap_cells[m] = parent_cell
+        snap_xis[m] = xi_cell[0, :2]
+
+    alpha_vals = (
+        _eval_c_at_points(c, snap_pts) ** 2
+        if pde_form == "divergence"
+        else np.ones(n_rec, dtype=np.float64)
+    )
+
+    rows: list[int] = []
+    cols: list[int] = []
+    vals: list[float] = []
+
+    for m in range(n_rec):
+        parent_cell = int(snap_cells[m])
+        xi_c = snap_xis[m : m + 1, :]
+        cell_coords = x_dom[gdofs_dom[parent_cell]][:, :2]
+        tab_g = geom_el_dom.tabulate(1, xi_c)
+        dx_dxi0 = tab_g[1, 0, :, 0] @ cell_coords
+        dx_dxi1 = tab_g[2, 0, :, 0] @ cell_coords
+        J = np.column_stack([dx_dxi0, dx_dxi1])  # (2, 2)
+
+        tab_phi = basix_fem.tabulate(1, xi_c)
+        dphi_dxi = np.vstack([tab_phi[1, 0, :, 0], tab_phi[2, 0, :, 0]])  # (2, n_loc)
+        grad_phi = np.linalg.solve(J.T, dphi_dxi)  # (2, n_loc)
+        dnu_phi = -(float(alpha_vals[m])) * (nu_2d[m] @ grad_phi)  # (n_loc,)
+
+        cell_dofs = dofmap_fem.cell_dofs(parent_cell)
+        for p_loc, p_glob in enumerate(cell_dofs):
+            p_int = int(p_glob)
+            if p_int < n_fem:
+                v = float(dnu_phi[p_loc])
+                if abs(v) > 1e-15:
+                    rows.append(m)
+                    cols.append(p_int)
+                    vals.append(v)
+
+    E_dnu = sp.csr_matrix(
+        (
+            np.asarray(vals, dtype=np.float64),
+            (np.asarray(rows, dtype=np.int32), np.asarray(cols, dtype=np.int32)),
+        ),
+        shape=(n_rec, n_fem),
+        dtype=np.float64,
+    )
+    return E_dnu, float(max_snap)
+
+
+@dataclass
+class ConsistentBoundaryFluxOperator:
+    """Super-convergent Gresho-Sani pointwise boundary flux extractor ``g_h(x_m) = (E_rec_B @ M_B^{-1} (-r_B))[m]``.
+
+    Solves the 1D boundary mass system ``M_B g_B = -r_B`` on ``dOmega`` (factored once via sparse LU)
+    to recover the continuous ``O(h^{p+1})`` flux density ``g_h in V_h|_{dOmega}`` and evaluates it
+    pointwise at independent receiver coordinates ``x_{r,m}``.
+    """
+
+    E_rec_B: sp.csr_matrix
+    M_B_lu: Any
+    boundary_dofs: np.ndarray
+    max_projection_distance: float = 0.0
+
+    @property
+    def n_receivers(self) -> int:
+        return int(self.E_rec_B.shape[0])
+
+    def apply(self, r_B: np.ndarray) -> np.ndarray:
+        """Convert variational reaction ``r_B`` to pointwise flux samples ``-alpha * d_nu u(x_{r,m})``."""
+        g_B = self.M_B_lu.solve(-np.asarray(r_B, dtype=np.float64).reshape(-1))
+        return np.asarray(self.E_rec_B @ g_B, dtype=np.float64)
+
+
+def assemble_dirichlet_consistent_flux_operator(
+    domain: dmesh.Mesh,
+    V_fem: fem.FunctionSpace,
+    boundary_dofs: np.ndarray,
+    receiver_coords: np.ndarray,
+    *,
+    facet_tags: dmesh.MeshTags | None = None,
+    gamma_tags: int | Sequence[int] | None = None,
+    marker: Callable[[np.ndarray], np.ndarray] | None = None,
+) -> ConsistentBoundaryFluxOperator:
+    """Assemble ``ConsistentBoundaryFluxOperator`` mapping ``r_B`` to pointwise flux at ``receiver_coords``."""
+    from dolfinx.fem import petsc as fem_petsc
+    import scipy.sparse.linalg as spla
+
+    b_arr = np.asarray(boundary_dofs, dtype=np.int64).reshape(-1)
+    n_fem = int(V_fem.dofmap.index_map.size_local * V_fem.dofmap.index_map_bs)
+
+    u_tr = ufl.TrialFunction(V_fem)
+    v_te = ufl.TestFunction(V_fem)
+    a_bdy = fem.form(u_tr * v_te * ufl.ds)
+    M_petsc = fem_petsc.assemble_matrix(a_bdy)
+    M_petsc.assemble()
+    try:
+        ai, aj, av = M_petsc.getValuesCSR()
+        M_full = sp.csr_matrix((av, aj, ai), shape=(n_fem, n_fem), dtype=np.float64)
+    finally:
+        M_petsc.destroy()
+
+    M_B = M_full[b_arr, :][:, b_arr].tocsc()
+    M_B_lu = spla.splu(M_B)
+
+    E_full, max_snap = assemble_receiver_eval_matrix(
+        domain,
+        V_fem,
+        receiver_coords,
+        facet_tags=facet_tags,
+        gamma_tags=gamma_tags,
+        marker=marker,
+    )
+    E_rec_B = E_full[:, b_arr].tocsr()
+    return ConsistentBoundaryFluxOperator(
+        E_rec_B=E_rec_B,
+        M_B_lu=M_B_lu,
+        boundary_dofs=b_arr.copy(),
+        max_projection_distance=float(max_snap),
+    )

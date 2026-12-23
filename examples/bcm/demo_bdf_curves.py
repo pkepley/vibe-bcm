@@ -40,7 +40,8 @@ from bcm import (
     WaveSolverWorkerFactory,
     assemble_connecting_matrix,
     build_spacetime_gram,
-    build_volume_rhs,
+    build_spacetime_sobolev_gram,
+    build_volume_rhs_from_dataset,
     check_discrete_reciprocity,
     check_generalized_spectrum,
     compute_boundary_distance_curve,
@@ -48,7 +49,7 @@ from bcm import (
     create_adapted_disk_with_arc_2d,
     create_adapted_rectangle_with_active_top_2d,
     estimate_operator_noise_norm,
-    inject_trace_noise,
+    inject_dataset_noise,
     make_first_arrival_provider,
     make_test3_speed,
     pick_boundary_distances_from_traces,
@@ -85,7 +86,11 @@ def _load_or_record(
         grid,
         worker_factory=factory,
         n_workers=n_workers,
-        store_receiver_traces=store_receiver_traces and factory.acquisition_mode == "discrete_receivers",
+        store_receiver_traces=(
+            store_receiver_traces
+            and factory.acquisition_mode == "discrete_receivers"
+            and factory.bc_type == "neumann"
+        ),
         archive_path=cache_path,
         metadata=metadata,
     )
@@ -159,8 +164,16 @@ def _run_test_scenario(
     acquisition_mode: str = "discrete_receivers",
     noise_level_rel: float = 0.0,
     noise_seed: int = 0,
+    bc_type: str = "neumann",
+    right_unclamped: int = 0,
+    reg_norm: str = "l2",
 ) -> dict[str, Any]:
-    alphas = (1e-5, 1e-4, 1e-3)
+    alphas = (1e-4, 1e-3, 1e-2) if bc_type == "dirichlet" else (1e-5, 1e-4, 1e-3)
+    alpha_mid = alphas[1]
+    bc_suffix = "_dton" if bc_type == "dirichlet" else ""
+    extra_sfx = (f"_u{right_unclamped}" if right_unclamped > 0 else "") + (
+        "_h1" if reg_norm == "h1" else ""
+    )
     if test_id == 1:
         name = "Test 1: Flat Constant"
         T, dt_s = 1.0, 0.0125
@@ -276,13 +289,17 @@ def _run_test_scenario(
         raise ValueError(f"Unsupported test_id {test_id}")
 
     print("\n" + "=" * 72)
-    print(f"{name} (T={T}, dt_s={dt_s:.4f}, s={s}, h={h}, mode={acquisition_mode}, noise={noise_level_rel:.1e})")
+    print(
+        f"{name} (T={T}, dt_s={dt_s:.4f}, s={s}, h={h}, bc={bc_type}, "
+        f"mode={acquisition_mode}, noise={noise_level_rel:.1e})"
+    )
     print("=" * 72)
 
     try:
         basis = CubicBSplineBasis.from_dt_s(T, dt_s)
-        sub_sp = 4 if acquisition_mode == "discrete_receivers" else 2
+        sub_sp = 10 if bc_type == "dirichlet" else (4 if acquisition_mode == "discrete_receivers" else 2)
         grid = basis.recording_grid(substeps_per_spline=sub_sp)
+        r_tags = (1, 2) if bc_type == "dirichlet" else None
         if acquisition_mode == "discrete_receivers":
             dt_fem = grid.dt_r * 0.83
             time_cfg = TimeStepperConfig.suzuki4(dt=dt_fem, t_end=2.0 * T + 2.0 * dt_fem)
@@ -295,8 +312,10 @@ def _run_test_scenario(
                 acquisition_mode="discrete_receivers",
                 geom_basis=geom_basis,
                 receiver_oversampling=2.0,
+                bc_type=bc_type,  # type: ignore[arg-type]
+                receiver_aperture_tags=r_tags,
             )
-            cache_suffix = "_discrete_traces.h5"
+            cache_suffix = f"_discrete{bc_suffix}_traces.h5"
         else:
             factory = WaveSolverWorkerFactory(
                 mesh_factory=mesh_fac,
@@ -306,25 +325,37 @@ def _run_test_scenario(
                 gamma_tags=1,
                 acquisition_mode="exact_galerkin",
                 control_degree=1,
+                bc_type=bc_type,  # type: ignore[arg-type]
+                receiver_aperture_tags=r_tags,
             )
-            cache_suffix = "_traces.h5"
+            cache_suffix = f"{bc_suffix}_traces.h5"
 
         cache_path = (out_dir / f"bdf_test{test_id}{cache_suffix}") if use_cache else None
         ds, cs = _load_or_record(
             cache_path, basis, grid, factory, n_workers, metadata={"test_id": test_id, "name": name}
         )
+        if right_unclamped != 0:
+            ds = ds.with_right_unclamped(int(right_unclamped))
+            basis = ds.basis
+            grid = ds.grid
 
-        # Optional noise injection (0.0 -> exact noise-free copy)
-        D_use = inject_trace_noise(ds.D, noise_level_rel, seed=noise_seed).D_noisy
-        U_use = (
-            inject_trace_noise(ds.U_rec, noise_level_rel, seed=noise_seed + 101).D_noisy
-            if ds.U_rec is not None
-            else None
-        )
+        # Optional noise injection (0.0 -> exact noise-free copy, injects into D, U_rec, and S_*)
+        ds_use, _ = inject_dataset_noise(ds, noise_level_rel, seed=noise_seed)
+        D_use = ds_use.D
+        U_use = ds_use.U_rec
         recip = check_discrete_reciprocity(D_use)
         conn = assemble_connecting_matrix(D_use, basis, grid, quadrature="simpson")
-        G = build_spacetime_gram(basis.gram_matrix(), cs.G_x)
-        b = build_volume_rhs(basis, cs.b_x)
+        if reg_norm == "h1":
+            h_x_c = float(cs.h_panel) if hasattr(cs, "h_panel") else float(
+                np.median(np.sort(np.linalg.norm(cs.dof_coords[:, None, :2] - cs.dof_coords[None, :, :2], axis=2), axis=1)[:, 1])
+            )
+            G = build_spacetime_sobolev_gram(
+                basis.gram_matrix(), cs.G_x, basis.stiffness_matrix(), cs.K_x,
+                beta_t=0.0, beta_x=(2.0 * h_x_c) ** 2,
+            )
+        else:
+            G = build_spacetime_gram(basis.gram_matrix(), cs.G_x)
+        b = build_volume_rhs_from_dataset(ds_use, quadrature="simpson")
         spec_full = check_generalized_spectrum(conn.K_tilde, G)
         est_op = estimate_operator_noise_norm(
             basis, grid, G, method="from_antisymmetric", D=D_use, n_draws=3, seed=5
@@ -344,6 +375,7 @@ def _run_test_scenario(
             G_x=cs.G_x,
             U_rec=U_use,
             receiver_coords=ds.receiver_coords,
+            bc_type=bc_type,  # type: ignore[arg-type]
         )
         data_lookup = BoundaryDistanceLookup.from_provider(
             fa.pts_gamma, make_first_arrival_provider(fa), is_exact_metric=False
@@ -356,7 +388,7 @@ def _run_test_scenario(
         overlaps_bc = []
         overlaps_ex = []
         vc_bc, vc_ex = VolumeCache(), VolumeCache()
-        alpha_ov = max(1e-4, alpha_floor)
+        alpha_ov = max(alpha_mid, alpha_floor)
         for z_d in diag_offsets:
             overlaps_bc.append(
                 compute_overlap_curve(
@@ -413,18 +445,18 @@ def _run_test_scenario(
             oracle=oracle,
             xtol=1e-3,
         )
-        keep = (~bc_horizon[1e-4]) & (~res_ex_all.out_of_horizon)
+        keep = (~bc_horizon[alpha_mid]) & (~res_ex_all.out_of_horizon)
         coords_keep = coords_1d[keep]
         z_keep = z_all[keep]
         r_true = r_all[keep]
         d_ex_keep = res_ex_all.d_hat[keep]
 
-        d_1e4 = bc_curves[1e-4][keep]
-        rmse_bc = float(np.sqrt(np.mean((d_1e4 - d_ex_keep) ** 2)))
-        max_bc = float(np.max(np.abs(d_1e4 - d_ex_keep)))
-        rmse_tot = float(np.sqrt(np.mean((d_1e4 - r_true) ** 2)))
+        d_mid = bc_curves[alpha_mid][keep]
+        rmse_bc = float(np.sqrt(np.mean((d_mid - d_ex_keep) ** 2)))
+        max_bc = float(np.max(np.abs(d_mid - d_ex_keep)))
+        rmse_tot = float(np.sqrt(np.mean((d_mid - r_true) ** 2)))
         print(
-            f"  [Check 5] alpha={max(1e-4, alpha_floor):.1e}: RMSE(bc, dh_exact)={rmse_bc:.4f}, "
+            f"  [Check 5] alpha={max(alpha_mid, alpha_floor):.1e}: RMSE(bc, dh_exact)={rmse_bc:.4f}, "
             f"max={max_bc:.4f}, RMSE(bc, true)={rmse_tot:.4f}"
         )
 
@@ -443,7 +475,7 @@ def _run_test_scenario(
                 z_keep,
                 T,
                 dt_s,
-                max(1e-4, alpha_floor),
+                max(alpha_mid, alpha_floor),
                 boundary_distance_provider=_arc_provider,
                 pts_gamma_for_provider=cs.dof_coords[:, :2],
                 xtol=2e-3,
@@ -458,7 +490,7 @@ def _run_test_scenario(
         fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.7))
         axes[0].plot(coords_keep, r_true, "k-", lw=2.2, label="True $r_{x(y,s)}(z)$")
         axes[0].plot(coords_keep, d_ex_keep, "k--", lw=1.6, label="$d_h^{\\mathrm{exact}}$")
-        styles = {1e-5: ("tab:blue", "o-"), 1e-4: ("tab:red", "s-"), 1e-3: ("tab:green", "^-")}
+        styles = {alphas[0]: ("tab:blue", "o-"), alphas[1]: ("tab:red", "s-"), alphas[2]: ("tab:green", "^-")}
         for alpha in alphas:
             col, sty = styles[alpha]
             a_eff = max(alpha, alpha_floor)
@@ -467,22 +499,24 @@ def _run_test_scenario(
             axes[0].plot(coords_keep, arc_curve, "x:", color="tab:purple", lw=1.5, label="Arc-length (regression)")
         axes[0].set_xlabel(xlabel)
         axes[0].set_ylabel("Boundary distance")
-        axes[0].set_title(f"Oracle-Free BDF ($s={s}, h={h}$)")
+        axes[0].set_title(f"Oracle-Free BDF ({bc_type}, $s={s}, h={h}$)")
         axes[0].legend(fontsize=8)
         axes[0].grid(True, alpha=0.3)
 
-        axes[1].plot(coords_keep, d_1e4 - d_ex_keep, "s-", color="tab:red", ms=4, label=f"Pure BC err (RMSE={rmse_bc:.4f})")
-        axes[1].plot(coords_keep, d_1e4 - r_true, "o--", color="tab:blue", ms=4, label=f"Total err (RMSE={rmse_tot:.4f})")
+        axes[1].plot(coords_keep, d_mid - d_ex_keep, "s-", color="tab:red", ms=4, label=f"Pure BC err (RMSE={rmse_bc:.4f})")
+        axes[1].plot(coords_keep, d_mid - r_true, "o--", color="tab:blue", ms=4, label=f"Total err (RMSE={rmse_tot:.4f})")
         axes[1].axhline(0.0, color="k", lw=0.8, alpha=0.5)
         axes[1].set_xlabel(xlabel)
         axes[1].set_ylabel("Error")
-        axes[1].set_title(rf"Reconstruction Errors ($\alpha={max(1e-4, alpha_floor):.1e}$)")
+        axes[1].set_title(rf"Reconstruction Errors ($\alpha={max(alpha_mid, alpha_floor):.1e}$)")
         axes[1].legend(fontsize=8)
         axes[1].grid(True, alpha=0.3)
 
-        fig.suptitle(f"{name} ({mode_desc}, {noise_desc})", fontsize=11.5)
+        unc_tag = f", r={right_unclamped}" if right_unclamped > 0 else ""
+        reg_tag = f", {reg_norm.upper()}" if reg_norm == "h1" else ""
+        fig.suptitle(f"{name} ({bc_type}{unc_tag}{reg_tag}, {mode_desc}, {noise_desc})", fontsize=11.5)
         fig.tight_layout()
-        fig_path = out_dir / f"bdf_curves_test{test_id}.png"
+        fig_path = out_dir / f"bdf_curves_test{test_id}{bc_suffix}{extra_sfx}.png"
         fig.savefig(fig_path, dpi=150)
         plt.close(fig)
         print(f"  Saved BDF plot: {fig_path}")
@@ -506,10 +540,13 @@ def _plot_overlap_diagnostics(
     *,
     acquisition_mode: str = "discrete_receivers",
     noise_level_rel: float = 0.0,
+    bc_type: str = "neumann",
+    extra_sfx: str = "",
 ) -> None:
     n_rows = len(results)
     if n_rows == 0:
         return
+    bc_suffix = "_dton" if bc_type == "dirichlet" else ""
     mode_desc = "discrete receivers" if acquisition_mode == "discrete_receivers" else "exact Galerkin"
     noise_desc = "noise-free" if noise_level_rel == 0.0 else rf"noise $\sigma_{{\mathrm{{rel}}}}={noise_level_rel:.1e}$"
     fig, axes = plt.subplots(n_rows, 3, figsize=(13, 3.5 * n_rows), squeeze=False)
@@ -529,9 +566,9 @@ def _plot_overlap_diagnostics(
             ax.grid(True, alpha=0.3)
             if row == 0 and col == 0:
                 ax.legend(fontsize=7.5)
-    fig.suptitle(f"Check 4: Normalized Overlap Diagnostics ({mode_desc}, {noise_desc})", fontsize=11.5)
+    fig.suptitle(f"Check 4: Normalized Overlap Diagnostics ({bc_type}, {mode_desc}, {noise_desc})", fontsize=11.5)
     fig.tight_layout()
-    out_path = out_dir / "bdf_overlap_diagnostics.png"
+    out_path = out_dir / f"bdf_overlap_diagnostics{bc_suffix}{extra_sfx}.png"
     fig.savefig(out_path, dpi=150)
     plt.close(fig)
     print(f"\nSaved Check 4 overlap diagnostics: {out_path}")
@@ -545,6 +582,12 @@ def main() -> None:
     parser.add_argument("--no-cache-traces", action="store_true", help="Re-record traces even if cached HDF5 exists")
     parser.add_argument("--quick", action="store_true", help="Use fewer receiver points for a faster run")
     parser.add_argument(
+        "--bc-type",
+        choices=("neumann", "dirichlet"),
+        default="neumann",
+        help="Boundary data type: 'neumann' (N-to-D, default) or 'dirichlet' (D-to-N)",
+    )
+    parser.add_argument(
         "--acquisition-mode",
         choices=("discrete_receivers", "exact_galerkin"),
         default="discrete_receivers",
@@ -555,6 +598,18 @@ def main() -> None:
         type=float,
         default=0.0,
         help="Relative trace noise level injected before inversion (0.0 = noise-free)",
+    )
+    parser.add_argument(
+        "--right-unclamped",
+        type=int,
+        default=0,
+        help="Number of right-endpoint temporal splines crossing t=T (0=clamped default; peak-at-T sweet spot is (p+1)//2, e.g. 2 for cubic).",
+    )
+    parser.add_argument(
+        "--reg-norm",
+        choices=("l2", "h1"),
+        default="l2",
+        help="Tikhonov penalty norm: 'l2' (default) or space-time Sobolev 'h1'.",
     )
     parser.add_argument("--noise-seed", type=int, default=0, help="PRNG seed for trace noise injection")
     args = parser.parse_args()
@@ -575,11 +630,22 @@ def main() -> None:
             acquisition_mode=args.acquisition_mode,
             noise_level_rel=args.noise_level_rel,
             noise_seed=args.noise_seed,
+            bc_type=args.bc_type,
+            right_unclamped=args.right_unclamped,
+            reg_norm=args.reg_norm,
         )
         for tid in args.tests
     ]
+    extra_sfx_top = (f"_u{args.right_unclamped}" if args.right_unclamped > 0 else "") + (
+        "_h1" if args.reg_norm == "h1" else ""
+    )
     _plot_overlap_diagnostics(
-        results, out_dir, acquisition_mode=args.acquisition_mode, noise_level_rel=args.noise_level_rel
+        results,
+        out_dir,
+        acquisition_mode=args.acquisition_mode,
+        noise_level_rel=args.noise_level_rel,
+        bc_type=args.bc_type,
+        extra_sfx=extra_sfx_top,
     )
 
 

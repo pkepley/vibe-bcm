@@ -742,3 +742,77 @@ def test_wavespeed_jacobian_fold_masking_and_short_rays() -> None:
     # Shallow slices (s_eff < 0.35) remain valid, deepest folded slice is masked
     assert np.all(ws_fold.valid_mask[:, :2])
     assert not np.any(ws_fold.valid_mask[:, -1])
+
+
+def test_wavespeed_volume_weighted_and_discrepancy_guarded_spline() -> None:
+    """Verify cap-volume weighting and 2nd-difference Morozov discrepancy guard in recover_wave_speed."""
+    n_y, n_s = 8, 25
+    y_coords = np.column_stack([np.linspace(-0.7, 0.7, n_y), np.zeros(n_y)])
+    s_grid = np.linspace(0.05, 0.65, n_s)
+    s_eff = s_grid + 0.02
+
+    # Smooth curved rays with exact speed c(s) = 1.0 + 0.4 * s_eff (vertical x_2 = -(s + 0.2 s^2))
+    coords_clean = np.zeros((n_y, n_s, 2), dtype=np.float64)
+    for i in range(n_y):
+        coords_clean[i, :, 0] = y_coords[i, 0]
+        coords_clean[i, :, 1] = -(s_eff + 0.2 * s_eff**2)
+    c_true = 1.0 + 0.4 * s_eff  # (n_s,)
+
+    # Heteroscedastic volumes: shallow caps large (~1.0), deep caps small (~0.15)
+    vol_profile = np.linspace(1.2, 0.15, n_s)
+    volumes = np.tile(vol_profile[None, :], (n_y, 1))
+
+    # 1. Clean data: weighted + discrepancy-guarded spline remains accurate
+    ct_clean = CoordinateTransformResult(
+        y_coords=y_coords,
+        s_grid=s_grid,
+        s_eff=s_eff,
+        h=0.04,
+        alpha=1e-3,
+        coords=coords_clean,
+        volumes=volumes,
+        valid_mask=np.ones((n_y, n_s), dtype=bool),
+        solve_info={},
+    )
+    ws_clean = recover_wave_speed(
+        ct_clean, lam=None, anchor_boundary=True, weight_by_volume=True, discrepancy_guard=True
+    )
+    assert np.all(ws_clean.valid_mask)
+    assert ws_clean.spline_params["n_discrepancy_triggered"] == 0
+    rmse_clean = float(np.sqrt(np.mean((ws_clean.c_hat - c_true[None, :]) ** 2)))
+    assert rmse_clean < 5e-3, f"Expected accurate clean recovery, got RMSE={rmse_clean:.4e}"
+
+    # 2. Heteroscedastic noise (~ 0.004 / V) mimicking small-volume denominator amplification:
+    #    weighted + discrepancy-guarded spline should outperform unweighted plain GCV.
+    rng = np.random.default_rng(123)
+    noise_std = 0.004 / volumes[:, :, None]
+    coords_noisy = coords_clean + rng.normal(0.0, noise_std, size=coords_clean.shape)
+    ct_noisy = CoordinateTransformResult(
+        y_coords=y_coords,
+        s_grid=s_grid,
+        s_eff=s_eff,
+        h=0.04,
+        alpha=1e-3,
+        coords=coords_noisy,
+        volumes=volumes,
+        valid_mask=np.ones((n_y, n_s), dtype=bool),
+        solve_info={},
+    )
+    ws_plain = recover_wave_speed(ct_noisy, lam=None, anchor_boundary=True)
+    ws_robust = recover_wave_speed(
+        ct_noisy, lam=None, anchor_boundary=True, weight_by_volume=True, discrepancy_guard=True
+    )
+    rmse_plain = float(np.sqrt(np.mean((ws_plain.c_hat - c_true[None, :]) ** 2)))
+    rmse_robust = float(np.sqrt(np.mean((ws_robust.c_hat - c_true[None, :]) ** 2)))
+    assert ws_robust.spline_params["n_discrepancy_triggered"] > 0
+    assert rmse_robust < rmse_plain, (
+        f"Expected weighted+discrepancy spline ({rmse_robust:.4f}) to beat plain GCV ({rmse_plain:.4f})"
+    )
+
+    # 3. Parameter validation guards
+    with pytest.raises(ValueError, match="volume_weight_power"):
+        recover_wave_speed(ct_clean, volume_weight_power=-1.0)
+    with pytest.raises(ValueError, match="anchor_weight"):
+        recover_wave_speed(ct_clean, anchor_weight=0.0)
+    with pytest.raises(ValueError, match="discrepancy_tau"):
+        recover_wave_speed(ct_clean, discrepancy_tau=-0.1)

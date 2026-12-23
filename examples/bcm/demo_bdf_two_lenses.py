@@ -65,7 +65,8 @@ from bcm import (
     WaveSolverWorkerFactory,
     assemble_connecting_matrix,
     build_spacetime_gram,
-    build_volume_rhs,
+    build_spacetime_sobolev_gram,
+    build_volume_rhs_from_dataset,
     check_discrete_reciprocity,
     check_generalized_spectrum,
     compute_boundary_distance_curve,
@@ -73,7 +74,7 @@ from bcm import (
     compute_support_mask,
     create_adapted_disk_with_arc_2d,
     estimate_operator_noise_norm,
-    inject_trace_noise,
+    inject_dataset_noise,
     make_first_arrival_provider,
     make_tau_cap,
     make_tau_slab,
@@ -148,13 +149,21 @@ def _load_or_record_tier(
     noise_level_rel: float = 0.0,
     noise_seed: int = 0,
     morozov_tau: float = 1.05,
+    bc_type: str = "neumann",
+    right_unclamped: int = 0,
+    reg_norm: str = "l2",
 ) -> _TierData:
     preset = TIER_PRESETS[tier_key]
     is_disc = acquisition_mode == "discrete_receivers"
-    h5_path: Path = preset["h5_discrete"] if is_disc else preset["h5"]
+    base_h5: Path = preset["h5_discrete"] if is_disc else preset["h5"]
+    h5_path = (
+        base_h5.with_name(base_h5.stem.replace("_traces", "_dton_traces") + base_h5.suffix)
+        if bc_type == "dirichlet"
+        else base_h5
+    )
 
     if h5_path.exists():
-        print(f"[{preset['label']}] Loading archived traces from {h5_path} ...", flush=True)
+        print(f"[{preset['label']}] Loading archived traces ({bc_type}) from {h5_path} ...", flush=True)
         ds = TraceDataset.load(h5_path)
         h_scale = float(ds.metadata.get("h_scale", preset["h_scale"]))
         h_min = float(ds.metadata.get("h_min", preset["h_min"]))
@@ -162,7 +171,7 @@ def _load_or_record_tier(
         control_degree = int(ds.metadata.get("control_degree", preset["control_degree"]))
     else:
         print(
-            f"[{preset['label']}] Recording traces (mode={acquisition_mode}) -> {h5_path} (workers={n_workers}) ...",
+            f"[{preset['label']}] Recording traces (bc={bc_type}, mode={acquisition_mode}) -> {h5_path} (workers={n_workers}) ...",
             flush=True,
         )
         h_scale = float(preset["h_scale"])
@@ -170,7 +179,9 @@ def _load_or_record_tier(
         h_max = float(preset["h_max"])
         control_degree = int(preset["control_degree"])
         basis_rec = CubicBSplineBasis(T=T_default, n_ts=int(preset["n_ts"]))
-        grid_rec = basis_rec.recording_grid(substeps_per_spline=int(preset["substeps"]))
+        sub_rec = 10 if bc_type == "dirichlet" else int(preset["substeps"])
+        grid_rec = basis_rec.recording_grid(substeps_per_spline=sub_rec)
+        r_tags = (1, 2) if bc_type == "dirichlet" else None
         if is_disc:
             q1_arc = CircularArcCurve((0.0, 0.0), 1.0, 0.0, 0.5 * math.pi, closed=False)
             geom_basis = GeometricBoundaryBasis.uniform(q1_arc, n_xs=int(preset["n_xs"]), degree=control_degree)
@@ -191,6 +202,8 @@ def _load_or_record_tier(
                 acquisition_mode="discrete_receivers",
                 geom_basis=geom_basis,
                 receiver_oversampling=2.0,
+                bc_type=bc_type,  # type: ignore[arg-type]
+                receiver_aperture_tags=r_tags,
             )
         else:
             factory = WaveSolverWorkerFactory(
@@ -210,13 +223,15 @@ def _load_or_record_tier(
                 gamma_tags=1,
                 acquisition_mode="exact_galerkin",
                 control_degree=control_degree,
+                bc_type=bc_type,  # type: ignore[arg-type]
+                receiver_aperture_tags=r_tags,
             )
         ds = record_response_tensor(
             basis_rec,
             grid_rec,
             worker_factory=factory,
             n_workers=n_workers,
-            store_receiver_traces=is_disc,
+            store_receiver_traces=(is_disc and bc_type == "neumann"),
             archive_path=h5_path,
             metadata={
                 "geometry": "unit_disk_p2_quarter_arc_two_lenses",
@@ -229,12 +244,11 @@ def _load_or_record_tier(
             },
         )
 
-    D_use = inject_trace_noise(ds.D, noise_level_rel, seed=noise_seed).D_noisy
-    U_use = (
-        inject_trace_noise(ds.U_rec, noise_level_rel, seed=noise_seed + 101).D_noisy
-        if ds.U_rec is not None
-        else None
-    )
+    if right_unclamped != 0:
+        ds = ds.with_right_unclamped(int(right_unclamped))
+    ds_use, _ = inject_dataset_noise(ds, noise_level_rel, seed=noise_seed)
+    D_use = ds_use.D
+    U_use = ds_use.U_rec
     recip = check_discrete_reciprocity(D_use)
     basis = ds.basis
     grid = ds.grid
@@ -259,6 +273,7 @@ def _load_or_record_tier(
             facet_tags=bundle.facet_tags,
             gamma_tags=1,
             control_degree=control_degree,
+            zero_endpoints=(bc_type == "dirichlet"),
         )
         if cs.n_xs != ds.n_xs or float(np.max(np.abs(cs.dof_coords - ds.dof_coords))) > 1e-10:
             raise RuntimeError(
@@ -267,8 +282,17 @@ def _load_or_record_tier(
             )
 
     conn = assemble_connecting_matrix(D_use, basis, grid, quadrature="simpson")
-    G = build_spacetime_gram(basis.gram_matrix(), cs.G_x)
-    b = build_volume_rhs(basis, cs.b_x)
+    if reg_norm == "h1":
+        h_x_c = float(cs.h_panel) if hasattr(cs, "h_panel") else float(
+            np.median(np.sort(np.linalg.norm(cs.dof_coords[:, None, :2] - cs.dof_coords[None, :, :2], axis=2), axis=1)[:, 1])
+        )
+        G = build_spacetime_sobolev_gram(
+            basis.gram_matrix(), cs.G_x, basis.stiffness_matrix(), cs.K_x,
+            beta_t=0.0, beta_x=(2.0 * h_x_c) ** 2,
+        )
+    else:
+        G = build_spacetime_gram(basis.gram_matrix(), cs.G_x)
+    b = build_volume_rhs_from_dataset(ds_use, quadrature="simpson")
     spec_full = check_generalized_spectrum(conn.K_tilde, G)
     est_op = estimate_operator_noise_norm(
         basis, grid, G, method="from_antisymmetric", D=D_use, n_draws=3, seed=5
@@ -285,6 +309,7 @@ def _load_or_record_tier(
         G_x=cs.G_x,
         U_rec=U_use,
         receiver_coords=ds.receiver_coords,
+        bc_type=bc_type,  # type: ignore[arg-type]
     )
     data_lookup = BoundaryDistanceLookup.from_provider(
         fa.pts_gamma, make_first_arrival_provider(fa), is_exact_metric=False
@@ -854,6 +879,12 @@ def main() -> None:
         help="Principled ground-truth-free alpha selection rule (default: l_curve floored by operator noise)",
     )
     parser.add_argument(
+        "--bc-type",
+        choices=("neumann", "dirichlet"),
+        default="neumann",
+        help="Boundary data type: 'neumann' (N-to-D, default) or 'dirichlet' (D-to-N)",
+    )
+    parser.add_argument(
         "--acquisition-mode",
         choices=("discrete_receivers", "exact_galerkin"),
         default="discrete_receivers",
@@ -877,6 +908,18 @@ def main() -> None:
     parser.add_argument("--n-receivers", type=int, default=13, help="Number of receiver points along Q1 arc Gamma")
     parser.add_argument("--support-mode", choices=("centered", "nodal", "strict"), default="centered")
     parser.add_argument("--xtol", type=float, default=2e-3, help="1D bisection tolerance")
+    parser.add_argument(
+        "--right-unclamped",
+        type=int,
+        default=0,
+        help="Number of right-endpoint temporal splines crossing t=T (0=clamped default; peak-at-T sweet spot is (p+1)//2, e.g. 2 for cubic).",
+    )
+    parser.add_argument(
+        "--reg-norm",
+        choices=("l2", "h1"),
+        default="l2",
+        help="Tikhonov penalty norm: 'l2' (default) or space-time Sobolev 'h1'.",
+    )
     parser.add_argument("--workers", type=int, default=min(14, max(1, os.cpu_count() or 1)))
     parser.add_argument("--output-dir", type=Path, default=Path("outputs"))
     parser.add_argument(
@@ -894,8 +937,14 @@ def main() -> None:
 
     out_dir: Path = args.output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
+    bc_type: str = args.bc_type
+    bc_suffix = "_dton" if bc_type == "dirichlet" else ""
+    extra_sfx = (f"_u{args.right_unclamped}" if args.right_unclamped > 0 else "") + (
+        "_h1" if args.reg_norm == "h1" else ""
+    )
+    out_sfx = f"{bc_suffix}{extra_sfx}"
     results_npz: Path = (
-        args.results_npz if args.results_npz is not None else out_dir / "bdf_two_lenses_results.npz"
+        args.results_npz if args.results_npz is not None else out_dir / f"bdf_two_lenses{out_sfx}_results.npz"
     )
 
     if args.plot_only:
@@ -905,7 +954,7 @@ def main() -> None:
             theta_y=theta_y,
             h_cap=h_cap,
             alpha_method=alpha_method,
-            out_path=out_dir / "bdf_two_lenses_tier_comparison.png",
+            out_path=out_dir / f"bdf_two_lenses{out_sfx}_tier_comparison.png",
             acquisition_mode=acq_mode_saved,
             trace_noise_rel=noise_saved,
         )
@@ -914,14 +963,14 @@ def main() -> None:
             theta_y=theta_y,
             h_cap=h_cap,
             alpha_method=alpha_method,
-            out_path=out_dir / "bdf_two_lenses_polar.png",
+            out_path=out_dir / f"bdf_two_lenses{out_sfx}_polar.png",
             acquisition_mode=acq_mode_saved,
             trace_noise_rel=noise_saved,
         )
         return
 
     print("=" * 78)
-    print("Two-Lens Curved Disk BDF Demo: Auto alpha-Selection & Baseline vs. Tier 3")
+    print(f"Two-Lens Curved Disk BDF Demo ({bc_type}): Auto alpha-Selection & Baseline vs. Tier 3")
     print("=" * 78)
 
     # 1. Load both BC tiers (reusing archived HDF5 trace datasets)
@@ -934,6 +983,9 @@ def main() -> None:
             noise_level_rel=args.trace_noise_rel,
             noise_seed=args.noise_seed,
             morozov_tau=args.morozov_tau,
+            bc_type=bc_type,
+            right_unclamped=args.right_unclamped,
+            reg_norm=args.reg_norm,
         )
         for key in ("baseline", "tier3")
     }
@@ -1104,7 +1156,7 @@ def main() -> None:
                     first_depth_sel,
                     s_ref=s_val,
                     alpha_method=args.alpha_method,
-                    out_path=out_dir / "bdf_two_lenses_alpha_selection.png",
+                    out_path=out_dir / f"bdf_two_lenses{out_sfx}_alpha_selection.png",
                     acquisition_mode=args.acquisition_mode,
                     trace_noise_rel=args.trace_noise_rel,
                 )
@@ -1136,7 +1188,7 @@ def main() -> None:
         theta_y=theta_y,
         h_cap=float(args.h),
         alpha_method=args.alpha_method,
-        out_path=out_dir / "bdf_two_lenses_tier_comparison.png",
+        out_path=out_dir / f"bdf_two_lenses{out_sfx}_tier_comparison.png",
         acquisition_mode=args.acquisition_mode,
         trace_noise_rel=args.trace_noise_rel,
     )
@@ -1145,7 +1197,7 @@ def main() -> None:
         theta_y=theta_y,
         h_cap=float(args.h),
         alpha_method=args.alpha_method,
-        out_path=out_dir / "bdf_two_lenses_polar.png",
+        out_path=out_dir / f"bdf_two_lenses{out_sfx}_polar.png",
         acquisition_mode=args.acquisition_mode,
         trace_noise_rel=args.trace_noise_rel,
     )

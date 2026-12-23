@@ -1,8 +1,10 @@
-"""Uniformly shifted cubic B-spline temporal basis, exact Gram matrix, and Blagoveshchenskii kernels."""
+"""Uniformly shifted cardinal B-spline temporal basis (degree p >= 3), exact Gram/stiffness matrices, and Blagoveshchenskii kernels."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from fractions import Fraction
+from functools import lru_cache
 import math
 
 import numpy as np
@@ -17,13 +19,223 @@ _BSPLINE3_GRAM_DIAG = (
     1.0 / 5040.0,
 )
 
-# Exact derivative inner products int_R B'_3(xi) B'_3(xi - d) dxi for d = 0, 1, 2, 3
+# Exact first-derivative inner products int_R B_3'(xi) B_3'(xi - d) dxi for d = 0, 1, 2, 3
+# Note row sum = 2/3 + 2 * (-1/8 - 1/5 - 1/120) = 2/3 - 2/3 = 0.
 _BSPLINE3_STIFF_DIAG = (
     2.0 / 3.0,
     -1.0 / 8.0,
     -1.0 / 5.0,
     -1.0 / 120.0,
 )
+
+def _validate_spline_degree(degree: int) -> int:
+    p = int(degree)
+    if p < 2:
+        raise ValueError(f"Temporal B-spline degree must be >= 2 (recommended 3, 4, or 5), got {degree}.")
+    return p
+
+
+@lru_cache(maxsize=32)
+def _cardinal_bspline_at_integers_exact(degree: int) -> tuple[Fraction, ...]:
+    """Return exact rational values ``(B_p(0), B_p(1), ..., B_p(p))`` via Cox-de Boor."""
+    v = [Fraction(1, 1)]
+    for r in range(1, degree + 1):
+        nxt = [Fraction(0, 1)] * (r + 1)
+        for j in range(r + 1):
+            acc = Fraction(0, 1)
+            if j < r:
+                acc += Fraction(j, r) * v[j]
+            if j > 0:
+                acc += Fraction(r + 1 - j, r) * v[j - 1]
+            nxt[j] = acc
+        v = nxt
+    return tuple(v)
+
+
+@lru_cache(maxsize=32)
+def cardinal_bspline_gram_diags(degree: int = 3) -> tuple[float, ...]:
+    """Return exact inner products ``int_R B_p(xi) B_p(xi - d) dxi = B_{2p+1}(p + 1 + d)`` for ``d = 0..p``."""
+    p = _validate_spline_degree(degree)
+    if p == 3:
+        return _BSPLINE3_GRAM_DIAG
+    b_vals = _cardinal_bspline_at_integers_exact(2 * p + 1)
+    return tuple(float(b_vals[p + 1 + d]) for d in range(p + 1))
+
+
+@lru_cache(maxsize=32)
+def cardinal_bspline_stiffness_diags(degree: int = 3) -> tuple[float, ...]:
+    """Return exact ``H^1`` stiffness entries ``int_R B_p'(xi) B_p'(xi - d) dxi`` for ``d = 0..p``.
+
+    Uses ``B_p'(xi) = B_{p-1}(xi) - B_{p-1}(xi - 1)`` so
+    ``int B_p'(xi) B_p'(xi - d) dxi = 2 B_{2p-1}(p + d) - B_{2p-1}(p + d - 1) - B_{2p-1}(p + d + 1)``.
+    """
+    p = _validate_spline_degree(degree)
+    if p == 3:
+        return _BSPLINE3_STIFF_DIAG
+    b_vals = _cardinal_bspline_at_integers_exact(2 * p - 1)
+    n_b = len(b_vals)
+
+    def _get(idx: int) -> Fraction:
+        return b_vals[idx] if 0 <= idx < n_b else Fraction(0, 1)
+
+    return tuple(
+        float(2 * _get(p + d) - _get(p + d - 1) - _get(p + d + 1))
+        for d in range(p + 1)
+    )
+
+
+def _cox_de_boor_unit_scalar(u: float, degree: int) -> list[float]:
+    """Compute ``[B_p(j + u) for j in range(p + 1)]`` for ``u in [0, 1)`` with zero cancellation."""
+    v = [1.0]
+    for r in range(1, degree + 1):
+        inv_r = 1.0 / float(r)
+        nxt = [0.0] * (r + 1)
+        nxt[0] = (u * inv_r) * v[0]
+        for j in range(1, r):
+            nxt[j] = ((float(j) + u) * v[j] + (float(r + 1 - j) - u) * v[j - 1]) * inv_r
+        nxt[r] = ((1.0 - u) * inv_r) * v[r - 1]
+        v = nxt
+    return v
+
+
+def _cox_de_boor_unit_array(u: np.ndarray, degree: int) -> list[np.ndarray]:
+    """Vectorized ``[B_p(j + u) for j in range(p + 1)]`` for ``u in [0, 1)``."""
+    v = [np.ones_like(u, dtype=np.float64)]
+    for r in range(1, degree + 1):
+        inv_r = 1.0 / float(r)
+        nxt: list[np.ndarray] = [None] * (r + 1)  # type: ignore[list-item]
+        nxt[0] = (u * inv_r) * v[0]
+        for j in range(1, r):
+            nxt[j] = ((float(j) + u) * v[j] + (float(r + 1 - j) - u) * v[j - 1]) * inv_r
+        nxt[r] = ((1.0 - u) * inv_r) * v[r - 1]
+        v = nxt
+    return v
+
+
+def eval_cardinal_bspline(xi: float | np.ndarray, degree: int = 3) -> float | np.ndarray:
+    """Evaluate the reference cardinal B-spline ``B_p(xi)`` supported on ``[0, p + 1]`` in ``float64``."""
+    p = int(degree)
+    if p == 3:
+        return eval_cubic_bspline(xi)
+    if p < 0:
+        raise ValueError(f"degree must be >= 0, got {degree}")
+
+    sup = float(p + 1)
+    is_scalar = np.isscalar(xi)
+    if is_scalar:
+        x = float(xi)
+        if p == 0:
+            return 1.0 if (0.0 <= x < 1.0) else 0.0
+        if x <= 0.0 or x >= sup:
+            return 0.0
+        k = int(math.floor(x))
+        if k < 0 or k > p:
+            return 0.0
+        return float(_cox_de_boor_unit_scalar(x - float(k), p)[k])
+
+    arr = np.asarray(xi, dtype=np.float64)
+    out = np.zeros_like(arr, dtype=np.float64)
+    if p == 0:
+        out[(arr >= 0.0) & (arr < 1.0)] = 1.0
+        return out
+    mask = (arr > 0.0) & (arr < sup)
+    if not np.any(mask):
+        return out
+    xm = arr[mask]
+    k_arr = np.floor(xm).astype(np.int64)
+    u = xm - k_arr
+    vals = _cox_de_boor_unit_array(u, p)
+    res = np.zeros_like(xm, dtype=np.float64)
+    for j in range(p + 1):
+        mj = k_arr == j
+        if np.any(mj):
+            res[mj] = vals[j][mj]
+    out[mask] = res
+    return out
+
+
+def eval_cardinal_bspline_d1(xi: float | np.ndarray, degree: int = 3) -> float | np.ndarray:
+    """Evaluate exact first derivative ``B_p'(xi) = B_{p-1}(xi) - B_{p-1}(xi - 1)``."""
+    p = _validate_spline_degree(degree)
+    if p == 3:
+        return eval_cubic_bspline_d1(xi)
+    if np.isscalar(xi):
+        x = float(xi)
+        if x <= 0.0 or x >= float(p + 1):
+            return 0.0
+        return float(eval_cardinal_bspline(x, p - 1)) - float(eval_cardinal_bspline(x - 1.0, p - 1))
+    arr = np.asarray(xi, dtype=np.float64)
+    return np.asarray(eval_cardinal_bspline(arr, p - 1), dtype=np.float64) - np.asarray(
+        eval_cardinal_bspline(arr - 1.0, p - 1), dtype=np.float64
+    )
+
+
+def eval_cardinal_bspline_d2(xi: float | np.ndarray, degree: int = 3) -> float | np.ndarray:
+    """Evaluate exact second derivative ``B_p''(xi) = B_{p-2}(xi) - 2 B_{p-2}(xi - 1) + B_{p-2}(xi - 2)``."""
+    p = _validate_spline_degree(degree)
+    if p == 3:
+        return eval_cubic_bspline_d2(xi)
+    if np.isscalar(xi):
+        x = float(xi)
+        if x <= 0.0 or x >= float(p + 1):
+            return 0.0
+        return (
+            float(eval_cardinal_bspline(x, p - 2))
+            - 2.0 * float(eval_cardinal_bspline(x - 1.0, p - 2))
+            + float(eval_cardinal_bspline(x - 2.0, p - 2))
+        )
+    arr = np.asarray(xi, dtype=np.float64)
+    return (
+        np.asarray(eval_cardinal_bspline(arr, p - 2), dtype=np.float64)
+        - 2.0 * np.asarray(eval_cardinal_bspline(arr - 1.0, p - 2), dtype=np.float64)
+        + np.asarray(eval_cardinal_bspline(arr - 2.0, p - 2), dtype=np.float64)
+    )
+
+
+def eval_cardinal_bspline_antiderivative(
+    xi: float | np.ndarray, degree: int = 3
+) -> float | np.ndarray:
+    """Evaluate exact ``I_p(xi) = int_0^xi B_p(u) du`` (``0`` for ``xi <= 0``, ``1`` for ``xi >= p + 1``).
+
+    Uses the exact identity ``I_p(k + u) = sum_{j=0}^k B_{p+1}(j + u)`` for ``0 <= k <= p`` and
+    ``u in [0, 1)``, which sums strictly non-negative Cox-de Boor values with zero cancellation.
+    """
+    p = _validate_spline_degree(degree)
+    if p == 3:
+        return eval_cubic_bspline_antiderivative(xi)
+
+    sup = float(p + 1)
+    is_scalar = np.isscalar(xi)
+    if is_scalar:
+        x = float(xi)
+        if x <= 0.0:
+            return 0.0
+        if x >= sup:
+            return 1.0
+        k = int(math.floor(x))
+        vals = _cox_de_boor_unit_scalar(x - float(k), p + 1)
+        return float(sum(vals[: k + 1]))
+
+    arr = np.asarray(xi, dtype=np.float64)
+    out = np.zeros_like(arr, dtype=np.float64)
+    out[arr >= sup] = 1.0
+    mask = (arr > 0.0) & (arr < sup)
+    if not np.any(mask):
+        return out
+    xm = arr[mask]
+    k_arr = np.floor(xm).astype(np.int64)
+    u = xm - k_arr
+    vals = _cox_de_boor_unit_array(u, p + 1)
+    # Cumulative sums S[k] = sum_{j=0}^k B_{p+1}(j + u)
+    cum = np.zeros_like(xm, dtype=np.float64)
+    res = np.zeros_like(xm, dtype=np.float64)
+    for j in range(p + 1):
+        cum = cum + vals[j]
+        mj = k_arr == j
+        if np.any(mj):
+            res[mj] = cum[mj]
+    out[mask] = res
+    return out
 
 
 def eval_cubic_bspline(xi: float | np.ndarray) -> float | np.ndarray:
@@ -68,8 +280,45 @@ def eval_cubic_bspline(xi: float | np.ndarray) -> float | np.ndarray:
     return out
 
 
-def eval_cubic_bspline_derivative(xi: float | np.ndarray) -> float | np.ndarray:
-    """Evaluate exact first derivative ``B'_3(xi)`` (piecewise quadratic on ``[0, 4]``) in ``float64``."""
+def eval_cubic_bspline_d2(xi: float | np.ndarray) -> float | np.ndarray:
+    """Evaluate exact second derivative ``B_3''(xi)`` (continuous piecewise linear on ``[0, 4]``)."""
+    is_scalar = np.isscalar(xi)
+    if is_scalar:
+        x = float(xi)
+        if x <= 0.0 or x >= 4.0:
+            return 0.0
+        if x < 1.0:
+            return x
+        if x < 2.0:
+            return 4.0 - 3.0 * x
+        if x < 3.0:
+            return 3.0 * x - 8.0
+        return 4.0 - x
+
+    arr = np.asarray(xi, dtype=np.float64)
+    out = np.zeros_like(arr, dtype=np.float64)
+
+    m0 = (arr > 0.0) & (arr < 1.0)
+    if np.any(m0):
+        out[m0] = arr[m0]
+
+    m1 = (arr >= 1.0) & (arr < 2.0)
+    if np.any(m1):
+        out[m1] = 4.0 - 3.0 * arr[m1]
+
+    m2 = (arr >= 2.0) & (arr < 3.0)
+    if np.any(m2):
+        out[m2] = 3.0 * arr[m2] - 8.0
+
+    m3 = (arr >= 3.0) & (arr < 4.0)
+    if np.any(m3):
+        out[m3] = 4.0 - arr[m3]
+
+    return out
+
+
+def eval_cubic_bspline_d1(xi: float | np.ndarray) -> float | np.ndarray:
+    """Evaluate exact first derivative ``B_3'(xi)`` (``C^1`` piecewise quadratic on ``[0, 4]``)."""
     is_scalar = np.isscalar(xi)
     if is_scalar:
         x = float(xi)
@@ -78,9 +327,9 @@ def eval_cubic_bspline_derivative(xi: float | np.ndarray) -> float | np.ndarray:
         if x < 1.0:
             return 0.5 * x * x
         if x < 2.0:
-            return ((-3.0 * x + 8.0) * x - 4.0) * 0.5
+            return (-1.5 * x + 4.0) * x - 2.0
         if x < 3.0:
-            return ((3.0 * x - 16.0) * x + 20.0) * 0.5
+            return (1.5 * x - 8.0) * x + 10.0
         u = 4.0 - x
         return -0.5 * u * u
 
@@ -95,12 +344,12 @@ def eval_cubic_bspline_derivative(xi: float | np.ndarray) -> float | np.ndarray:
     m1 = (arr >= 1.0) & (arr < 2.0)
     if np.any(m1):
         x = arr[m1]
-        out[m1] = ((-3.0 * x + 8.0) * x - 4.0) * 0.5
+        out[m1] = (-1.5 * x + 4.0) * x - 2.0
 
     m2 = (arr >= 2.0) & (arr < 3.0)
     if np.any(m2):
         x = arr[m2]
-        out[m2] = ((3.0 * x - 16.0) * x + 20.0) * 0.5
+        out[m2] = (1.5 * x - 8.0) * x + 10.0
 
     m3 = (arr >= 3.0) & (arr < 4.0)
     if np.any(m3):
@@ -110,6 +359,36 @@ def eval_cubic_bspline_derivative(xi: float | np.ndarray) -> float | np.ndarray:
     return out
 
 
+# Backwards-compatible alias for wave-focusing callers
+eval_cubic_bspline_derivative = eval_cubic_bspline_d1
+
+
+def bspline_d1(
+    t: float | np.ndarray, dt_s: float, degree: int = 3
+) -> float | np.ndarray:
+    """Evaluate exact ``psi_0'(t) = (1 / dt_s) * B_p'(t / dt_s)`` in ``float64``."""
+    dt = float(dt_s)
+    if dt <= 0.0:
+        raise ValueError(f"dt_s must be positive, got {dt_s}")
+    inv_dt = 1.0 / dt
+    if np.isscalar(t):
+        return float(eval_cardinal_bspline_d1(float(t) / dt, degree=degree)) * inv_dt
+    arr = np.asarray(t, dtype=np.float64)
+    return np.asarray(eval_cardinal_bspline_d1(arr / dt, degree=degree), dtype=np.float64) * inv_dt
+
+
+def bspline_d2(
+    t: float | np.ndarray, dt_s: float, degree: int = 3
+) -> float | np.ndarray:
+    """Evaluate exact ``psi_0''(t) = (1 / dt_s^2) * B_p''(t / dt_s)`` in ``float64``."""
+    dt = float(dt_s)
+    if dt <= 0.0:
+        raise ValueError(f"dt_s must be positive, got {dt_s}")
+    inv_dt2 = 1.0 / (dt * dt)
+    if np.isscalar(t):
+        return float(eval_cardinal_bspline_d2(float(t) / dt, degree=degree)) * inv_dt2
+    arr = np.asarray(t, dtype=np.float64)
+    return np.asarray(eval_cardinal_bspline_d2(arr / dt, degree=degree), dtype=np.float64) * inv_dt2
 def eval_cubic_bspline_antiderivative(xi: float | np.ndarray) -> float | np.ndarray:
     """Evaluate exact ``I_3(xi) = int_0^xi B_3(u) du`` (piecewise degree-4, ``0`` for ``xi<=0``, ``1`` for ``xi>=4``)."""
     is_scalar = np.isscalar(xi)
@@ -162,26 +441,62 @@ class RecordingGrid:
 
 
 @dataclass(frozen=True)
-class CubicBSplineBasis:
-    """Uniformly shifted cubic B-spline control basis on ``[0, T]``.
+class BSplineBasis:
+    """Uniformly shifted cardinal B-spline control basis of degree ``p`` on ``[0, T]``.
 
-    Defines ``n_ts`` basis functions ``psi_i(t) = B_3((t - t_i) / dt_s)`` with
-    ``t_i = i * dt_s`` and ``dt_s = T / (n_ts + 3)`` so every basis function satisfies
-    ``supp(psi_i) = [t_i, t_i + 4 * dt_s] subset [0, T]``.
+    Defines ``n_ts`` basis functions ``psi_i(t) = B_p((t - t_i) / dt_s)`` with
+    ``t_i = i * dt_s`` and ``dt_s = T / n_intervals``, where
+    ``n_intervals = n_ts + degree - right_unclamped``.
+
+    - When ``right_unclamped == 0`` (default), every basis function satisfies
+      ``supp(psi_i) = [t_i, t_i + (p + 1) * dt_s] subset [0, T]`` and lies in ``H_0^p(0, T)``.
+    - When ``0 < right_unclamped <= degree``, the last ``right_unclamped`` splines cross ``t = T``
+      and ramp smoothly to zero on ``(T, T + right_unclamped * dt_s] subset (T, 2T]``, while all
+      splines still vanish smoothly at ``t = 0`` (quiescent initial data). At
+      ``right_unclamped == degree``, the basis forms an exact partition of unity right up to
+      ``t = T`` (eliminating the ``t = T`` boundary-layer standoff in D-to-N volume recovery and
+      enabling shallow wave caps down to ``tau = dt_s``).
+
+    Defaults to ``degree=3`` (cubic, ``C^2``, piecewise-linear ``psi_0''``); setting
+    ``degree=4`` (quartic, ``C^3``, ``C^1`` ``psi_0''``) or ``degree=5`` (quintic, ``C^4``,
+    ``C^2`` ``psi_0''``) suppresses high-frequency P2 optical dispersion excitation under D-to-N
+    Dirichlet lifting.
     """
 
     T: float
     n_ts: int
+    degree: int = 3
+    right_unclamped: int = 0
 
     def __post_init__(self) -> None:
         if self.T <= 0.0:
             raise ValueError(f"T must be strictly positive, got {self.T}")
         if self.n_ts < 1:
             raise ValueError(f"n_ts must be >= 1, got {self.n_ts}")
+        p = _validate_spline_degree(self.degree)
+        r = int(self.right_unclamped)
+        if r < 0 or r > p:
+            raise ValueError(
+                f"right_unclamped must satisfy 0 <= right_unclamped <= degree ({p}), got {self.right_unclamped}"
+            )
+        n_int = self.n_ts + p - r
+        if n_int < p + 1:
+            raise ValueError(
+                f"Need n_intervals = n_ts + degree - right_unclamped >= {p + 1} so psi_0 fits in [0, T] "
+                f"and ramp-down tails fit in [0, 2T], got {n_int}."
+            )
 
     @classmethod
-    def from_dt_s(cls, T: float, dt_s: float) -> CubicBSplineBasis:
-        """Construct from knot spacing ``dt_s`` (must divide ``T`` with ``T / dt_s >= 4``)."""
+    def from_dt_s(
+        cls, T: float, dt_s: float, degree: int = 3, right_unclamped: int = 0
+    ) -> BSplineBasis:
+        """Construct from knot spacing ``dt_s`` (must divide ``T`` with ``T / dt_s >= degree + 1``)."""
+        p = _validate_spline_degree(degree)
+        r = int(right_unclamped)
+        if r < 0 or r > p:
+            raise ValueError(
+                f"right_unclamped must satisfy 0 <= right_unclamped <= degree ({p}), got {right_unclamped}"
+            )
         if dt_s <= 0.0:
             raise ValueError(f"dt_s must be positive, got {dt_s}")
         ratio = T / dt_s
@@ -190,17 +505,19 @@ class CubicBSplineBasis:
             raise ValueError(
                 f"T={T} must be an integer multiple of dt_s={dt_s} (got ratio {ratio})."
             )
-        if n_intervals < 4:
-            raise ValueError(f"Need T / dt_s >= 4 for at least one spline, got {n_intervals}.")
-        return cls(T=float(T), n_ts=int(n_intervals - 3))
+        if n_intervals < p + 1:
+            raise ValueError(
+                f"Need T / dt_s >= {p + 1} for at least one degree-{p} spline, got {n_intervals}."
+            )
+        return cls(T=float(T), n_ts=int(n_intervals - p + r), degree=p, right_unclamped=r)
 
     @property
     def dt_s(self) -> float:
-        return self.T / float(self.n_ts + 3)
+        return self.T / float(self.n_intervals)
 
     @property
     def n_intervals(self) -> int:
-        return self.n_ts + 3
+        return self.n_ts + self.degree - self.right_unclamped
 
     @property
     def knots(self) -> np.ndarray:
@@ -209,25 +526,77 @@ class CubicBSplineBasis:
 
     @property
     def support_end_psi0(self) -> float:
-        """End of compact support ``4 * dt_s`` of the reference spline ``psi_0``."""
-        return 4.0 * self.dt_s
+        """End of compact support ``(degree + 1) * dt_s`` of the reference spline ``psi_0``."""
+        return float(self.degree + 1) * self.dt_s
+
+    @property
+    def min_active_tau(self) -> float:
+        """Minimum support duration ``(degree + 1 - right_unclamped) * dt_s`` activating >= 1 spline."""
+        return float(self.degree + 1 - self.right_unclamped) * self.dt_s
+
+    @property
+    def pulse_center(self) -> float:
+        """Symmetric center ``0.5 * (degree + 1) * dt_s`` of the reference spline ``psi_0``."""
+        return 0.5 * float(self.degree + 1) * self.dt_s
 
     def eval_psi0(self, t: float | np.ndarray) -> float | np.ndarray:
-        """Evaluate the reference spline ``psi_0(t) = B_3(t / dt_s)``."""
-        return eval_cubic_bspline(t / self.dt_s)
+        """Evaluate the reference spline ``psi_0(t) = B_p(t / dt_s)``."""
+        return eval_cardinal_bspline(t / self.dt_s, degree=self.degree)
+
+    def eval_psi0_d1(self, t: float | np.ndarray) -> float | np.ndarray:
+        """Evaluate the analytical first derivative ``psi_0'(t)`` of the reference spline."""
+        return bspline_d1(t, self.dt_s, degree=self.degree)
+
+    def eval_psi0_d2(self, t: float | np.ndarray) -> float | np.ndarray:
+        """Evaluate the analytical second derivative ``psi_0''(t)`` of the reference spline."""
+        return bspline_d2(t, self.dt_s, degree=self.degree)
 
     def eval_active(self, t: float) -> tuple[np.ndarray, np.ndarray]:
-        """Return ``(indices, values)`` of the at most 4 splines nonzero at scalar time ``t``."""
+        """Return ``(indices, values)`` of the at most ``degree + 1`` splines nonzero at scalar time ``t``."""
+        p = self.degree
         xi = float(t) / self.dt_s
-        if xi <= 0.0 or xi >= float(self.n_ts + 3):
+        if xi <= 0.0 or xi >= float(self.n_ts + p):
             return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64)
-        # Need 0 < xi - i < 4  <=>  xi - 4 < i < xi
-        i_min = max(0, int(math.floor(xi)) - 3)
-        i_max = min(self.n_ts - 1, int(math.floor(xi)))
+        # Need 0 < xi - i < p + 1  <=>  xi - (p + 1) < i < xi
+        k = int(math.floor(xi))
+        i_min = max(0, k - p)
+        i_max = min(self.n_ts - 1, k)
         if i_min > i_max:
             return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64)
         idx = np.arange(i_min, i_max + 1, dtype=np.int64)
-        vals = np.asarray(eval_cubic_bspline(xi - idx), dtype=np.float64)
+        if p == 3:
+            vals = np.asarray(eval_cubic_bspline(xi - idx), dtype=np.float64)
+        else:
+            b_u = _cox_de_boor_unit_scalar(xi - float(k), p)
+            vals = np.array([b_u[k - int(i)] for i in idx], dtype=np.float64)
+        mask = vals != 0.0
+        return idx[mask], vals[mask]
+
+    def eval_active_d2(self, t: float) -> tuple[np.ndarray, np.ndarray]:
+        """Return ``(indices, d2_values)`` of the at most ``degree + 1`` splines with nonzero ``psi_i''(t)``."""
+        p = self.degree
+        xi = float(t) / self.dt_s
+        if xi <= 0.0 or xi >= float(self.n_ts + p):
+            return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64)
+        k = int(math.floor(xi))
+        i_min = max(0, k - p)
+        i_max = min(self.n_ts - 1, k)
+        if i_min > i_max:
+            return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64)
+        idx = np.arange(i_min, i_max + 1, dtype=np.int64)
+        inv_dt2 = 1.0 / (self.dt_s * self.dt_s)
+        if p == 3:
+            vals = np.asarray(eval_cubic_bspline_d2(xi - idx), dtype=np.float64) * inv_dt2
+        else:
+            b_u = _cox_de_boor_unit_scalar(xi - float(k), p - 2)
+            n_b = len(b_u)
+            vals = np.empty(idx.size, dtype=np.float64)
+            for pos, i in enumerate(idx):
+                j = k - int(i)
+                v0 = b_u[j] if 0 <= j < n_b else 0.0
+                v1 = b_u[j - 1] if 0 <= j - 1 < n_b else 0.0
+                v2 = b_u[j - 2] if 0 <= j - 2 < n_b else 0.0
+                vals[pos] = (v0 - 2.0 * v1 + v2) * inv_dt2
         mask = vals != 0.0
         return idx[mask], vals[mask]
 
@@ -235,23 +604,30 @@ class CubicBSplineBasis:
         """Evaluate all ``n_ts`` basis functions at ``times``, returning shape ``(n_ts, len(times))``."""
         t_arr = np.asarray(times, dtype=np.float64).reshape(1, -1)
         t_i = self.knots.reshape(-1, 1)
-        return np.asarray(eval_cubic_bspline((t_arr - t_i) / self.dt_s), dtype=np.float64)
+        return np.asarray(
+            eval_cardinal_bspline((t_arr - t_i) / self.dt_s, degree=self.degree), dtype=np.float64
+        )
 
     def eval_derivative_matrix(self, times: np.ndarray) -> np.ndarray:
         """Evaluate all ``n_ts`` basis derivatives ``psi'_i(t)`` at ``times``, shape ``(n_ts, len(times))``."""
         t_arr = np.asarray(times, dtype=np.float64).reshape(1, -1)
         t_i = self.knots.reshape(-1, 1)
-        return np.asarray(
-            eval_cubic_bspline_derivative((t_arr - t_i) / self.dt_s), dtype=np.float64
-        ) / self.dt_s
+        return (
+            np.asarray(
+                eval_cardinal_bspline_d1((t_arr - t_i) / self.dt_s, degree=self.degree),
+                dtype=np.float64,
+            )
+            / self.dt_s
+        )
 
     def gram_matrix(self) -> sp.csc_matrix:
-        """Assemble the exact sparse 7-diagonal symmetric temporal Gram matrix ``G_t``."""
+        """Assemble the exact sparse ``(2p + 1)``-diagonal symmetric SPD temporal Gram matrix ``G_t`` on ``[0, T]``."""
         n = self.n_ts
         dt_s = self.dt_s
+        gram_diags = cardinal_bspline_gram_diags(self.degree)
         diags: list[np.ndarray] = []
         offsets: list[int] = []
-        for d, val in enumerate(_BSPLINE3_GRAM_DIAG):
+        for d, val in enumerate(gram_diags):
             if d >= n:
                 break
             entry = np.full(n - d, val * dt_s, dtype=np.float64)
@@ -260,32 +636,117 @@ class CubicBSplineBasis:
             if d > 0:
                 diags.append(entry)
                 offsets.append(-d)
-        return sp.diags(diags, offsets=offsets, shape=(n, n), format="csc", dtype=np.float64)
+        G_mat = sp.diags(diags, offsets=offsets, shape=(n, n), format="lil", dtype=np.float64)
+        if self.right_unclamped > 0:
+            # Only the bottom-right r x r block (splines crossing t = T) is truncated at T.
+            # On each unit knot subinterval [k, k+1], B_p(xi-i) B_p(xi-m) has degree 2p,
+            # so (p + 1)-point Gauss-Legendre integrates it exactly to machine precision.
+            r = self.right_unclamped
+            i_start = n - r
+            n_int = self.n_intervals
+            xq, wq = np.polynomial.legendre.leggauss(self.degree + 1)
+            uq = 0.5 * (xq + 1.0)
+            wq = 0.5 * wq
+            for i in range(i_start, n):
+                for m in range(i, n):
+                    acc = 0.0
+                    for k in range(m, n_int):
+                        bi = np.asarray(
+                            eval_cardinal_bspline((k - i) + uq, degree=self.degree), dtype=np.float64
+                        )
+                        bm = np.asarray(
+                            eval_cardinal_bspline((k - m) + uq, degree=self.degree), dtype=np.float64
+                        )
+                        acc += float(np.dot(wq, bi * bm))
+                    val_im = acc * dt_s
+                    G_mat[i, m] = val_im
+                    if i != m:
+                        G_mat[m, i] = val_im
+        return G_mat.tocsc()
 
     def stiffness_matrix(self) -> sp.csc_matrix:
-        """Assemble the exact sparse 7-diagonal symmetric temporal ``H^1`` semi-norm matrix ``S_t``."""
+        """Assemble the exact sparse ``(2p + 1)``-diagonal SPD temporal ``H^1`` stiffness matrix ``K_t`` on ``[0, T]``.
+
+        Entry ``(i, m)`` equals ``int_0^T psi_i'(t) psi_m'(t) dt``. Because every spline vanishes at
+        ``t = 0`` (and the basis is linearly independent on ``[0, T]``), ``K_t`` is strictly SPD
+        for both clamped and right-unclamped bases.
+        """
         n = self.n_ts
-        inv_dt_s = 1.0 / self.dt_s
+        inv_dt = 1.0 / self.dt_s
+        stiff_diags = cardinal_bspline_stiffness_diags(self.degree)
         diags: list[np.ndarray] = []
         offsets: list[int] = []
-        for d, val in enumerate(_BSPLINE3_STIFF_DIAG):
+        for d, val in enumerate(stiff_diags):
             if d >= n:
                 break
-            entry = np.full(n - d, val * inv_dt_s, dtype=np.float64)
+            entry = np.full(n - d, val * inv_dt, dtype=np.float64)
             diags.append(entry)
             offsets.append(d)
             if d > 0:
                 diags.append(entry)
                 offsets.append(-d)
-        return sp.diags(diags, offsets=offsets, shape=(n, n), format="csc", dtype=np.float64)
+        K_mat = sp.diags(diags, offsets=offsets, shape=(n, n), format="lil", dtype=np.float64)
+        if self.right_unclamped > 0:
+            r = self.right_unclamped
+            i_start = n - r
+            n_int = self.n_intervals
+            xq, wq = np.polynomial.legendre.leggauss(self.degree + 1)
+            uq = 0.5 * (xq + 1.0)
+            wq = 0.5 * wq
+            for i in range(i_start, n):
+                for m in range(i, n):
+                    acc = 0.0
+                    for k in range(m, n_int):
+                        di = np.asarray(
+                            eval_cardinal_bspline_d1((k - i) + uq, degree=self.degree), dtype=np.float64
+                        )
+                        dm = np.asarray(
+                            eval_cardinal_bspline_d1((k - m) + uq, degree=self.degree), dtype=np.float64
+                        )
+                        acc += float(np.dot(wq, di * dm))
+                    val_im = acc * inv_dt
+                    K_mat[i, m] = val_im
+                    if i != m:
+                        K_mat[m, i] = val_im
+        return K_mat.tocsc()
 
     def integral_vector(self) -> np.ndarray:
-        """Exact temporal integrals ``int_0^T psi_i(t) dt = dt_s`` for all ``i = 0, ..., n_ts - 1``."""
-        return np.full(self.n_ts, self.dt_s, dtype=np.float64)
+        """Exact temporal integrals ``int_0^T psi_i(t) dt`` for all ``i = 0, ..., n_ts - 1``."""
+        if self.right_unclamped == 0:
+            return np.full(self.n_ts, self.dt_s, dtype=np.float64)
+        return self.dt_s * np.asarray(
+            eval_cardinal_bspline_antiderivative(
+                (self.T - self.knots) / self.dt_s, degree=self.degree
+            ),
+            dtype=np.float64,
+        )
 
     def volume_rhs(self) -> np.ndarray:
-        """Exact temporal RHS vector ``int_0^T (T - t) psi_i(t) dt = dt_s * (T - t_i - 2 * dt_s)``."""
-        return self.dt_s * (self.T - self.knots - 2.0 * self.dt_s)
+        """Exact temporal RHS vector ``b_t[i] = int_0^T (T - t) psi_i(t) dt``.
+
+        Equals ``dt_s * (T - t_i - 0.5*(p+1)*dt_s)`` for splines supported in ``[0, T]``, and
+        truncates the integral exactly at ``t = T`` for the last ``right_unclamped`` splines.
+        """
+        out = self.dt_s * (self.T - self.knots - self.pulse_center)
+        if self.right_unclamped > 0:
+            r = self.right_unclamped
+            n = self.n_ts
+            i_start = n - r
+            n_int = self.n_intervals
+            dt2 = self.dt_s * self.dt_s
+            xq, wq = np.polynomial.legendre.leggauss(self.degree + 1)
+            uq = 0.5 * (xq + 1.0)
+            wq = 0.5 * wq
+            for i in range(i_start, n):
+                acc = 0.0
+                for k in range(i, n_int):
+                    xi_q = float(k) + uq
+                    bi = np.asarray(
+                        eval_cardinal_bspline(xi_q - float(i), degree=self.degree), dtype=np.float64
+                    )
+                    acc += float(np.dot(wq, (float(n_int) - xi_q) * bi))
+                out[i] = acc * dt2
+        return out
 
     def recording_grid(self, substeps_per_spline: int = 10) -> RecordingGrid:
         """Create a uniform recording grid on ``[0, 2T]`` with ``dt_r = dt_s / substeps_per_spline``."""
@@ -307,6 +768,10 @@ class CubicBSplineBasis:
             shifts=shifts,
             times=times,
         )
+
+
+# Backwards-compatible alias: CubicBSplineBasis(T, n_ts) defaults to degree=3 and accepts degree=4, 5, ...
+CubicBSplineBasis = BSplineBasis
 
 
 def quadrature_weights(n_points: int, dt_r: float, rule: str = "simpson") -> np.ndarray:
@@ -364,15 +829,31 @@ def build_blagoveshchenskii_kernels(
     s = grid.times
     s_folded = np.minimum(s, 2.0 * basis.T - s).reshape(1, -1)
     psi_raw = 0.5 * dt_s * np.asarray(
-        eval_cubic_bspline_antiderivative((s_folded - t_i) / dt_s), dtype=np.float64
+        eval_cardinal_bspline_antiderivative((s_folded - t_i) / dt_s, degree=basis.degree),
+        dtype=np.float64,
     )
     w_2T = quadrature_weights(grid.n_tr, grid.dt_r, rule=quadrature)
     Psi = psi_raw * w_2T.reshape(1, -1)
 
-    # Term 2 kernel on [0, T]: 0.5 * int_t^T psi_i(s) ds = 0.5 * dt_s * (1 - I_3((t - t_i)/dt_s))
+    # Term 2 kernel on [0, T]: 0.5 * int_t^{2T - t} psi_i(s) ds
+    #   = 0.5 * dt_s * (I_p((2T - t - t_i)/dt_s) - I_p((t - t_i)/dt_s))
+    # Reduces identically to 1.0 - I_p((t - t_i)/dt_s) when supp(psi_i) subset [0, T].
     t_T = grid.times_T.reshape(1, -1)
+    if basis.right_unclamped == 0:
+        upper_term: float | np.ndarray = 1.0
+    else:
+        upper_term = np.asarray(
+            eval_cardinal_bspline_antiderivative(
+                (2.0 * basis.T - t_T - t_i) / dt_s, degree=basis.degree
+            ),
+            dtype=np.float64,
+        )
     phi_raw = 0.5 * dt_s * (
-        1.0 - np.asarray(eval_cubic_bspline_antiderivative((t_T - t_i) / dt_s), dtype=np.float64)
+        upper_term
+        - np.asarray(
+            eval_cardinal_bspline_antiderivative((t_T - t_i) / dt_s, degree=basis.degree),
+            dtype=np.float64,
+        )
     )
     w_T = quadrature_weights(grid.n_tr_T, grid.dt_r, rule=quadrature)
     Phi = phi_raw * w_T.reshape(1, -1)

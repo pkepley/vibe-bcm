@@ -39,8 +39,11 @@ from bcm import (
     WaveSolverForwardAdapter,
     WaveSolverWorkerFactory,
     assemble_connecting_matrix,
+    assemble_dirichlet_prolongation,
+    assemble_dirichlet_receiver_weights,
     build_spacetime_gram,
-    build_volume_rhs,
+    build_spacetime_sobolev_gram,
+    build_volume_rhs_from_dataset,
     check_blagoveshchenskii_identity,
     check_connecting_matrix_spectrum,
     check_discrete_reciprocity,
@@ -49,8 +52,9 @@ from bcm import (
     create_adapted_quarter_annulus_2d,
     estimate_operator_noise_norm,
     estimate_volume_curve,
-    inject_trace_noise,
+    inject_dataset_noise,
     record_response_tensor,
+    relative_alpha_metrics,
 )
 from wave_solver import SolverConfig, TimeStepperConfig, WaveProblem, WaveSolver, create_adapted_disk_2d
 
@@ -63,13 +67,14 @@ def _build_disk_components(
     h_scale: float,
     method: str,
     coarse_factor: int | None = None,
+    bc_type: str = "neumann",
 ) -> tuple[WaveSolverForwardAdapter, BoundaryControlSpace, CubicBSplineBasis]:
     basis = CubicBSplineBasis(T=T, n_ts=n_ts)
     grid = basis.recording_grid(substeps_per_spline=substeps_per_spline)
     dt_fem = grid.dt_r / float(substeps_per_record)
 
     bundle = create_adapted_disk_2d(h_scale=h_scale, mesh_order=2, comm=MPI.COMM_SELF)
-    problem = WaveProblem(mesh=bundle.mesh, c=1.0)
+    problem = WaveProblem(mesh=bundle.mesh, c=1.0, bc_type=bc_type)  # type: ignore[arg-type]
     factories = {
         "average_acceleration": TimeStepperConfig.average_acceleration,
         "suzuki4": TimeStepperConfig.suzuki4,
@@ -99,7 +104,17 @@ def _build_disk_components(
             gamma_tags=1,
             control_degree=1,
         )
-    return WaveSolverForwardAdapter(solver), cs, basis
+    adapter = WaveSolverForwardAdapter(solver)
+    if bc_type == "dirichlet":
+        blk = solver.dirichlet_blocks
+        assert blk is not None
+        adapter.P_dirichlet = assemble_dirichlet_prolongation(
+            bundle.mesh, solver.V, cs, blk.boundary_dofs, facet_tags=bundle.facet_tags, gamma_tags=1
+        )
+        adapter.Phi_R_dirichlet = assemble_dirichlet_receiver_weights(
+            bundle.mesh, solver.V, blk.boundary_dofs, facet_tags=bundle.facet_tags, receiver_tags=1, pde_form="divergence"
+        )
+    return adapter, cs, basis
 
 
 def main() -> None:
@@ -107,19 +122,128 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=4, help="Number of single-core spawn workers")
     parser.add_argument("--h-scale", type=float, default=0.14, help="Disk mesh size scale")
     parser.add_argument("--n-ts", type=int, default=33, help="Number of temporal cubic B-splines")
+    parser.add_argument(
+        "--bc-type",
+        choices=("neumann", "dirichlet"),
+        default="neumann",
+        help="Boundary data type: 'neumann' (N-to-D, default) or 'dirichlet' (D-to-N)",
+    )
+    parser.add_argument(
+        "--right-unclamped",
+        type=int,
+        default=0,
+        help="Number of right-endpoint temporal splines crossing t=T (0=clamped default; peak-at-T sweet spot is (p+1)//2, e.g. 2 for cubic).",
+    )
+    parser.add_argument(
+        "--reg-norm",
+        choices=("l2", "h1"),
+        default="l2",
+        help="Tikhonov penalty norm for discrete-basis volume sweep: 'l2' (default) or space-time Sobolev 'h1'.",
+    )
+    parser.add_argument(
+        "--discrete-only",
+        action="store_true",
+        help="Skip Sections 1-5 and run only Section 6 discrete-basis volume & noise sweep (reusing cached HDF5 if present).",
+    )
     parser.add_argument("--output-dir", type=Path, default=Path("outputs"), help="Output directory")
     args = parser.parse_args()
 
     out_dir: Path = args.output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
+    bc_type: str = args.bc_type
+    bc_suffix = "_dton" if bc_type == "dirichlet" else ""
+    extra_sfx = (f"_u{args.right_unclamped}" if args.right_unclamped > 0 else "") + (
+        "_h1" if args.reg_norm == "h1" else ""
+    )
 
     T = 1.2
-    substeps_per_spline = 8
+    substeps_per_spline = 10 if bc_type == "dirichlet" else 8
     basis = CubicBSplineBasis(T=T, n_ts=args.n_ts)
     grid = basis.recording_grid(substeps_per_spline=substeps_per_spline)
+    tau_grid = np.linspace(0.25, 1.15, 19)
+    exact_vols = np.array([math.pi * t * (2.0 - t) if t < 1.0 else math.pi for t in tau_grid])
+
+    if args.discrete_only:
+        disc_h5 = out_dir / f"bcm_disk_discrete{bc_suffix}_traces.h5"
+        if not disc_h5.exists():
+            raise FileNotFoundError(f"--discrete-only requires cached archive {disc_h5}")
+        ds_disc = TraceDataset.load(disc_h5)
+        if args.right_unclamped != 0:
+            ds_disc = ds_disc.with_right_unclamped(int(args.right_unclamped))
+        assert ds_disc.control_basis is not None
+        basis_d = ds_disc.basis
+        grid_d = ds_disc.grid
+        if args.reg_norm == "h1":
+            bx_d = (2.0 * float(ds_disc.control_basis.h_panel)) ** 2
+            G_disc = build_spacetime_sobolev_gram(
+                basis_d.gram_matrix(), ds_disc.control_basis.G_x, basis_d.stiffness_matrix(), ds_disc.control_basis.K_x,
+                beta_t=0.0, beta_x=bx_d,
+            )
+        else:
+            G_disc = build_spacetime_gram(basis_d.gram_matrix(), ds_disc.control_basis.G_x)
+        disc_vols: dict[float, tuple[np.ndarray, float]] = {}
+        base_alpha_disc = 1e-3 if bc_type == "dirichlet" else 1e-4
+        print("=" * 72)
+        print(
+            f"6. [Inversion Validation] Discrete Basis ({bc_type}, r={basis_d.right_unclamped}, "
+            f"reg={args.reg_norm}) + Noise Sweep (from {disc_h5})"
+        )
+        print("=" * 72)
+        for noise_lvl in (0.0, 1e-3, 1e-2):
+            ds_n, _ = inject_dataset_noise(ds_disc, noise_lvl, seed=0)
+            D_use = ds_n.D
+            b_disc = build_volume_rhs_from_dataset(ds_n, quadrature="simpson")
+            rec_n = check_discrete_reciprocity(D_use)
+            conn_n = assemble_connecting_matrix(D_use, basis_d, grid_d, quadrature="simpson")
+            spec_g = check_generalized_spectrum(conn_n.K_tilde, G_disc)
+            est_op = estimate_operator_noise_norm(
+                basis_d, grid_d, G_disc, method="from_antisymmetric", D=D_use, n_draws=3, seed=5
+            )
+            alpha_use = max(base_alpha_disc, 1.2 * est_op.delta_op, 1.5 * spec_g.spd_alpha_floor)
+            _, vols_d, _ = estimate_volume_curve(
+                conn_n.K_tilde, G_disc, b_disc, basis_d, ds_disc.control_basis, tau_grid,
+                alpha=alpha_use, solver="direct",
+            )
+            disc_vols[noise_lvl] = (vols_d, alpha_use)
+            rel_full = abs(vols_d[-1] - math.pi) / math.pi
+            max_rel_d = float(np.max(np.abs(vols_d - exact_vols) / exact_vols))
+            print(
+                f"  noise={noise_lvl:.0e} | recip={rec_n.max_rel_error:.2e}, asym={conn_n.asymmetry_rel:.2e}, "
+                f"gen_lmin={spec_g.lambda_min:.2e}, delta_op={est_op.delta_op:.2e} | "
+                f"alpha={alpha_use:.2e} -> full_err={100*rel_full:.2f}%, max_curve_err={100*max_rel_d:.2f}%"
+            )
+        fig_n, axes_n = plt.subplots(1, 2, figsize=(12.0, 4.7))
+        axes_n[0].plot(tau_grid, exact_vols, "k-", linewidth=2.2, label=r"Exact $\pi\tau(2-\tau)$")
+        for noise_lvl, (vols_d, alpha_use) in disc_vols.items():
+            n_lbl = "noise-free" if noise_lvl == 0.0 else rf"$\sigma_{{\mathrm{{rel}}}}={noise_lvl:.0e}$"
+            axes_n[0].plot(tau_grid, vols_d, "o-", markersize=4, label=rf"{n_lbl} ($\alpha={alpha_use:.1e}$)")
+            rel_d = np.abs(vols_d - exact_vols) / exact_vols
+            axes_n[1].semilogy(tau_grid, rel_d, "o-", markersize=4, label=rf"{n_lbl} ($\alpha={alpha_use:.1e}$)")
+        axes_n[0].set_xlabel(r"Travel time $\tau$")
+        axes_n[0].set_ylabel(r"Euclidean Area $m(\tau)$")
+        axes_n[0].set_title("Volume Recovery Across Noise Levels")
+        axes_n[0].grid(True, alpha=0.3)
+        axes_n[0].legend(fontsize=8)
+        axes_n[1].set_xlabel(r"Travel time $\tau$")
+        axes_n[1].set_ylabel("Relative Volume Error")
+        axes_n[1].set_title("Relative Volume Error Across Noise Levels")
+        axes_n[1].grid(True, alpha=0.3)
+        axes_n[1].legend(fontsize=8)
+        unc_tag = f", r={basis_d.right_unclamped}" if basis_d.right_unclamped > 0 else ""
+        reg_tag = f", {args.reg_norm.upper()}" if args.reg_norm == "h1" else ""
+        fig_n.suptitle(
+            f"Discrete-Basis Volume Recovery & Noise Sweep ({bc_type}{unc_tag}{reg_tag}, non-commensurate $\\Delta t_{{\\mathrm{{fem}}}}$)",
+            fontsize=11.5,
+        )
+        fig_n.tight_layout()
+        noise_plot_path = out_dir / f"bcm_disk_discrete{bc_suffix}{extra_sfx}_noise_sweep.png"
+        fig_n.savefig(noise_plot_path, dpi=150)
+        plt.close(fig_n)
+        print(f"  Saved discrete-receiver noise-sweep plot: {noise_plot_path}")
+        return
 
     print("=" * 72)
-    print("1. [Code Verification] Curved P2 Unit Disk (Exact Galerkin Submesh Trace)")
+    print(f"1. [Code Verification] Curved P2 Unit Disk ({bc_type}, Exact Galerkin Submesh Trace)")
     print("=" * 72)
     factory_direct = WaveSolverWorkerFactory(
         mesh_factory=partial(create_adapted_disk_2d, h_scale=args.h_scale, mesh_order=2),
@@ -130,8 +254,9 @@ def main() -> None:
         acquisition_mode="exact_galerkin",
         control_degree=1,
         coarse_factor=None,
+        bc_type=bc_type,  # type: ignore[arg-type]
     )
-    h5_path = out_dir / "bcm_disk_traces.h5"
+    h5_path = out_dir / f"bcm_disk{bc_suffix}_traces.h5"
     ds_disk = record_response_tensor(
         basis,
         grid,
@@ -149,7 +274,7 @@ def main() -> None:
     eigs_disk = scipy.linalg.eigvalsh(conn_disk.K_tilde)
 
     adapter_disk, cs_disk, _ = _build_disk_components(
-        T, args.n_ts, substeps_per_spline, 1, args.h_scale, "suzuki4", None
+        T, args.n_ts, substeps_per_spline, 1, args.h_scale, "suzuki4", None, bc_type=bc_type
     )
     try:
         blag_disk = check_blagoveshchenskii_identity(
@@ -191,6 +316,7 @@ def main() -> None:
         control_degree=1,
         coarse_factor=2,
         coarse_mesh_order=2,
+        bc_type=bc_type,  # type: ignore[arg-type]
     )
     ds_coarse = record_response_tensor(
         basis, grid, worker_factory=factory_coarse, n_workers=args.workers
@@ -199,7 +325,7 @@ def main() -> None:
     conn_coarse = assemble_connecting_matrix(ds_coarse.D, basis, grid, quadrature="simpson")
     spec_coarse = check_connecting_matrix_spectrum(conn_coarse.M_mat, conn_coarse.K_tilde)
     adapter_c, cs_coarse, _ = _build_disk_components(
-        T, args.n_ts, substeps_per_spline, 1, args.h_scale, "suzuki4", 2
+        T, args.n_ts, substeps_per_spline, 1, args.h_scale, "suzuki4", 2, bc_type=bc_type
     )
     try:
         blag_coarse = check_blagoveshchenskii_identity(
@@ -218,18 +344,39 @@ def main() -> None:
     print("=" * 72)
     T_qa = 0.8
     basis_qa = CubicBSplineBasis(T=T_qa, n_ts=13)
-    grid_qa = basis_qa.recording_grid(substeps_per_spline=8)
+    grid_qa = basis_qa.recording_grid(substeps_per_spline=substeps_per_spline)
     qa_bundle = create_adapted_quarter_annulus_2d(
         r_inner=0.5, r_outer=1.0, h_scale=0.14, mesh_order=2, comm=MPI.COMM_SELF
     )
     qa_time = TimeStepperConfig.suzuki4(dt=grid_qa.dt_r, t_end=2.0 * T_qa, n_steps=grid_qa.n_tr - 1)
     qa_solver_cfg = SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0)
-    with WaveSolver(WaveProblem(mesh=qa_bundle.mesh, c=1.0), qa_time, qa_solver_cfg) as qa_solver:
+    with WaveSolver(
+        WaveProblem(mesh=qa_bundle.mesh, c=1.0, bc_type=bc_type), qa_time, qa_solver_cfg  # type: ignore[arg-type]
+    ) as qa_solver:
         qa_solver.assemble()
         cs_qa = BoundaryControlSpace.from_domain(
-            qa_bundle.mesh, qa_solver.V, facet_tags=qa_bundle.facet_tags, gamma_tags=[1], control_degree=1
+            qa_bundle.mesh,
+            qa_solver.V,
+            facet_tags=qa_bundle.facet_tags,
+            gamma_tags=[1],
+            control_degree=1,
+            zero_endpoints=(bc_type == "dirichlet"),
         )
         qa_adapter = WaveSolverForwardAdapter(qa_solver)
+        if bc_type == "dirichlet":
+            blk_qa = qa_solver.dirichlet_blocks
+            assert blk_qa is not None
+            qa_adapter.P_dirichlet = assemble_dirichlet_prolongation(
+                qa_bundle.mesh, qa_solver.V, cs_qa, blk_qa.boundary_dofs, facet_tags=qa_bundle.facet_tags, gamma_tags=[1]
+            )
+            qa_adapter.Phi_R_dirichlet = assemble_dirichlet_receiver_weights(
+                qa_bundle.mesh,
+                qa_solver.V,
+                blk_qa.boundary_dofs,
+                facet_tags=qa_bundle.facet_tags,
+                receiver_tags=[1, 2, 3, 4],
+                pde_form="divergence",
+            )
         ds_qa = record_response_tensor(basis_qa, grid_qa, runner=qa_adapter, control_space=cs_qa)
         recip_qa = check_discrete_reciprocity(ds_qa.D)
         conn_qa = assemble_connecting_matrix(ds_qa.D, basis_qa, grid_qa, quadrature="simpson")
@@ -247,7 +394,8 @@ def main() -> None:
     print("=" * 72)
     T_cmp = 0.8
     basis_cmp = CubicBSplineBasis(T=T_cmp, n_ts=9)
-    grid_cmp = basis_cmp.recording_grid(substeps_per_spline=6)
+    sub_cmp = 10 if bc_type == "dirichlet" else 6
+    grid_cmp = basis_cmp.recording_grid(substeps_per_spline=sub_cmp)
     integrator_specs = [
         ("Crank-Nicolson\n(2nd-order)", "average_acceleration", 2),
         ("Suzuki4\n(4th-order implicit)", "suzuki4", 1),
@@ -256,7 +404,7 @@ def main() -> None:
     integ_labels: list[str] = []
     integ_errs: list[float] = []
     for label, method, sub in integrator_specs:
-        ad_i, cs_i, _ = _build_disk_components(T_cmp, 9, 6, sub, 0.28, method, None)
+        ad_i, cs_i, _ = _build_disk_components(T_cmp, 9, sub_cmp, sub, 0.28, method, None, bc_type=bc_type)
         try:
             ds_i = record_response_tensor(basis_cmp, grid_cmp, runner=ad_i, control_space=cs_i)
             conn_i = assemble_connecting_matrix(ds_i.D, basis_cmp, grid_cmp, quadrature="simpson")
@@ -273,14 +421,15 @@ def main() -> None:
     print("5. Euclidean Volume Recovery on Curved Unit Disk (c = 1)")
     print("=" * 72)
     G_disk = build_spacetime_gram(basis.gram_matrix(), cs_disk.G_x)
-    b_disk = build_volume_rhs(basis, cs_disk.b_x)
+    b_disk = build_volume_rhs_from_dataset(ds_loaded, quadrature="simpson")
     G_coarse = build_spacetime_gram(basis.gram_matrix(), cs_coarse.G_x)
-    b_coarse = build_volume_rhs(basis, cs_coarse.b_x)
+    b_coarse = build_volume_rhs_from_dataset(ds_coarse, quadrature="simpson")
 
     tau_grid = np.linspace(0.25, 1.15, 19)
     exact_vols = np.array([math.pi * t * (2.0 - t) if t < 1.0 else math.pi for t in tau_grid])
 
-    alphas = [1e-4, 1e-5, 1e-6]
+    alphas = [1e-2, 1e-3, 1e-4] if bc_type == "dirichlet" else [1e-4, 1e-5, 1e-6]
+    alpha_mid = alphas[1]
     vols_by_alpha: dict[float, np.ndarray] = {}
     for alpha in alphas:
         _, vols, res_list = estimate_volume_curve(
@@ -289,14 +438,18 @@ def main() -> None:
         vols_by_alpha[alpha] = vols
         mean_iters = float(np.mean([r.n_iters for r in res_list]))
         max_rel = float(np.max(np.abs(vols - exact_vols) / exact_vols))
-        print(f"  Direct  alpha={alpha:.0e}: max rel vol err = {100*max_rel:5.2f}%, mean PCG iters = {mean_iters:.1f}")
+        rel_m = relative_alpha_metrics(alpha, conn_disk.K_tilde, G_disk)
+        print(
+            f"  Direct  alpha={alpha:.0e} (rel={rel_m['alpha_rel_spectral']:.1e}): "
+            f"max rel vol err = {100*max_rel:5.2f}%, mean PCG iters = {mean_iters:.1f}"
+        )
 
     _, vols_coarse, res_coarse = estimate_volume_curve(
-        conn_coarse.K_tilde, G_coarse, b_coarse, basis, cs_coarse, tau_grid, alpha=1e-5, preconditioner="gram_lu"
+        conn_coarse.K_tilde, G_coarse, b_coarse, basis, cs_coarse, tau_grid, alpha=alpha_mid, preconditioner="gram_lu"
     )
     max_rel_c = float(np.max(np.abs(vols_coarse - exact_vols) / exact_vols))
     print(
-        f"  Coarse  alpha=1e-05: max rel vol err = {100*max_rel_c:5.2f}%, "
+        f"  Coarse  alpha={alpha_mid:.0e}: max rel vol err = {100*max_rel_c:5.2f}%, "
         f"mean PCG iters = {np.mean([r.n_iters for r in res_coarse]):.1f}"
     )
 
@@ -337,9 +490,9 @@ def main() -> None:
     ax.grid(True, alpha=0.3)
     ax.legend(fontsize=8)
 
-    fig.suptitle("Code Verification Diagnostics (exact Galerkin, noise-free)", fontsize=11.5)
+    fig.suptitle(f"Code Verification Diagnostics ({bc_type}, exact Galerkin, noise-free)", fontsize=11.5)
     fig.tight_layout()
-    diag_path = out_dir / "bcm_validation_diagnostics.png"
+    diag_path = out_dir / f"bcm_validation_diagnostics{bc_suffix}.png"
     fig.savefig(diag_path, dpi=150)
     plt.close(fig)
 
@@ -350,10 +503,10 @@ def main() -> None:
     ax.plot(tau_grid, exact_vols, "k-", linewidth=2.2, label=r"Exact $\pi\tau(2-\tau)$")
     for alpha in alphas:
         ax.plot(tau_grid, vols_by_alpha[alpha], "o-", markersize=4, label=rf"Direct, $\alpha={alpha:.0e}$")
-    ax.plot(tau_grid, vols_coarse, "s--", markersize=4, label=r"Coarse 2x, $\alpha=10^{-5}$")
+    ax.plot(tau_grid, vols_coarse, "s--", markersize=4, label=rf"Coarse 2x, $\alpha={alpha_mid:.0e}$")
     ax.set_xlabel(r"Travel time $\tau$")
     ax.set_ylabel(r"Euclidean Area $m(\tau)$")
-    ax.set_title(r"Curved Unit Disk ($c \equiv 1$): Volume Recovery")
+    ax.set_title(rf"Curved Unit Disk ($c \equiv 1$, {bc_type}): Volume Recovery")
     ax.grid(True, alpha=0.3)
     ax.legend(fontsize=8)
 
@@ -362,23 +515,23 @@ def main() -> None:
         rel = np.abs(vols_by_alpha[alpha] - exact_vols) / exact_vols
         ax.semilogy(tau_grid, rel, "o-", markersize=4, label=rf"Direct, $\alpha={alpha:.0e}$")
     rel_c = np.abs(vols_coarse - exact_vols) / exact_vols
-    ax.semilogy(tau_grid, rel_c, "s--", markersize=4, label=r"Coarse 2x, $\alpha=10^{-5}$")
+    ax.semilogy(tau_grid, rel_c, "s--", markersize=4, label=rf"Coarse 2x, $\alpha={alpha_mid:.0e}$")
     ax.set_xlabel(r"Travel time $\tau$")
     ax.set_ylabel("Relative Volume Error")
     ax.set_title("Relative Volume Recovery Error")
     ax.grid(True, alpha=0.3)
     ax.legend(fontsize=8)
 
-    fig.suptitle("Curved Unit Disk Volume Recovery (exact Galerkin, noise-free)", fontsize=11.5)
+    fig.suptitle(f"Curved Unit Disk Volume Recovery ({bc_type}, exact Galerkin, noise-free)", fontsize=11.5)
     fig.tight_layout()
-    vol_path = out_dir / "bcm_disk_volume_recovery.png"
+    vol_path = out_dir / f"bcm_disk_volume_recovery{bc_suffix}.png"
     fig.savefig(vol_path, dpi=150)
     plt.close(fig)
 
     print(f"\nSaved plots:\n  - {diag_path}\n  - {vol_path}")
 
     print("\n" + "=" * 72)
-    print("6. [Inversion Validation] Discrete Receivers + Non-Commensurate dt_fem + Noise Sweep")
+    print(f"6. [Inversion Validation] Discrete Basis ({bc_type}) + Non-Commensurate dt_fem + Noise Sweep")
     print("=" * 72)
     circle = CircularArcCurve(center=(0.0, 0.0), radius=1.0, closed=True)
     geom_basis = GeometricBoundaryBasis.uniform(circle, n_xs=cs_disk.n_xs, degree=1)
@@ -391,28 +544,31 @@ def main() -> None:
         gamma_tags=1,
         geom_basis=geom_basis,
         receiver_oversampling=2.0,
+        bc_type=bc_type,  # type: ignore[arg-type]
     )
     ds_disc = record_response_tensor(
         basis,
         grid,
         worker_factory=factory_disc,
         n_workers=args.workers,
-        archive_path=out_dir / "bcm_disk_discrete_traces.h5",
+        archive_path=out_dir / f"bcm_disk_discrete{bc_suffix}_traces.h5",
         metadata={"geometry": "unit_disk_p2_discrete", "method": "suzuki4", "h_scale": args.h_scale},
     )
     assert ds_disc.control_basis is not None
     G_disc = build_spacetime_gram(basis.gram_matrix(), ds_disc.control_basis.G_x)
-    b_disc = build_volume_rhs(basis, ds_disc.control_basis.b_x)
     disc_vols: dict[float, tuple[np.ndarray, float]] = {}
+    base_alpha_disc = 1e-3 if bc_type == "dirichlet" else 1e-4
     for noise_lvl in (0.0, 1e-3, 1e-2):
-        D_use = inject_trace_noise(ds_disc.D, noise_lvl, seed=0).D_noisy
+        ds_n, _ = inject_dataset_noise(ds_disc, noise_lvl, seed=0)
+        D_use = ds_n.D
+        b_disc = build_volume_rhs_from_dataset(ds_n, quadrature="simpson")
         rec_n = check_discrete_reciprocity(D_use)
         conn_n = assemble_connecting_matrix(D_use, basis, grid, quadrature="simpson")
         spec_g = check_generalized_spectrum(conn_n.K_tilde, G_disc)
         est_op = estimate_operator_noise_norm(
             basis, grid, G_disc, method="from_antisymmetric", D=D_use, n_draws=3, seed=5
         )
-        alpha_use = max(1e-4, 1.2 * est_op.delta_op, 1.5 * spec_g.spd_alpha_floor)
+        alpha_use = max(base_alpha_disc, 1.2 * est_op.delta_op, 1.5 * spec_g.spd_alpha_floor)
         _, vols_d, _ = estimate_volume_curve(
             conn_n.K_tilde,
             G_disc,
@@ -450,9 +606,9 @@ def main() -> None:
     axes_n[1].set_title("Relative Volume Error Across Noise Levels")
     axes_n[1].grid(True, alpha=0.3)
     axes_n[1].legend(fontsize=8)
-    fig_n.suptitle("Discrete-Receiver Volume Recovery & Noise Sweep (non-commensurate $\\Delta t_{\\mathrm{fem}}$)", fontsize=11.5)
+    fig_n.suptitle(f"Discrete-Basis Volume Recovery & Noise Sweep ({bc_type}, non-commensurate $\\Delta t_{{\\mathrm{{fem}}}}$)", fontsize=11.5)
     fig_n.tight_layout()
-    noise_plot_path = out_dir / "bcm_disk_discrete_noise_sweep.png"
+    noise_plot_path = out_dir / f"bcm_disk_discrete{bc_suffix}_noise_sweep.png"
     fig_n.savefig(noise_plot_path, dpi=150)
     plt.close(fig_n)
     print(f"  Saved discrete-receiver noise-sweep plot: {noise_plot_path}")

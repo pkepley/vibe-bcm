@@ -35,19 +35,22 @@ from bcm import (
     BoundaryControlSpace,
     CircularArcCurve,
     CubicBSplineBasis,
+    GeometricAcquisitionSpace,
     GeometricBoundaryBasis,
     TraceDataset,
     WaveSolverWorkerFactory,
     assemble_connecting_matrix,
+    assemble_dirichlet_prolongation,
     assemble_geometric_source_matrix,
     build_spacetime_gram,
-    build_volume_rhs,
+    build_spacetime_sobolev_gram,
+    build_volume_rhs_from_dataset,
     check_discrete_reciprocity,
     check_generalized_spectrum,
     compute_support_mask,
     create_adapted_disk_with_arc_2d,
     estimate_operator_noise_norm,
-    inject_trace_noise,
+    inject_dataset_noise,
     record_response_tensor,
     solve_control_problem,
 )
@@ -119,7 +122,13 @@ def main() -> None:
         help="Active boundary Gamma on the curved P2 unit disk",
     )
     parser.add_argument("--h5", type=Path, default=None, help="Archived trace HDF5 path")
-    parser.add_argument("--alpha", type=float, default=1e-5, help="Tikhonov regularization parameter")
+    parser.add_argument(
+        "--bc-type",
+        choices=("neumann", "dirichlet"),
+        default="neumann",
+        help="Boundary data type: 'neumann' (N-to-D, default) or 'dirichlet' (D-to-N)",
+    )
+    parser.add_argument("--alpha", type=float, default=None, help="Tikhonov regularization parameter")
     parser.add_argument(
         "--tau",
         type=float,
@@ -128,7 +137,7 @@ def main() -> None:
     )
     parser.add_argument("--T", type=float, default=1.2, help="Control time horizon T")
     parser.add_argument("--n-ts", type=int, default=33, help="Number of temporal cubic B-splines")
-    parser.add_argument("--substeps", type=int, default=8, help="Recording substeps per temporal spline dt_s")
+    parser.add_argument("--substeps", type=int, default=None, help="Recording substeps per temporal spline dt_s")
     parser.add_argument("--h-scale", type=float, default=None, help="Mesh h_scale (default 0.14 full / 0.12 arc)")
     parser.add_argument("--control-degree", type=int, default=1, help="Spatial boundary control degree (1 or 2)")
     parser.add_argument("--n-xs", type=int, default=None, help="Spatial control DOFs for geometric basis")
@@ -146,6 +155,20 @@ def main() -> None:
         help="Relative Gaussian noise injected into D before inversion (0.0 = noise-free)",
     )
     parser.add_argument("--noise-seed", type=int, default=0, help="PRNG seed for trace noise")
+    parser.add_argument(
+        "--right-unclamped",
+        type=int,
+        default=0,
+        help="Number of right-endpoint temporal splines crossing t=T (0=clamped default; peak-at-T sweet spot is (p+1)//2, e.g. 2 for cubic).",
+    )
+    parser.add_argument(
+        "--reg-norm",
+        choices=("l2", "h1"),
+        default="l2",
+        help="Tikhonov penalty norm: 'l2' (default) or space-time Sobolev 'h1'.",
+    )
+    parser.add_argument("--beta-t", type=float, default=None, help="Temporal H^1 derivative weight (default 0.0 for --reg-norm h1).")
+    parser.add_argument("--beta-x", type=float, default=None, help="Spatial H^1 derivative weight (default (2*h_x)^2 for --reg-norm h1).")
     parser.add_argument("--solver", choices=("cg", "direct"), default="cg", help="Control linear solver")
     parser.add_argument("--subdivide", type=int, default=None, help="Sub-triangulation level for 2D rendering")
     parser.add_argument("--workers", type=int, default=4, help="Single-core workers for trace recording")
@@ -157,24 +180,34 @@ def main() -> None:
     parser.add_argument("--output-strip", type=Path, default=None)
     args = parser.parse_args()
 
+    bc_type: str = args.bc_type
+    bc_suffix = "_dton" if bc_type == "dirichlet" else ""
+    alpha_cfg = float(args.alpha) if args.alpha is not None else (1e-3 if bc_type == "dirichlet" else 1e-5)
+    substeps_cfg = int(args.substeps) if args.substeps is not None else (10 if bc_type == "dirichlet" else 8)
+
     is_arc = args.gamma == "quarter-arc"
     is_disc = args.acquisition_mode == "discrete_receivers"
     tag_mode = "_discrete" if is_disc else ""
+    extra_sfx = (f"_u{args.right_unclamped}" if args.right_unclamped > 0 else "") + (
+        "_h1" if args.reg_norm == "h1" else ""
+    )
     if args.h5 is None:
         args.h5 = Path(
-            f"outputs/bcm_disk_quarter_arc{tag_mode}_traces.h5"
+            f"outputs/bcm_disk_quarter_arc{tag_mode}{bc_suffix}_traces.h5"
             if is_arc
-            else f"outputs/bcm_disk{tag_mode}_traces.h5"
+            else f"outputs/bcm_disk{tag_mode}{bc_suffix}_traces.h5"
         )
     if args.output_gif is None:
         args.output_gif = Path(
-            "outputs/bcm_control_wave_disk_quarter_arc.gif" if is_arc else "outputs/bcm_control_wave_disk.gif"
+            f"outputs/bcm_control_wave_disk_quarter_arc{bc_suffix}{extra_sfx}.gif"
+            if is_arc
+            else f"outputs/bcm_control_wave_disk{bc_suffix}{extra_sfx}.gif"
         )
     if args.output_strip is None:
         args.output_strip = Path(
-            "outputs/bcm_control_wave_disk_quarter_arc_snapshots.png"
+            f"outputs/bcm_control_wave_disk_quarter_arc{bc_suffix}{extra_sfx}_snapshots.png"
             if is_arc
-            else "outputs/bcm_control_wave_snapshots.png"
+            else f"outputs/bcm_control_wave{bc_suffix}{extra_sfx}_snapshots.png"
         )
 
     mesh_builder = create_adapted_disk_with_arc_2d if is_arc else create_adapted_disk_2d
@@ -203,15 +236,16 @@ def main() -> None:
         control_degree = int(ds.metadata.get("control_degree", args.control_degree))
     else:
         print(
-            f"Recording curved P2 unit disk traces (gamma={args.gamma}, mode={args.acquisition_mode}, "
+            f"Recording curved P2 unit disk traces (gamma={args.gamma}, bc={bc_type}, mode={args.acquisition_mode}, "
             f"h_scale={default_h}, ctrl_deg={args.control_degree}, n_ts={args.n_ts}, "
-            f"substeps={args.substeps}, workers={args.workers}) ...",
+            f"substeps={substeps_cfg}, workers={args.workers}) ...",
             flush=True,
         )
         h_scale = default_h
         control_degree = int(args.control_degree)
         basis_rec = CubicBSplineBasis(T=args.T, n_ts=args.n_ts)
-        grid_rec = basis_rec.recording_grid(substeps_per_spline=args.substeps)
+        grid_rec = basis_rec.recording_grid(substeps_per_spline=substeps_cfg)
+        r_tags = (1, 2) if (bc_type == "dirichlet" and is_arc) else None
         if is_disc:
             dt_fem_rec = grid_rec.dt_r * 0.83  # non-commensurate
             factory = WaveSolverWorkerFactory(
@@ -223,6 +257,8 @@ def main() -> None:
                 acquisition_mode="discrete_receivers",
                 geom_basis=geom_basis_cfg,
                 receiver_oversampling=float(args.receiver_oversampling),
+                bc_type=bc_type,  # type: ignore[arg-type]
+                receiver_aperture_tags=r_tags,
             )
         else:
             factory = WaveSolverWorkerFactory(
@@ -233,6 +269,8 @@ def main() -> None:
                 gamma_tags=1,
                 acquisition_mode="exact_galerkin",
                 control_degree=control_degree,
+                bc_type=bc_type,  # type: ignore[arg-type]
+                receiver_aperture_tags=r_tags,
             )
         ds = record_response_tensor(
             basis_rec,
@@ -253,10 +291,19 @@ def main() -> None:
             flush=True,
         )
 
-    D_use = inject_trace_noise(ds.D, args.noise_level_rel, seed=args.noise_seed).D_noisy
+    if args.right_unclamped != 0:
+        ds = ds.with_right_unclamped(int(args.right_unclamped))
+        print(
+            f"Temporal basis re-interpreted with right_unclamped={ds.right_unclamped} "
+            f"(N_ts={ds.n_ts}, min_active_tau={ds.basis.min_active_tau:.4f})",
+            flush=True,
+        )
+
+    ds_use, _ = inject_dataset_noise(ds, args.noise_level_rel, seed=args.noise_seed)
+    D_use = ds_use.D
     recip = check_discrete_reciprocity(D_use)
     print(
-        f"Trace diagnostics (mode={ds.metadata.get('acquisition_mode', args.acquisition_mode)}, "
+        f"Trace diagnostics (bc={ds.bc_type}, mode={ds.metadata.get('acquisition_mode', args.acquisition_mode)}, "
         f"noise={args.noise_level_rel:.1e}): reciprocity max rel err = {recip.max_rel_error:.3e}",
         flush=True,
     )
@@ -275,13 +322,36 @@ def main() -> None:
 
         V_leg = create_lagrange_space(bundle_leg.mesh, 2)
         inv_basis = BoundaryControlSpace.from_domain(
-            bundle_leg.mesh, V_leg, facet_tags=bundle_leg.facet_tags, gamma_tags=1, control_degree=control_degree
+            bundle_leg.mesh,
+            V_leg,
+            facet_tags=bundle_leg.facet_tags,
+            gamma_tags=1,
+            control_degree=control_degree,
+            zero_endpoints=(ds.bc_type == "dirichlet"),
         )
         assert inv_basis.n_xs == ds.n_xs, f"Mesh DOF mismatch ({inv_basis.n_xs} vs {ds.n_xs}); delete {args.h5}."
 
     conn = assemble_connecting_matrix(D_use, basis, grid, quadrature="simpson")
-    G = build_spacetime_gram(basis.gram_matrix(), inv_basis.G_x)
-    b = build_volume_rhs(basis, inv_basis.b_x)
+    if args.reg_norm == "h1":
+        if hasattr(inv_basis, "h_panel"):
+            h_x_ctrl = float(inv_basis.h_panel)
+        else:
+            pts_b = np.asarray(inv_basis.dof_coords[:, :2], dtype=np.float64)
+            dists_b = np.linalg.norm(pts_b[:, None, :] - pts_b[None, :, :], axis=2)
+            h_x_ctrl = float(np.median(np.sort(dists_b, axis=1)[:, 1]))
+        beta_t_eff = 0.0 if args.beta_t is None else float(args.beta_t)
+        beta_x_eff = (2.0 * h_x_ctrl) ** 2 if args.beta_x is None else float(args.beta_x)
+        G = build_spacetime_sobolev_gram(
+            basis.gram_matrix(),
+            inv_basis.G_x,
+            basis.stiffness_matrix(),
+            inv_basis.K_x,
+            beta_t=beta_t_eff,
+            beta_x=beta_x_eff,
+        )
+    else:
+        G = build_spacetime_gram(basis.gram_matrix(), inv_basis.G_x)
+    b = build_volume_rhs_from_dataset(ds_use, quadrature="simpson")
     spec_g = check_generalized_spectrum(conn.K_tilde, G)
     est_op = estimate_operator_noise_norm(
         basis, grid, G, method="from_antisymmetric", D=D_use, n_draws=3, seed=5
@@ -300,7 +370,7 @@ def main() -> None:
         active = compute_support_mask(basis, inv_basis, tau=float(args.tau))
         tau_eff = float(args.tau)
 
-    alpha_use = max(float(args.alpha), alpha_floor) if (args.noise_level_rel > 0.0 or spec_g.spd_alpha_floor > 0.0) else float(args.alpha)
+    alpha_use = max(alpha_cfg, alpha_floor) if (args.noise_level_rel > 0.0 or spec_g.spd_alpha_floor > 0.0) else alpha_cfg
     ctrl_res = solve_control_problem(
         conn.K_tilde,
         G,
@@ -342,26 +412,51 @@ def main() -> None:
     # 3. Independent finer reference mesh & WaveSolver for wave-steering replay (IC-1 replay fix!)
     h_replay = 0.72 * h_scale if ds.control_basis is not None else h_scale
     bundle = mesh_builder(h_scale=h_replay, mesh_order=2, comm=MPI.COMM_SELF)
-    problem = WaveProblem(mesh=bundle.mesh, c=1.0)
+    problem = WaveProblem(mesh=bundle.mesh, c=1.0, bc_type=ds.bc_type)
     time_cfg = TimeStepperConfig.suzuki4(dt=grid.dt_r, t_end=T, n_steps=grid.n_tr_T - 1)
     solver_cfg = SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0)
 
     with WaveSolver(problem, time_cfg, solver_cfg) as solver:
         solver.assemble()
         if ds.control_basis is not None:
-            C_replay = assemble_geometric_source_matrix(
-                bundle.mesh, solver.V, ds.control_basis, facet_tags=bundle.facet_tags, gamma_tags=1
-            )
-            cs = ds.control_basis
+            cs: Any = ds.control_basis
+            if ds.bc_type == "dirichlet":
+                acq_rep = GeometricAcquisitionSpace.build(
+                    bundle.mesh, solver.V, ds.control_basis, facet_tags=bundle.facet_tags, gamma_tags=1
+                )
+                blk_rep = solver.dirichlet_blocks
+                assert blk_rep is not None
+                P_replay = assemble_dirichlet_prolongation(
+                    bundle.mesh, solver.V, acq_rep, blk_rep.boundary_dofs, facet_tags=bundle.facet_tags, gamma_tags=1
+                )
+                C_replay = None
+            else:
+                C_replay = assemble_geometric_source_matrix(
+                    bundle.mesh, solver.V, ds.control_basis, facet_tags=bundle.facet_tags, gamma_tags=1
+                )
+                P_replay = None
         else:
             cs = BoundaryControlSpace.from_domain(
-                bundle.mesh, solver.V, facet_tags=bundle.facet_tags, gamma_tags=1, control_degree=control_degree
+                bundle.mesh,
+                solver.V,
+                facet_tags=bundle.facet_tags,
+                gamma_tags=1,
+                control_degree=control_degree,
+                zero_endpoints=(ds.bc_type == "dirichlet"),
             )
-            C_replay = cs.C
+            if ds.bc_type == "dirichlet":
+                blk_rep = solver.dirichlet_blocks
+                assert blk_rep is not None
+                P_replay = assemble_dirichlet_prolongation(
+                    bundle.mesh, solver.V, cs, blk_rep.boundary_dofs, facet_tags=bundle.facet_tags, gamma_tags=1
+                )
+                C_replay = None
+            else:
+                C_replay = cs.C
+                P_replay = None
 
         # 4. Run forward solver on [0, T] driven by f_alpha and record snapshots
         F_mat = ctrl_res.f_full  # (N_ts, N_xs)
-        CT = C_replay.T.tocsr()
         n_owned = solver.V.dofmap.index_map.size_local
         n_steps_T = grid.n_tr_T - 1
         rec_every = max(1, round(n_steps_T / max(1, args.n_frames)))
@@ -369,19 +464,54 @@ def main() -> None:
         times_rec: list[float] = []
         snaps_rec: list[np.ndarray] = []
 
-        def _rhs_fn(t_val: float, out_vec: object) -> bool:
-            idx, vals = basis.eval_active(t_val)
-            if idx.size == 0:
-                return False
-            spatial_w = vals @ F_mat[idx, :]
-            rhs_arr = CT @ spatial_w
-            with out_vec.localForm() as loc:  # type: ignore[attr-defined]
-                loc.array[:n_owned] = rhs_arr
-            return True
+        if ds.bc_type == "dirichlet":
+            blk_r = solver.dirichlet_blocks
+            assert blk_r is not None and P_replay is not None
+            I_dofs = blk_r.interior_dofs
+            B_dofs = blk_r.boundary_dofs
+            n_I = int(I_dofs.size)
+            K_IB = blk_r.K_IB
+            M_IB = blk_r.M_IB
 
-        def _on_record(_rec_idx: int, t_val: float, u_owned: np.ndarray) -> None:
-            times_rec.append(float(t_val))
-            snaps_rec.append(u_owned.astype(np.float64, copy=True))
+            def _rhs_fn(t_val: float, out_vec: object) -> bool:
+                idx0, vals0 = basis.eval_active(t_val)
+                idx2, vals2 = basis.eval_active_d2(t_val)
+                if idx0.size == 0 and idx2.size == 0:
+                    return False
+                f_I = np.zeros(n_I, dtype=np.float64)
+                if idx0.size > 0:
+                    f_I -= K_IB @ (P_replay @ (vals0 @ F_mat[idx0, :]))
+                if idx2.size > 0 and M_IB is not None:
+                    f_I -= M_IB @ (P_replay @ (vals2 @ F_mat[idx2, :]))
+                with out_vec.localForm() as loc:  # type: ignore[attr-defined]
+                    loc.set(0.0)
+                    loc.array[I_dofs] = f_I
+                return True
+
+            def _on_record(_rec_idx: int, t_val: float, u_owned: np.ndarray) -> None:
+                snap = u_owned.astype(np.float64, copy=True)
+                idx0, vals0 = basis.eval_active(t_val)
+                if idx0.size > 0:
+                    snap[B_dofs] = P_replay @ (vals0 @ F_mat[idx0, :])
+                times_rec.append(float(t_val))
+                snaps_rec.append(snap)
+        else:
+            assert C_replay is not None
+            CT = C_replay.T.tocsr()
+
+            def _rhs_fn(t_val: float, out_vec: object) -> bool:
+                idx, vals = basis.eval_active(t_val)
+                if idx.size == 0:
+                    return False
+                spatial_w = vals @ F_mat[idx, :]
+                rhs_arr = CT @ spatial_w
+                with out_vec.localForm() as loc:  # type: ignore[attr-defined]
+                    loc.array[:n_owned] = rhs_arr
+                return True
+
+            def _on_record(_rec_idx: int, t_val: float, u_owned: np.ndarray) -> None:
+                times_rec.append(float(t_val))
+                snaps_rec.append(u_owned.astype(np.float64, copy=True))
 
         u_final = solver.solve_with_rhs_callable(
             rhs_fn=_rhs_fn,
@@ -392,6 +522,11 @@ def main() -> None:
             zero_initial_conditions=True,
         )
         assert u_final is not None
+        if ds.bc_type == "dirichlet":
+            idx0_T, vals0_T = basis.eval_active(T)
+            if idx0_T.size > 0:
+                u_final = u_final.astype(np.float64, copy=True)
+                u_final[B_dofs] = P_replay @ (vals0_T @ F_mat[idx0_T, :])
         if abs(times_rec[-1] - T) > 1e-12:
             times_rec.append(T)
             snaps_rec.append(u_final)
@@ -561,7 +696,12 @@ def main() -> None:
         ax_line.legend(loc=line_legend_loc, fontsize=8)
 
         # Boundary control panel
-        ax_ctrl.plot(t_dense, f_bar_t, color="#2ca02c", linewidth=1.6, label=r"Mean boundary flux $\bar{f}_\alpha(t)$")
+        ctrl_lbl = (
+            r"Mean Dirichlet trace $\bar{f}_\alpha(t)$"
+            if ds.bc_type == "dirichlet"
+            else r"Mean boundary flux $\bar{f}_\alpha(t)$"
+        )
+        ax_ctrl.plot(t_dense, f_bar_t, color="#2ca02c", linewidth=1.6, label=ctrl_lbl)
         ax_ctrl.axhline(0.0, color="0.5", linewidth=0.8)
         cursor_line = ax_ctrl.axvline(0.0, color="tab:red", linewidth=1.6)
         ax_ctrl.set_xlim(0.0, T)

@@ -31,6 +31,7 @@ from scipy.spatial import cKDTree
 
 from bcm import (
     CubicBSplineBasis,
+    DiscreteReceiverArray,
     FEniCSxEikonalOracle,
     GeometricBoundaryBasis,
     LineSegmentCurve,
@@ -39,6 +40,7 @@ from bcm import (
     assemble_connecting_matrix,
     build_harmonic_functionals,
     build_spacetime_gram,
+    build_spacetime_sobolev_gram,
     check_discrete_reciprocity,
     check_generalized_spectrum,
     check_harmonic_functional_identity,
@@ -54,7 +56,7 @@ from bcm import (
     record_response_tensor,
     recover_wave_speed,
 )
-from wave_solver import SolverConfig, TimeStepperConfig
+from wave_solver import BoundaryRefinementSpec, SolverConfig, TimeStepperConfig
 
 
 def _trace_halfspace_geodesics(
@@ -128,7 +130,7 @@ def _plot_halfspace_results(
     ax.set_ylim(0.85, -0.02)
     ax.set_xlabel("$x_1$")
     ax.set_ylabel("Depth $-x_2$")
-    ax.set_title(f"Half-Space Semi-Geodesic Grid ({title_tag})")
+    ax.set_title("Reconstructed vs. Exact Rays")
     ax.legend(loc="lower right", fontsize=8.5)
     ax.grid(True, alpha=0.25)
 
@@ -154,8 +156,14 @@ def _plot_halfspace_results(
     ax2.set_ylabel("Depth $-x_2$")
     ax2.set_title(f"Coordinate Error (pre-cut RMSE = {rmse_phi:.4f})")
     ax2.grid(True, alpha=0.25)
-    fig.tight_layout()
-    fig.savefig(out_dir / f"wavespeed_halfspace_coord_grid{suffix}.png", dpi=160)
+    fig.suptitle(f"Half-Space Semi-Geodesic Grid ({title_tag})", fontsize=12)
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.93))
+    fig.savefig(
+        out_dir / f"wavespeed_halfspace_coord_grid{suffix}.png",
+        dpi=160,
+        bbox_inches="tight",
+        pad_inches=0.12,
+    )
     plt.close(fig)
 
     # 2. 2D reconstructed wave speed vs true wave speed (in x_1 vs depth -x_2)
@@ -189,7 +197,7 @@ def _plot_halfspace_results(
     plt.colorbar(im0, ax=axes[0], shrink=0.85)
 
     im1 = axes[1].pcolormesh(X1, -X2, c_rec_grid, shading="auto", cmap="coolwarm", norm=c_norm)
-    axes[1].set_title(f"Reconstructed $\\hat{{c}}$ ({title_tag})")
+    axes[1].set_title(r"Reconstructed $\hat{c}(x)$")
     plt.colorbar(im1, ax=axes[1], shrink=0.85)
 
     im2 = axes[2].pcolormesh(X1, -X2, err_grid, shading="auto", cmap="inferno", vmin=0.0, vmax=0.20)
@@ -197,8 +205,14 @@ def _plot_halfspace_results(
     cart_rmse = float(np.sqrt(np.mean(err_grid[valid_cart] ** 2))) if np.any(valid_cart) else float("nan")
     axes[2].set_title(f"$|\\hat{{c}} - c|$ (Cartesian RMSE = {cart_rmse:.4f})")
     plt.colorbar(im2, ax=axes[2], shrink=0.85)
-    fig.tight_layout()
-    fig.savefig(out_dir / f"wavespeed_halfspace_2d{suffix}.png", dpi=160)
+    fig.suptitle(f"Half-Space Eq. (26) Wave Speed Recovery ({title_tag})", fontsize=12)
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.92))
+    fig.savefig(
+        out_dir / f"wavespeed_halfspace_2d{suffix}.png",
+        dpi=160,
+        bbox_inches="tight",
+        pad_inches=0.12,
+    )
     plt.close(fig)
 
     # 3. 1D slices along 4 representative rays (center anomaly x1=0, edge x1=0.4, background x1=-1.0, +1.0)
@@ -229,19 +243,35 @@ def _plot_halfspace_results(
         ax_r.grid(True, alpha=0.3)
         ax_r.legend(fontsize=8.5)
     fig.suptitle(f"Half-Space Eq. (26) Ray Profiles ({title_tag})", fontsize=12)
-    fig.tight_layout()
-    fig.savefig(out_dir / f"wavespeed_halfspace_rays{suffix}.png", dpi=160)
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.95))
+    fig.savefig(
+        out_dir / f"wavespeed_halfspace_rays{suffix}.png",
+        dpi=160,
+        bbox_inches="tight",
+        pad_inches=0.12,
+    )
     plt.close(fig)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Stage 3: Half-space Eq. (26) Proposition 6 wave speed recovery.")
     parser.add_argument("--workers", type=int, default=8, help="Number of single-core worker processes.")
-    parser.add_argument("--alpha", type=float, default=8e-5, help="Tikhonov regularization parameter.")
+    parser.add_argument(
+        "--alpha",
+        type=float,
+        default=None,
+        help="Tikhonov regularization parameter (default: 8e-5 N-to-D, or boundary-scaled 0.01*lambda_max for D-to-N).",
+    )
     parser.add_argument("--lam", type=float, default=None, help="Spline smoothing lam (None = GCV).")
     parser.add_argument("--h-mult", type=int, default=4, help="Wave-cap height in multiples of dt_s.")
-    parser.add_argument("--noise-rel", type=float, default=0.0, help="Relative Gaussian noise on D and S_normal.")
+    parser.add_argument("--noise-rel", type=float, default=0.0, help="Relative Gaussian noise on D and S_*.")
     parser.add_argument("--noise-seed", type=int, default=0, help="Noise RNG seed.")
+    parser.add_argument(
+        "--bc-type",
+        choices=("neumann", "dirichlet"),
+        default="neumann",
+        help="Boundary data type: 'neumann' (N-to-D, default) or 'dirichlet' (D-to-N).",
+    )
     parser.add_argument(
         "--acquisition-mode",
         choices=("discrete_receivers", "exact_galerkin"),
@@ -252,32 +282,128 @@ def main() -> None:
         choices=("first_arrival", "oracle"),
         default="first_arrival",
     )
+    parser.add_argument(
+        "--reg-norm",
+        choices=("l2", "h1"),
+        default="l2",
+        help="Tikhonov penalty norm: 'l2' (default) or space-time Sobolev 'h1' (recommended experiment for D-to-N).",
+    )
+    parser.add_argument(
+        "--beta-t",
+        type=float,
+        default=None,
+        help="Temporal H^1 derivative weight beta_t (default 0.0 when --reg-norm h1 to preserve sharp temporal wave caps).",
+    )
+    parser.add_argument(
+        "--beta-x",
+        type=float,
+        default=None,
+        help="Spatial tangential H^1 derivative weight beta_x (default (2*h_x)^2 from boundary panel spacing when --reg-norm h1).",
+    )
+    parser.add_argument(
+        "--robust-spline",
+        action="store_true",
+        help="Enable cap-volume weighting and 3rd-difference Morozov discrepancy guard in recover_wave_speed.",
+    )
+    parser.add_argument(
+        "--spline-degree",
+        type=int,
+        choices=(3, 4, 5),
+        default=3,
+        help="Temporal cardinal B-spline degree p (3=cubic default, 4=quartic, 5=quintic).",
+    )
+    parser.add_argument(
+        "--right-unclamped",
+        type=int,
+        default=0,
+        help="Number of right-endpoint splines crossing t=T (0=clamped default; recommended peak-at-T sweet spot is (p+1)//2, i.e. 2 for p=3,4 or 3 for p=5).",
+    )
+    parser.add_argument(
+        "--substeps",
+        type=int,
+        default=None,
+        help="Recording substeps per spline interval (default: 10 for D-to-N, 4 for N-to-D).",
+    )
+    parser.add_argument(
+        "--flux-mode",
+        choices=("variational", "consistent_flux", "direct_gradient"),
+        default="variational",
+        help="D-to-N boundary flux acquisition mode: 'variational' (default), 'consistent_flux' (3b pointwise Gresho-Sani), or 'direct_gradient' (pointwise nu.grad u).",
+    )
+    parser.add_argument(
+        "--elements-per-panel",
+        type=float,
+        default=None,
+        help="Optional boundary mesh supersampling ratio (FEM edges per control panel near receivers; defaults to 2.5 when --flux-mode != variational).",
+    )
     parser.add_argument("--force-record", action="store_true")
     parser.add_argument("--output-dir", type=Path, default=Path("outputs"))
     args = parser.parse_args()
 
     t_start = time.perf_counter()
+    bc_type: str = args.bc_type
+    p_deg: int = int(args.spline_degree)
+    flux_mode: str = str(args.flux_mode) if bc_type == "dirichlet" else "variational"
+    bc_suffix = "_dton" if bc_type == "dirichlet" else ""
+    deg_suffix = f"_p{p_deg}" if p_deg != 3 else ""
+    flux_suffix = (
+        "_cflux"
+        if flux_mode == "consistent_flux"
+        else ("_dgrad" if flux_mode == "direct_gradient" else "")
+    )
+    alpha_arg = float(args.alpha) if args.alpha is not None else None
     c_fn = make_halfspace_paper_speed()
     T = 1.0
-    n_ts = 77  # dt_s = 1.0 / 80 = 0.0125 -> 4*dt_s = 0.05 = s_min
-    substeps = 4
-    basis = CubicBSplineBasis(T=T, n_ts=n_ts)
+    n_intervals = 80  # fixed dt_s = 1.0 / 80 = 0.0125 across spline degrees p in {3, 4, 5}
+    n_ts = n_intervals - p_deg  # 77 for p=3, 76 for p=4, 75 for p=5
+    substeps = int(args.substeps) if args.substeps is not None else (10 if bc_type == "dirichlet" else 4)
+    basis = CubicBSplineBasis(T=T, n_ts=n_ts, degree=p_deg)
     grid = basis.recording_grid(substeps_per_spline=substeps)
 
-    # Box [-5.5, 5.5] x [-1.8, 0.0]: bottom round-trip >= 2.57 > 2T, side-to-R >= 3.16 > 2T
-    x_bounds = (-5.5, 5.5)
-    y_bounds = (-1.8, 0.0)
+    # Synthetic forward-simulator box sizing (not used by the blind inverse solver):
+    # - Neumann: [-5.5, 5.5] x [-1.8, 0.0] gives physical bottom one-way travel time 1.284 > T=1.0
+    #   (round-trip 2.57 > 2T) and side-to-R >= 3.16 > 2T.
+    # - Dirichlet: the C^0 psi_0''(t) lifting term excites the P2 consistent-mass optical dispersion
+    #   branch (v_g^opt ~ 1.5-1.65 c), which can reach y=-1.8 before t=T and leak into Stage 0
+    #   harmonic functionals (~2.6% error on x_2). Deepening/widening the synthetic forward box to
+    #   [-6.5, 6.5] x [-2.8, 0.0] (physical bottom travel time 1.75 > 1.65 T) with R=(-5.5, 5.5)
+    #   prevents artificial finite-box boundary leakage on [0, T].
+    if bc_type == "dirichlet":
+        x_bounds = (-6.5, 6.5)
+        y_bounds = (-2.8, 0.0)
+        receiver_x = (-5.5, 5.5)
+    else:
+        x_bounds = (-5.5, 5.5)
+        y_bounds = (-1.8, 0.0)
+        receiver_x = (-4.5, 4.5)
     gamma_x = (-3.0, 3.0)
-    receiver_x = (-4.5, 4.5)
 
     is_disc = args.acquisition_mode == "discrete_receivers"
     archive_name = (
-        "wavespeed_halfspace_nondiv_discrete.h5" if is_disc else "wavespeed_halfspace_nondiv_galerkin.h5"
+        f"wavespeed_halfspace_nondiv_discrete{bc_suffix}{deg_suffix}{flux_suffix}.h5"
+        if is_disc
+        else f"wavespeed_halfspace_nondiv_galerkin{bc_suffix}{deg_suffix}.h5"
     )
     archive_path = args.output_dir / archive_name
 
     gamma_curve = LineSegmentCurve(start=(gamma_x[0], 0.0), end=(gamma_x[1], 0.0), outward_normal_vec=(0.0, 1.0))
-    gb = GeometricBoundaryBasis(gamma_curve, n_panels=72, degree=1)  # h_x = 6/72 = 0.0833, n_xs = 73
+    gb = GeometricBoundaryBasis(gamma_curve, n_panels=72, degree=1)  # h_x = 6/72 = 0.0833, n_xs = 73 (71 H01)
+    epp_eff = (
+        float(args.elements_per_panel)
+        if args.elements_per_panel is not None
+        else (2.5 if (bc_type == "dirichlet" and flux_mode != "variational") else 0.0)
+    )
+    bdy_ref = None
+    if epp_eff > 0.0:
+        R_ref_curve = LineSegmentCurve(
+            start=(receiver_x[0], 0.0), end=(receiver_x[1], 0.0), outward_normal_vec=(0.0, 1.0)
+        )
+        ref_pts = DiscreteReceiverArray.uniform(
+            R_ref_curve, n_receivers=int(round(40.0 * (receiver_x[1] - receiver_x[0]))), quadrature="gauss_panel"
+        ).coords
+        bdy_ref = BoundaryRefinementSpec.from_panel_width(
+            ref_pts, gb.h_panel, elements_per_panel=epp_eff, transition_width=0.25
+        )
 
     mesh_fn = partial(
         create_adapted_rectangle_with_active_top_2d,
@@ -290,15 +416,16 @@ def main() -> None:
         h_min=0.055,
         h_max=0.16,
         mesh_order=1,
+        boundary_refinement=bdy_ref,
     )
     tc = TimeStepperConfig.suzuki4(dt=grid.dt_r, t_end=2.0 * T)
     sc = SolverConfig(degree=2)
 
     if archive_path.exists() and not args.force_record:
-        print(f"[Stage 3] Loading archived non-divergence traces from {archive_path} ...", flush=True)
+        print(f"[Stage 3] Loading archived non-divergence traces ({bc_type}) from {archive_path} ...", flush=True)
         ds = TraceDataset.load(archive_path)
         if is_disc:
-            space = ds.control_basis if ds.control_basis is not None else gb
+            space = ds.control_basis if ds.control_basis is not None else (gb.with_zero_endpoints() if bc_type == "dirichlet" else gb)
         else:
             fac = WaveSolverWorkerFactory(
                 mesh_factory=mesh_fn,
@@ -309,7 +436,8 @@ def main() -> None:
                 acquisition_mode="exact_galerkin",
                 control_degree=1,
                 pde_form="non_divergence",
-                record_normal_flux=True,
+                bc_type=bc_type,  # type: ignore[arg-type]
+                record_normal_flux=(bc_type == "neumann"),
                 receiver_aperture_tags=(1, 3),
                 normal_flux_mode="galerkin",
             )
@@ -317,10 +445,28 @@ def main() -> None:
             ad.close()
     else:
         print(
-            f"[Stage 3] Recording non-divergence half-space traces ({args.acquisition_mode}, "
+            f"[Stage 3] Recording non-divergence half-space traces (bc={bc_type}, {args.acquisition_mode}, "
             f"R={receiver_x}, n_workers={args.workers}) -> {archive_path} ...",
             flush=True,
         )
+        rec_ov = (
+            max(12.0, round(10.0 * epp_eff))
+            if (bc_type == "dirichlet" and flux_mode != "variational")
+            else 4.0
+        )
+        ext_rec_R = None
+        if bc_type == "dirichlet" and flux_mode != "variational":
+            R_curve = LineSegmentCurve(
+                start=(receiver_x[0], 0.0),
+                end=(receiver_x[1], 0.0),
+                outward_normal_vec=(0.0, 1.0),
+            )
+            n_rec_R = int(round((rec_ov / gb.h_panel) * (receiver_x[1] - receiver_x[0])))
+            if n_rec_R % 2 == 1:
+                n_rec_R += 1
+            ext_rec_R = DiscreteReceiverArray.uniform(
+                R_curve, n_receivers=n_rec_R, quadrature="gauss_panel"
+            )
         fac = WaveSolverWorkerFactory(
             mesh_factory=mesh_fn,
             time_config=tc,
@@ -329,25 +475,30 @@ def main() -> None:
             gamma_tags=1,
             acquisition_mode=args.acquisition_mode,
             geom_basis=gb if is_disc else None,
-            receiver_oversampling=4.0,
+            receiver_oversampling=rec_ov,
             receiver_quadrature="gauss_panel",
             control_degree=1,
             pde_form="non_divergence",
-            record_normal_flux=True,
+            bc_type=bc_type,  # type: ignore[arg-type]
+            record_normal_flux=(bc_type == "neumann"),
             receiver_aperture_tags=(1, 3),
+            extended_receivers=ext_rec_R,
             normal_flux_mode="galerkin",
+            dirichlet_flux_mode=flux_mode,  # type: ignore[arg-type]
         )
         ds = record_response_tensor(
             basis,
             grid,
             worker_factory=fac,
             n_workers=args.workers,
-            store_receiver_traces=is_disc,
+            store_receiver_traces=(
+                is_disc and (bc_type == "neumann" or flux_mode != "variational")
+            ),
             archive_path=archive_path,
         )
         ad_chk, sp_chk = fac()
         try:
-            funcs_chk = build_harmonic_functionals(sp_chk, ds, quadrature="simpson", prefer_path="S_normal")
+            funcs_chk = build_harmonic_functionals(sp_chk, ds, quadrature="simpson", prefer_path="auto")
             rep0 = check_harmonic_functional_identity(ad_chk, sp_chk, ds, funcs_chk, rng=0, n_trials=3)
             print(
                 f"[Stage 0 Check] max_rel_error={rep0.max_rel_error:.3e} "
@@ -359,24 +510,65 @@ def main() -> None:
             ad_chk.close()
         space = ds.control_basis if (is_disc and ds.control_basis is not None) else sp_chk
 
+    if args.right_unclamped != 0:
+        ds = ds.with_right_unclamped(int(args.right_unclamped))
+        print(
+            f"[Temporal] Re-interpreted traces with right_unclamped={ds.right_unclamped} "
+            f"(N_ts={ds.n_ts}, min_active_tau={ds.basis.min_active_tau:.4f})",
+            flush=True,
+        )
+
     if args.noise_rel > 0.0:
         ds, noise_res = inject_dataset_noise(ds, noise_level_rel=args.noise_rel, seed=args.noise_seed)
         print(f"[Noise] Injected rel={args.noise_rel:.2e} (sigma_D={noise_res.sigma_abs:.3e})", flush=True)
 
     rec_rep = check_discrete_reciprocity(ds.D)
     conn = assemble_connecting_matrix(ds.D, ds.basis, ds.grid, quadrature="simpson")
-    G = build_spacetime_gram(ds.basis.gram_matrix(), space.G_x)
+    beta_t_eff = 0.0
+    beta_x_eff = 0.0
+    if args.reg_norm == "h1":
+        if hasattr(space, "h_panel"):
+            h_x_ctrl = float(space.h_panel)
+        else:
+            pts_b = np.asarray(space.dof_coords[:, :2], dtype=np.float64)
+            dists_b = np.linalg.norm(pts_b[:, None, :] - pts_b[None, :, :], axis=2)
+            h_x_ctrl = float(np.median(np.sort(dists_b, axis=1)[:, 1]))
+        # Dimensionally consistent boundary-only H^1 rule ([beta_x] = L^2):
+        # beta_t = 0 preserves sharp temporal wave caps (width 4-5 dt_s), while
+        # beta_x = (2 * h_x)^2 suppresses spatial checkerboard/optical-branch modes on Gamma.
+        beta_t_eff = 0.0 if args.beta_t is None else float(args.beta_t)
+        beta_x_eff = (2.0 * h_x_ctrl) ** 2 if args.beta_x is None else float(args.beta_x)
+        G = build_spacetime_sobolev_gram(
+            ds.basis.gram_matrix(),
+            space.G_x,
+            ds.basis.stiffness_matrix(),
+            space.K_x,
+            beta_t=beta_t_eff,
+            beta_x=beta_x_eff,
+        )
+    else:
+        G = build_spacetime_gram(ds.basis.gram_matrix(), space.G_x)
     gs = check_generalized_spectrum(conn.K_tilde, G)
     op_noise = estimate_operator_noise_norm(ds.basis, ds.grid, G, D=ds.D, method="from_antisymmetric")
-    alpha_eff = max(float(args.alpha), 2.5 * gs.spd_alpha_floor)
+    # Order-0 (non-compact) D-to-N control operators require relative regularization
+    # (~1% of boundary-measured lambda_max), floored by boundary reciprocity noise and SPD floor.
+    if alpha_arg is not None:
+        alpha_cfg = alpha_arg
+    elif bc_type == "dirichlet":
+        alpha_cfg = 0.01 * gs.lambda_max
+    else:
+        alpha_cfg = 8e-5
+    alpha_eff = max(alpha_cfg, 2.5 * gs.spd_alpha_floor, 1.2 * op_noise.delta_op if args.noise_rel > 0.0 else 0.0)
+    reg_desc = f"H1(bt={beta_t_eff:.3g},bx={beta_x_eff:.3g})" if args.reg_norm == "h1" else "L2"
     print(
-        f"[Diagnostics] N_xs={space.n_xs}, N_ts={ds.n_ts}, N={conn.size:,}, "
-        f"rec={rec_rep.max_rel_error:.3e}, asym={conn.asymmetry_rel:.3e}, "
-        f"spd_floor={gs.spd_alpha_floor:.3e}, delta_op={op_noise.delta_op:.3e}, alpha_used={alpha_eff:.3e}",
+        f"[Diagnostics] N_xs={space.n_xs}, N_ts={ds.n_ts}, N={conn.size:,}, reg={reg_desc}, "
+        f"lmax={gs.lambda_max:.3f}, rec={rec_rep.max_rel_error:.3e}, asym={conn.asymmetry_rel:.3e}, "
+        f"spd_floor={gs.spd_alpha_floor:.3e}, delta_op={op_noise.delta_op:.3e}, "
+        f"alpha_used={alpha_eff:.3e} (rel={alpha_eff / max(gs.lambda_max, 1e-15):.2e})",
         flush=True,
     )
 
-    funcs = build_harmonic_functionals(space, ds, quadrature="simpson", prefer_path="S_normal")
+    funcs = build_harmonic_functionals(space, ds, quadrature="simpson", prefer_path="auto")
 
     # Independent finer eikonal oracle on [-3.5, 3.5] x [-1.2, 0.0] for exact geodesic reference
     ref_bundle = create_adapted_rectangle_with_active_top_2d(
@@ -405,9 +597,11 @@ def main() -> None:
                 ds.grid.times,
                 ds.dof_coords,
                 ds.dt_s,
-                G_x=ds.G_x,
+                G_x=ds.G_x if ds.G_x is not None else space.G_x,
                 U_rec=ds.U_rec,
                 receiver_coords=ds.receiver_coords,
+                bc_type=ds.bc_type,
+                spline_degree=ds.spline_degree,
             )
             dist_provider = make_first_arrival_provider(fa)
             print(
@@ -425,7 +619,9 @@ def main() -> None:
         y_cand = all_xy[in_win]
         y_coords = y_cand[np.argsort(y_cand[:, 0])]
 
-        s_grid = np.linspace(0.05, 0.65, 25)
+        s_min = max(0.05, ds.basis.min_active_tau)
+        n_s_grid = max(16, int(round((0.65 - s_min) / 0.025)) + 1)
+        s_grid = np.linspace(s_min, 0.65, n_s_grid)
         h = float(args.h_mult) * ds.dt_s
 
         print(
@@ -453,6 +649,8 @@ def main() -> None:
             anchor_boundary=True,
             mask_jacobian_folds=True,
             periodic_y=False,
+            weight_by_volume=bool(args.robust_spline),
+            discrepancy_guard=bool(args.robust_spline),
         )
 
         phi_exact, before_cut = _trace_halfspace_geodesics(oracle_ref, y_coords, ct.s_eff, c_fn)
@@ -472,8 +670,21 @@ def main() -> None:
             flush=True,
         )
 
-        suffix = "" if args.noise_rel == 0.0 else f"_noise{args.noise_rel:.0e}".replace("-", "m")
-        title_tag = f"{args.distance_mode}, noise={args.noise_rel:.0e}" if args.noise_rel > 0 else f"{args.distance_mode}, clean"
+        reg_sfx = "_h1" if args.reg_norm == "h1" else ""
+        spl_sfx = "_wspl" if args.robust_spline else ""
+        unc_sfx = f"_u{ds.right_unclamped}" if ds.right_unclamped > 0 else ""
+        noise_sfx = "" if args.noise_rel == 0.0 else f"_noise{args.noise_rel:.0e}".replace("-", "m")
+        suffix = f"{bc_suffix}{deg_suffix}{flux_suffix}{reg_sfx}{spl_sfx}{unc_sfx}{noise_sfx}"
+        deg_tag = f", p={ds.spline_degree}" if ds.spline_degree != 3 else ""
+        unc_tag = f", r={ds.right_unclamped}" if ds.right_unclamped > 0 else ""
+        flux_tag = f", {flux_mode}" if flux_mode != "variational" else ""
+        reg_tag = f", H1(bt={beta_t_eff:.3g},bx={beta_x_eff:.3g})" if args.reg_norm == "h1" else ""
+        spl_tag = ", w-spline" if args.robust_spline else ""
+        title_tag = (
+            f"{bc_type}{deg_tag}{unc_tag}{flux_tag}{reg_tag}{spl_tag}, {args.distance_mode}, noise={args.noise_rel:.0e}"
+            if args.noise_rel > 0
+            else f"{bc_type}{deg_tag}{unc_tag}{flux_tag}{reg_tag}{spl_tag}, {args.distance_mode}, clean"
+        )
         _plot_halfspace_results(args.output_dir, suffix, ct, ws, phi_exact, before_cut, c_fn, title_tag)
         print(f"[Saved] Plots written to {args.output_dir}/wavespeed_halfspace_*{suffix}.png", flush=True)
     finally:
