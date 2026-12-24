@@ -11,6 +11,7 @@ import numpy as np
 
 VALID_TIME_METHODS = frozenset({"newmark", "yoshida4", "suzuki4", "yoshida6", "rk4"})
 VALID_MASS_SOLVERS = frozenset({"auto", "same", "direct", "cg_jacobi", "cg_icc"})
+VALID_DIRICHLET_METHODS = frozenset({"lifting", "nitsche"})
 VALID_LAGRANGE_VARIANTS = frozenset(
     {
         "auto",
@@ -168,6 +169,8 @@ class SolverConfig:
     quadrature_degree: int | None = None
     quadrature_rule: str | None = None
     mass_solver: str = "auto"
+    dirichlet_method: str = "lifting"
+    nitsche_gamma_factor: float = 4.0
 
     def __post_init__(self) -> None:
         if self.degree < 1:
@@ -191,6 +194,15 @@ class SolverConfig:
             raise ValueError(
                 f"mass_solver must be one of {sorted(VALID_MASS_SOLVERS)}, "
                 f"got {self.mass_solver!r}"
+            )
+        if self.dirichlet_method not in VALID_DIRICHLET_METHODS:
+            raise ValueError(
+                f"dirichlet_method must be one of {sorted(VALID_DIRICHLET_METHODS)}, "
+                f"got {self.dirichlet_method!r}"
+            )
+        if not (math.isfinite(self.nitsche_gamma_factor) and self.nitsche_gamma_factor > 0.0):
+            raise ValueError(
+                f"nitsche_gamma_factor must be finite and > 0.0, got {self.nitsche_gamma_factor}"
             )
 
 

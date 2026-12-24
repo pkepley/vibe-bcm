@@ -120,6 +120,68 @@ class DirichletBoundaryBlocks:
     M_BB: sp.csr_matrix
 
 
+@dataclass(frozen=True)
+class NitscheBoundaryOperators:
+    """Precomputed Symmetric Nitsche (theta=+1) boundary forcing and reaction operators.
+
+    ``L_B`` has shape ``(n_owned, |B|)``, ``F_nitsche = -L_B.T`` has shape ``(|B|, n_owned)``,
+    and ``G_nitsche`` has shape ``(|B|, |B|)``.
+    """
+
+    L_B: sp.csr_matrix
+    F_nitsche: sp.csr_matrix
+    G_nitsche: sp.csr_matrix
+    gamma: float
+    boundary_dofs: np.ndarray
+
+
+def _check_nitsche_spd(mat: PETSc.Mat, gamma: float, gamma_factor: float) -> None:
+    """Verify that the Symmetric Nitsche stiffness matrix ``K_h`` is strictly SPD.
+
+    Uses MUMPS exact inertia (``ICNTL(24)=1`` + ``Mat.getInertia()``) to catch both
+    negative and zero eigenvalues. Falls back to SciPy ``eigsh`` if MUMPS is unavailable.
+    """
+    ksp = PETSc.KSP().create(mat.getComm())
+    try:
+        ksp.setOperators(mat)
+        ksp.setType("preonly")
+        pc = ksp.getPC()
+        pc.setType("cholesky")
+        pc.setFactorSolverType("mumps")
+        pc.setFactorSetUpSolverType()
+        factor = pc.getFactorMatrix()
+        factor.setMumpsIcntl(24, 1)
+        ksp.setUp()
+        n_neg, n_zero, _n_pos = factor.getInertia()
+    except PETSc.Error:
+        import scipy.sparse.linalg as spla
+
+        K_csr = _petsc_mat_to_csr(mat)
+        K_sym = 0.5 * (K_csr + K_csr.T)
+        if K_sym.shape[0] <= 2:
+            lam_min = float(np.linalg.eigvalsh(K_sym.toarray())[0])
+        else:
+            lam_min = float(spla.eigsh(K_sym, k=1, which="SA", return_eigenvectors=False)[0])
+        if lam_min <= 0.0:
+            raise ValueError(
+                f"Symmetric Nitsche stiffness matrix K_h is not SPD "
+                f"(lambda_min={lam_min:.3e} at gamma={gamma:g}, "
+                f"nitsche_gamma_factor={gamma_factor:g}). "
+                "Increase SolverConfig.nitsche_gamma_factor."
+            ) from None
+        return
+    finally:
+        ksp.destroy()
+
+    if n_neg > 0 or n_zero > 0:
+        raise ValueError(
+            f"Symmetric Nitsche stiffness matrix K_h is not SPD "
+            f"(inertia: n_neg={n_neg}, n_zero={n_zero} at gamma={gamma:g}, "
+            f"nitsche_gamma_factor={gamma_factor:g}). "
+            "Increase SolverConfig.nitsche_gamma_factor."
+        )
+
+
 class WaveSolver:
     """Dimension-agnostic CG-FEM solver for the variable-speed Neumann wave equation.
 
@@ -142,6 +204,18 @@ class WaveSolver:
 
         mesh = problem.mesh
         cfg = self.solver_config
+
+        if (
+            problem.bc_type == "dirichlet"
+            and cfg.dirichlet_method == "nitsche"
+            and time_config.is_explicit
+        ):
+            raise ValueError(
+                f"dirichlet_method='nitsche' is incompatible with explicit time stepper "
+                f"{time_config.method!r} (beta={time_config.beta}); Nitsche penalty terms "
+                "severely restrict explicit CFL limits (68%-76.5% reduction). Use an implicit "
+                "stepper (e.g., average_acceleration / newmark_cn or suzuki4)."
+            )
 
         cell_name = mesh.topology.cell_name()
         if cfg.mass_lumping and cfg.degree > 1:
@@ -195,6 +269,7 @@ class WaveSolver:
         self._inv_m_lumped: PETSc.Vec | None = None
         self._dirichlet_bc: fem.DirichletBC | None = None
         self._dirichlet_blocks: DirichletBoundaryBlocks | None = None
+        self._nitsche_ops: NitscheBoundaryOperators | None = None
 
         self._b: PETSc.Vec | None = None
         self._r: PETSc.Vec | None = None
@@ -216,8 +291,22 @@ class WaveSolver:
 
     @property
     def dirichlet_blocks(self) -> DirichletBoundaryBlocks | None:
-        """Symmetrized boundary lifting/flux blocks when ``problem.bc_type == 'dirichlet'``."""
+        """Symmetrized boundary lifting/flux blocks when ``bc_type='dirichlet'`` and ``dirichlet_method='lifting'``."""
         return self._dirichlet_blocks
+
+    @property
+    def nitsche_ops(self) -> NitscheBoundaryOperators | None:
+        """Precomputed Symmetric Nitsche operators when ``bc_type='dirichlet'`` and ``dirichlet_method='nitsche'``."""
+        return self._nitsche_ops
+
+    @property
+    def dirichlet_boundary_dofs(self) -> np.ndarray | None:
+        """Sorted exterior Dirichlet DOF indices ``B`` for either lifting or Nitsche mode."""
+        if self._nitsche_ops is not None:
+            return self._nitsche_ops.boundary_dofs
+        if self._dirichlet_blocks is not None:
+            return self._dirichlet_blocks.boundary_dofs
+        return None
 
     def _create_direct_ksp(self, mat: PETSc.Mat, role: str) -> PETSc.KSP:
         """Create and set up a pre-factorized direct Cholesky (or LU fallback) PETSc KSP."""
@@ -462,13 +551,16 @@ class WaveSolver:
             stiff_weight = 1.0
 
         is_dirichlet = self.problem.bc_type == "dirichlet"
+        is_nitsche = is_dirichlet and cfg.dirichlet_method == "nitsche"
+        is_lifting = is_dirichlet and not is_nitsche
         bcs: list[fem.DirichletBC] = []
         B_dofs: np.ndarray | None = None
         I_dofs: np.ndarray | None = None
+        dir_tags: tuple[int, ...] | None = None
         if is_dirichlet:
             if mesh.comm.size > 1:
                 raise RuntimeError(
-                    "bc_type='dirichlet' semi-discrete lifting currently requires a single-rank communicator."
+                    f"bc_type='dirichlet' ({cfg.dirichlet_method}) currently requires a single-rank communicator."
                 )
             tdim = mesh.topology.dim
             fdim = tdim - 1
@@ -478,7 +570,6 @@ class WaveSolver:
                 if self.problem.facet_tags is not None
                 else np.empty(0, dtype=np.int32)
             )
-            dir_tags: tuple[int, ...] | None = None
             if self.problem.dirichlet_tags is not None:
                 if self.problem.facet_tags is None:
                     raise ValueError(
@@ -514,16 +605,84 @@ class WaveSolver:
                         f"OBSTACLE_TAG={OBSTACLE_TAG} DOFs were inadvertently included in "
                         f"Dirichlet boundary set B_dofs for dirichlet_tags={dir_tags}."
                     )
-            n_owned = int(self.V.dofmap.index_map.size_local * self.V.dofmap.index_map_bs)
-            I_dofs = np.setdiff1d(np.arange(n_owned, dtype=np.int32), B_dofs)
-            self._dirichlet_bc = fem.dirichletbc(PETSc.ScalarType(0.0), B_dofs, self.V)
-            bcs = [self._dirichlet_bc]
+            if is_lifting:
+                n_owned = int(self.V.dofmap.index_map.size_local * self.V.dofmap.index_map_bs)
+                I_dofs = np.setdiff1d(np.arange(n_owned, dtype=np.int32), B_dofs)
+                self._dirichlet_bc = fem.dirichletbc(PETSc.ScalarType(0.0), B_dofs, self.V)
+                bcs = [self._dirichlet_bc]
 
         # Stiffness matrix K
-        K_form = fem.form(stiff_weight * ufl.dot(ufl.grad(u_trial), ufl.grad(w_test)) * dx)
+        K_bulk_ufl = stiff_weight * ufl.dot(ufl.grad(u_trial), ufl.grad(w_test)) * dx
+        nitsche_bdy_ufl: Any = None
         K_IB = K_BI = K_BB = None
-        if is_dirichlet:
+        if is_nitsche:
+            assert B_dofs is not None
+            tdim = mesh.topology.dim
+            ncells = mesh.topology.index_map(tdim).size_local
+            V_dg0 = fem.functionspace(mesh, ("DG", 0))
+            h_K = fem.Function(V_dg0)
+            h_K.x.array[:ncells] = mesh.h(tdim, np.arange(ncells, dtype=np.int32))
+            h_K.x.scatter_forward()
+
+            n_vec = ufl.FacetNormal(mesh)
+            gamma_val = float(cfg.nitsche_gamma_factor) * float(cfg.degree * (cfg.degree + 1))
+            if dir_tags is not None:
+                ds_outer = ufl.Measure(
+                    "ds",
+                    domain=mesh,
+                    subdomain_data=self.problem.facet_tags,
+                    metadata=ds_quad_meta,
+                )(dir_tags)
+            else:
+                ds_outer = ufl.Measure("ds", domain=mesh, metadata=ds_quad_meta)
+
+            nitsche_bdy_ufl = (
+                -ufl.dot(stiff_weight * ufl.grad(u_trial), n_vec) * w_test
+                - u_trial * ufl.dot(stiff_weight * ufl.grad(w_test), n_vec)
+                + (gamma_val / h_K) * stiff_weight * u_trial * w_test
+            ) * ds_outer
+            K_nitsche_form = fem.form(K_bulk_ufl + nitsche_bdy_ufl)
+            self._K = fem_petsc.assemble_matrix(K_nitsche_form)
+            self._K.assemble()
+            _check_nitsche_spd(self._K, gamma_val, cfg.nitsche_gamma_factor)
+
+            L_B_form = fem.form(
+                (
+                    -u_trial * ufl.dot(stiff_weight * ufl.grad(w_test), n_vec)
+                    + (gamma_val / h_K) * stiff_weight * u_trial * w_test
+                )
+                * ds_outer
+            )
+            L_B_petsc = fem_petsc.assemble_matrix(L_B_form)
+            L_B_petsc.assemble()
+            try:
+                L_B_full = _petsc_mat_to_csr(L_B_petsc)
+            finally:
+                L_B_petsc.destroy()
+            L_B_csr = L_B_full[:, B_dofs].tocsr()
+            F_nitsche_csr = (-L_B_csr.T).tocsr()
+
+            G_form = fem.form((gamma_val / h_K) * stiff_weight * u_trial * w_test * ds_outer)
+            G_petsc = fem_petsc.assemble_matrix(G_form)
+            G_petsc.assemble()
+            try:
+                G_full = _petsc_mat_to_csr(G_petsc)
+            finally:
+                G_petsc.destroy()
+            G_sub = G_full[B_dofs, :][:, B_dofs].tocsr()
+            G_nitsche_csr = (0.5 * (G_sub + G_sub.T)).tocsr()
+
+            self._nitsche_ops = NitscheBoundaryOperators(
+                L_B=L_B_csr,
+                F_nitsche=F_nitsche_csr,
+                G_nitsche=G_nitsche_csr,
+                gamma=gamma_val,
+                boundary_dofs=B_dofs,
+            )
+            self._dirichlet_blocks = None
+        elif is_lifting:
             assert B_dofs is not None and I_dofs is not None
+            K_form = fem.form(K_bulk_ufl)
             K_full_petsc = fem_petsc.assemble_matrix(K_form)
             K_full_petsc.assemble()
             try:
@@ -537,6 +696,7 @@ class WaveSolver:
             self._K = fem_petsc.assemble_matrix(K_form, bcs=bcs, diag=0.0)
             self._K.assemble()
         else:
+            K_form = fem.form(K_bulk_ufl)
             self._K = fem_petsc.assemble_matrix(K_form)
             self._K.assemble()
 
@@ -560,7 +720,7 @@ class WaveSolver:
                 raise ValueError(
                     f"Lumped mass diagonal contains non-positive entry (min={min_diag:.3e})."
                 )
-            if is_dirichlet:
+            if is_lifting:
                 assert B_dofs is not None
                 with self._m_lumped.localForm() as loc:
                     m_full_B = np.asarray(loc.array[B_dofs], dtype=np.float64).copy()
@@ -578,7 +738,7 @@ class WaveSolver:
             )
         else:
             M_form = fem.form(mass_weight * u_trial * w_test * dx)
-            if is_dirichlet:
+            if is_lifting:
                 assert B_dofs is not None and I_dofs is not None
                 M_full_petsc = fem_petsc.assemble_matrix(M_form)
                 M_full_petsc.assemble()
@@ -601,7 +761,7 @@ class WaveSolver:
             else:
                 self._M_ksp = None
 
-        if is_dirichlet:
+        if is_lifting:
             assert (
                 B_dofs is not None
                 and I_dofs is not None
@@ -699,29 +859,17 @@ class WaveSolver:
         needs_implicit = tc.is_composition or (tc.method == "newmark" and tc.beta > 0.0)
         if needs_implicit:
             self._alpha_const = fem.Constant(mesh, PETSc.ScalarType(0.0))
+            stiff_ufl = K_bulk_ufl + nitsche_bdy_ufl if is_nitsche else K_bulk_ufl
             if cfg.mass_lumping:
                 assert self._m_lumped is not None
-                A_form = fem.form(
-                    self._alpha_const
-                    * stiff_weight
-                    * ufl.dot(ufl.grad(u_trial), ufl.grad(w_test))
-                    * dx
-                )
+                A_form = fem.form(self._alpha_const * stiff_ufl)
             else:
-                A_form = fem.form(
-                    (
-                        mass_weight * u_trial * w_test
-                        + self._alpha_const
-                        * stiff_weight
-                        * ufl.dot(ufl.grad(u_trial), ufl.grad(w_test))
-                    )
-                    * dx
-                )
+                A_form = fem.form(mass_weight * u_trial * w_test * dx + self._alpha_const * stiff_ufl)
 
             def _assemble_implicit_mat(alpha_val: float) -> PETSc.Mat:
                 assert self._alpha_const is not None
                 self._alpha_const.value = PETSc.ScalarType(alpha_val)
-                if is_dirichlet:
+                if is_lifting:
                     diag_val = 0.0 if cfg.mass_lumping else 1.0
                     mat = fem_petsc.assemble_matrix(A_form, bcs=bcs, diag=diag_val)
                 else:
@@ -887,7 +1035,12 @@ class WaveSolver:
         return val
 
     def stiffness_inner_product(self, u1: np.ndarray, u2: np.ndarray) -> float:
-        """Compute the discrete stiffness inner product ``u1^T K u2`` for owned DOF arrays."""
+        """Compute the discrete stiffness inner product ``u1^T K u2`` for owned DOF arrays.
+
+        Under ``bc_type='dirichlet'`` with ``dirichlet_method='nitsche'``, this evaluates the
+        symmetric Nitsche bilinear form ``a_h(u1, u2)`` (including boundary penalty terms when
+        ``u|_dM != 0``), preserving ``energy_inner_product(u, v) == 2 * compute_energy()``.
+        """
         if not self._assembled:
             raise RuntimeError("WaveSolver must be assembled before calling stiffness_inner_product().")
 
@@ -1319,6 +1472,14 @@ class WaveSolver:
                 "method": tc.method,
                 "pde_form": self.problem.pde_form,
                 "bc_type": self.problem.bc_type,
+                "dirichlet_method": (
+                    cfg.dirichlet_method if self.problem.bc_type == "dirichlet" else None
+                ),
+                "nitsche_gamma_factor": (
+                    cfg.nitsche_gamma_factor
+                    if (self.problem.bc_type == "dirichlet" and cfg.dirichlet_method == "nitsche")
+                    else None
+                ),
                 "order": tc.order,
                 "beta": tc.beta,
                 "gamma": tc.gamma,
@@ -1371,6 +1532,7 @@ class WaveSolver:
         self._inv_m_lumped = None
         self._dirichlet_bc = None
         self._dirichlet_blocks = None
+        self._nitsche_ops = None
         self._b = None
         self._r = None
         self._Ku = None
