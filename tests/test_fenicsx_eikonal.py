@@ -17,7 +17,6 @@ from bcm.geometries import (
     make_test3_speed,
 )
 from bcm.travel_time import (
-    AnalyticalOracle,
     FEniCSxEikonalOracle,
     build_travel_time_oracle,
 )
@@ -280,7 +279,8 @@ def test_check1_oracle_self_consistency_tests1_2_3() -> None:
     y1 = np.array([0.0, 0.0])
     nu1 = np.array([0.0, -1.0])
     z1 = _test1_z_pts()
-    c_const = lambda pt: (1.0, np.zeros(2, dtype=np.float64))
+    def c_const(pt):
+        return (1.0, np.zeros(2, dtype=np.float64))
     with FEniCSxEikonalOracle(rect.mesh, c=1.0, facet_tags=rect.facet_tags, gamma_tags=1) as eik1:
         for s in (0.15, 0.30, 0.45):
             r_eik = eik1.true_bdf(y1, nu1, s, z1, c_const)

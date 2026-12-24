@@ -22,27 +22,21 @@ from bcm.connecting import assemble_connecting_matrix
 from bcm.control import build_spacetime_gram, build_volume_rhs, compute_support_mask, estimate_volume_curve
 from bcm.forward import (
     TraceDataset,
-    WaveSolverForwardAdapter,
     WaveSolverWorkerFactory,
     record_response_tensor,
 )
 from bcm.geometries import (
     GaussianLensSpeed,
     create_adapted_disk_with_arc_2d,
-    create_adapted_rectangle_with_active_top_2d,
 )
 from bcm.spatial import (
-    BoundaryControlSpace,
     GeometricAcquisitionSpace,
-    assemble_geometric_source_matrix,
-    assemble_receiver_eval_matrix,
 )
 from bcm.temporal import BSplineBasis
 from bcm.validation import check_discrete_reciprocity, check_generalized_spectrum
 from wave_solver.config import SolverConfig, TimeStepperConfig
 from wave_solver.meshing import create_adapted_disk_2d
-from wave_solver.solver import WaveSolver
-from wave_solver.sources import WaveProblem, create_lagrange_space
+from wave_solver.sources import create_lagrange_space
 
 
 @pytest.mark.parametrize("degree", [1, 2])
@@ -138,7 +132,7 @@ def test_c_invariance_of_control_basis_ic6(tmp_path: Path) -> None:
             geom_basis=geom_basis,
             receiver_oversampling=2.0,
         )
-        ds = record_response_tensor(
+        record_response_tensor(
             basis_t,
             grid,
             worker_factory=factory,
@@ -161,7 +155,8 @@ def test_c_invariance_of_control_basis_ic6(tmp_path: Path) -> None:
     np.testing.assert_array_equal(ds1.receiver_coords, ds2.receiver_coords)
 
     # Identical support masks for spatially varying tau without any DOLFINx mesh!
-    tau_fn = lambda x: np.maximum(0.0, 0.45 - np.hypot(x[0] - 1.0, x[1]))
+    def tau_fn(x):
+        return np.maximum(0.0, 0.45 - np.hypot(x[0] - 1.0, x[1]))
     m1 = compute_support_mask(basis_t, ds1.control_basis, tau_fn, support_mode="centered")
     m2 = compute_support_mask(basis_t, ds2.control_basis, tau_fn, support_mode="centered")
     np.testing.assert_array_equal(m1, m2)

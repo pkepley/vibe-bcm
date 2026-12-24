@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 import math
-from typing import Any, Literal
+from typing import Literal
 
 from dolfinx import fem, geometry as dgeom, mesh as dmesh
 import numpy as np

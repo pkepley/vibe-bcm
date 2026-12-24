@@ -196,7 +196,8 @@ def test_callable_sources_and_tagged_boundary_2d() -> None:
 
 def test_curved_disk_mms_2d() -> None:
     """Verify MMS accuracy and ~4x L2 error reduction on a curved 2D Gmsh disk."""
-    c_callable = lambda x: 1.0 + 0.25 * x[0] - 0.15 * x[1]
+    def c_callable(x):
+        return 1.0 + 0.25 * x[0] - 0.15 * x[1]
     mms = ManufacturedSolution(
         u_fn=lambda t, x: (
             ufl.cos(1.5 * t + 0.2)
@@ -212,7 +213,7 @@ def test_curved_disk_mms_2d() -> None:
     l2_errors: list[float] = []
     l2_rel_errors: list[float] = []
 
-    for h_scale, dt in zip(h_scales, dts):
+    for h_scale, dt in zip(h_scales, dts, strict=True):
         bundle = create_adapted_disk_2d(
             center=(0.0, 0.0),
             radius=1.0,

@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import math
-from typing import Any, Callable
+from typing import Any
 
 import basix.ufl
-from dolfinx import fem, mesh as dmesh
+from dolfinx import mesh as dmesh
 from mpi4py import MPI
 import numpy as np
 from petsc4py import PETSc
@@ -839,7 +839,7 @@ def create_perforated_disk_2d(
 
             # Subdivide every angular interval into sub-arcs strictly < 0.6*pi
             all_angles: list[float] = []
-            for a_start, a_end in zip(rels[:-1], rels[1:]):
+            for a_start, a_end in zip(rels[:-1], rels[1:], strict=True):
                 seg_span = a_end - a_start
                 if seg_span <= 1e-10:
                     continue

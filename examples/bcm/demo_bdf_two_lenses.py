@@ -438,7 +438,7 @@ def _plot_geometry_and_geodesics(
         ax.plot(cx + rf * np.cos(theta_c), cy + rf * np.sin(theta_c), ls=":", color=col, lw=1.6, label=lbl)
 
     colors_s = ["#111111", "#6a3d9a", "#b15928"]
-    for idx_s, (s, x_s) in enumerate(zip(depths, depth_pts)):
+    for idx_s, (s, x_s) in enumerate(zip(depths, depth_pts, strict=True)):
         col_s = colors_s[idx_s % len(colors_s)]
         ax.contour(X, Y, d_gam_grid, levels=[s], colors=[col_s], linewidths=1.2, linestyles="--")
         # Highlight wave cap cap_Gamma(y, s, h) = {d_y <= s+h} \ {d_gam < s}
@@ -464,7 +464,7 @@ def _plot_geometry_and_geodesics(
     ax.contour(X, Y, d_deep_grid, levels=levels_d[::2], colors="white", linewidths=0.7, alpha=0.8)
     ax.plot(np.cos(theta_c), np.sin(theta_c), "k-", lw=1.2)
     ax.plot(np.cos(theta_arc), np.sin(theta_arc), color="#1a9850", lw=3.2)
-    for cx, cy, sig, amp in TWO_LENS_SPEED.lenses:
+    for cx, cy, sig, _amp in TWO_LENS_SPEED.lenses:
         rf = sig * fwhm_scale
         ax.plot(cx + rf * np.cos(theta_c), cy + rf * np.sin(theta_c), ls=":", color="white", lw=1.3, alpha=0.9)
     ax.scatter([x_deep[0]], [x_deep[1]], color="tab:red", edgecolor="white", s=70, zorder=7)

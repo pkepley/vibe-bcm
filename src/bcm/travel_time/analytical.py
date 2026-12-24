@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import math
-from typing import Any, Literal
+from typing import Literal
 
 import numpy as np
 from scipy.integrate import quad
@@ -288,7 +288,7 @@ class AnalyticalOracle(TravelTimeOracle):
             return _merge_intervals(ivs)
 
         total = 0.0
-        for ya, yb in zip(breaks[:-1], breaks[1:]):
+        for ya, yb in zip(breaks[:-1], breaks[1:], strict=True):
             val, _ = quad(_slice_len, ya, yb, epsabs=1e-12, epsrel=1e-11, limit=100)
             total += val
         return float(total)
@@ -368,7 +368,7 @@ class AnalyticalOracle(TravelTimeOracle):
             return rho * _merge_intervals(ivs)
 
         total = 0.0
-        for ra, rb in zip(breaks[:-1], breaks[1:]):
+        for ra, rb in zip(breaks[:-1], breaks[1:], strict=True):
             val, _ = quad(_radial_integrand, ra, rb, epsabs=1e-12, epsrel=1e-11, limit=100)
             total += val
         return float(total)

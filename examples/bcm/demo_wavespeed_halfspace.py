@@ -223,7 +223,7 @@ def _plot_halfspace_results(
         (1.0, "Right Background ($x_1 \\approx +1.0$)"),
     ]
     fig, axes = plt.subplots(2, 2, figsize=(11.5, 7.6), sharex=True, sharey=True)
-    for ax_r, (x1_tgt, label) in zip(axes.ravel(), target_x1s):
+    for ax_r, (x1_tgt, label) in zip(axes.ravel(), target_x1s, strict=True):
         idx = int(np.argmin(np.abs(y_coords[:, 0] - x1_tgt)))
         m = ws.valid_mask[idx]
         if np.any(m):

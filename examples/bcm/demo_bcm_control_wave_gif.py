@@ -630,7 +630,7 @@ def main() -> None:
         # 6. Save static 6-frame snapshot strip
         strip_indices = np.linspace(0, len(times_arr) - 1, 6).round().astype(int)
         fig_s, axes_s = plt.subplots(1, 6, figsize=(16.5, 3.25))
-        for ax_s, idx_f in zip(axes_s, strip_indices):
+        for ax_s, idx_f in zip(axes_s, strip_indices, strict=True):
             tpc = ax_s.tricontourf(
                 tri, sub_frames[idx_f], levels=levels, cmap=wave_cmap, norm=wave_norm, extend="both"
             )
@@ -675,7 +675,7 @@ def main() -> None:
         ax_field.set_ylim(-1.06, 1.06)
         ax_field.set_xlabel("$x$")
         ax_field.set_ylabel("$y$")
-        title_field = ax_field.set_title(r"$u^{f_\alpha}(t, x)$   |   $t = 0.00 / %.2f$" % T, fontsize=11)
+        title_field = ax_field.set_title(rf"$u^{{f_\alpha}}(t, x)$   |   $t = 0.00 / {T:.2f}$", fontsize=11)
         sm = plt.cm.ScalarMappable(cmap=wave_cmap, norm=wave_norm)
         sm.set_array([])
         cbar = fig.colorbar(sm, ax=ax_field, fraction=0.046, pad=0.04, extend="both")

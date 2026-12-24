@@ -2,24 +2,25 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import math
-from typing import Any, Callable
+from typing import Any
 
 from mpi4py import MPI
 import numpy as np
 
 from wave_solver.meshing import (
+    OBSTACLE_TAG as OBSTACLE_TAG,
     BoundaryRefinementSpec,
-    DiskObstacle,
-    EllipseObstacle,
+    DiskObstacle as DiskObstacle,
+    EllipseObstacle as EllipseObstacle,
     MeshBundle,
-    OBSTACLE_TAG,
-    Obstacle2D,
-    PolygonObstacle,
+    Obstacle2D as Obstacle2D,
+    PolygonObstacle as PolygonObstacle,
     create_adapted_gmsh_mesh,
-    create_perforated_disk_2d,
-    create_perforated_rectangle_2d,
+    create_perforated_disk_2d as create_perforated_disk_2d,
+    create_perforated_rectangle_2d as create_perforated_rectangle_2d,
 )
 from wave_solver.sources import eval_speed_at_points
 

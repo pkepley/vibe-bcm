@@ -67,7 +67,7 @@ def test_bspline_d1_and_temporal_stiffness_matrix_vs_quadrature() -> None:
             else:
                 pts = [p for p in (ti + basis.dt_s, ti + 2 * basis.dt_s, ti + 3 * basis.dt_s, tj + basis.dt_s, tj + 2 * basis.dt_s, tj + 3 * basis.dt_s) if lo < p < hi]
                 ref, _ = scipy.integrate.quad(
-                    lambda t: bspline_d1(t - ti, basis.dt_s) * bspline_d1(t - tj, basis.dt_s),
+                    lambda t, ti=ti, tj=tj: bspline_d1(t - ti, basis.dt_s) * bspline_d1(t - tj, basis.dt_s),
                     lo,
                     hi,
                     points=pts,

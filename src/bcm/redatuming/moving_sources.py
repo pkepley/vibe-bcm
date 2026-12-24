@@ -351,18 +351,18 @@ def move_source_snapshot(
     When ``G_LF`` (precomputed from ``precompute_source_L_correlations(F_vals, L_tensor, collar)``)
     is passed, reuses the spatial inner products across all ``t_idx`` snapshots.
     """
-    l = int(t_idx)
+    step_idx = int(t_idx)
     n_half = basis_half.n_intervals
     n_xs = local_prop.n_xs
-    if l < 0 or l > n_half:
+    if step_idx < 0 or step_idx > n_half:
         raise ValueError(f"t_idx must lie in [0, {n_half}] for Step 2, got {t_idx}.")
-    if l == 0:
+    if step_idx == 0:
         return (
             np.zeros(collar.n_points, dtype=np.float64),
             np.zeros((basis_half.n_ts, n_xs), dtype=np.float64),
         )
 
-    shift_steps = n_half - l
+    shift_steps = n_half - step_idx
     F_t = shift_source_snapshots(F_vals, shift_steps) if (W_spatial_F is None or G_LF is None) else F_vals
 
     if W_spatial_F is not None:

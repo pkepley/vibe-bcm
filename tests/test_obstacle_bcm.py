@@ -31,7 +31,6 @@ import pytest
 from bcm import (
     AffineGaussianSpeed,
     BSplineBasis,
-    BoundaryControlSpace,
     CalibratedVolumeEstimator,
     CircularArcCurve,
     DiskObstacle,
@@ -41,7 +40,6 @@ from bcm import (
     LineSegmentCurve,
     OBSTACLE_TAG,
     PolygonObstacle,
-    WaveSolverForwardAdapter,
     WaveSolverWorkerFactory,
     assemble_connecting_matrix,
     build_volume_rhs_from_dataset,
@@ -49,7 +47,6 @@ from bcm import (
     check_connecting_matrix_spectrum,
     check_discrete_reciprocity,
     check_volume_functional_identity,
-    coarsen_boundary_mesh_1d,
     compute_exact_accessible_hull,
     create_perforated_disk_2d,
     create_perforated_rectangle_2d,

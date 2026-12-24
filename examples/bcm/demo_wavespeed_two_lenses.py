@@ -238,7 +238,7 @@ def _plot_results(
     ]
 
     fig, axes = plt.subplots(2, 2, figsize=(11.5, 7.8), sharex=True, sharey=True)
-    for ax_r, (th_tgt, label) in zip(axes.ravel(), target_specs):
+    for ax_r, (th_tgt, label) in zip(axes.ravel(), target_specs, strict=True):
         ang_diff = np.abs(np.mod(ray_angles - th_tgt + math.pi, 2.0 * math.pi) - math.pi)
         idx = int(np.argmin(ang_diff))
         deg = math.degrees(ray_angles[idx])

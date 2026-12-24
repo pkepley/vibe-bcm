@@ -5,7 +5,6 @@ from __future__ import annotations
 from functools import partial
 from pathlib import Path
 
-from mpi4py import MPI
 import numpy as np
 import pytest
 import scipy.integrate
@@ -178,7 +177,7 @@ def test_gram_stiffness_volume_rhs_and_kernels(degree: int) -> None:
                     }
                 )
                 g_num, _ = scipy.integrate.quad(
-                    lambda t: float(basis.eval_psi0(t - ti)) * float(basis.eval_psi0(t - tj)),
+                    lambda t, ti=ti, tj=tj: float(basis.eval_psi0(t - ti)) * float(basis.eval_psi0(t - tj)),
                     lo,
                     hi,
                     points=pts,
@@ -186,7 +185,7 @@ def test_gram_stiffness_volume_rhs_and_kernels(degree: int) -> None:
                     epsrel=1e-12,
                 )
                 k_num, _ = scipy.integrate.quad(
-                    lambda t: float(basis.eval_psi0_d1(t - ti)) * float(basis.eval_psi0_d1(t - tj)),
+                    lambda t, ti=ti, tj=tj: float(basis.eval_psi0_d1(t - ti)) * float(basis.eval_psi0_d1(t - tj)),
                     lo,
                     hi,
                     points=pts,
@@ -202,7 +201,7 @@ def test_gram_stiffness_volume_rhs_and_kernels(degree: int) -> None:
         ti = float(basis.knots[i])
         pts = [ti + k * dt_s for k in range(1, degree + 1)]
         val, _ = scipy.integrate.quad(
-            lambda t: (T - t) * float(basis.eval_psi0(t - ti)),
+            lambda t, ti=ti: (T - t) * float(basis.eval_psi0(t - ti)),
             ti,
             ti + (degree + 1) * dt_s,
             points=pts,

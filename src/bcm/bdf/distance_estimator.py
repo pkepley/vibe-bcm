@@ -539,7 +539,7 @@ def compute_boundary_distance_curve(
     if isinstance(volume_fn, BCVolumeEstimator):
         volume_fn.prepare_slab(float(s), float(alpha))
     elif isinstance(getattr(volume_fn, "__self__", None), BCVolumeEstimator):
-        getattr(volume_fn, "__self__").prepare_slab(float(s), float(alpha))
+        volume_fn.__self__.prepare_slab(float(s), float(alpha))
 
     vol_cache = cache if cache is not None else VolumeCache()
     dist_y = dist_lookup.distance_from(y_arr)

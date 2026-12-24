@@ -27,7 +27,6 @@ from bcm import (
     WaveSolverForwardAdapter,
     WaveSolverWorkerFactory,
     assemble_connecting_matrix,
-    assemble_normal_flux_operator,
     assemble_subhorizon_connecting_matrix,
     build_collar_grid,
     build_harmonic_functionals,
@@ -46,7 +45,6 @@ from bcm import (
     factor_collar_system,
     interpolate_to_cartesian,
     make_first_arrival_provider,
-    make_tau_cap,
     make_tau_union_caps,
     move_receiver_snapshot,
     move_source_snapshot,
@@ -211,7 +209,8 @@ def test_3d_stage0_identities_and_batched_fft(tmp_path: Path) -> None:
     G = build_spacetime_gram(basis.gram_matrix(), gb.G_x)
     y_test = np.array([[0.0, 0.0, 0.0], [0.25, -0.25, 0.0], [-0.25, 0.25, 0.0]])
     s_test = np.array([0.15, 0.25])
-    dist_euc = lambda a, pts: np.linalg.norm(pts - a[None, :], axis=1)
+    def dist_euc(a, pts):
+        return np.linalg.norm(pts - a[None, :], axis=1)
 
     ct_schur = reconstruct_coordinate_transform(
         gb, ds, conn.K_tilde, G, funcs, dist_euc, y_test, s_test, h=0.10, alpha=1e-4,
@@ -230,8 +229,10 @@ def test_3d_stage0_identities_and_batched_fft(tmp_path: Path) -> None:
     est_a = BCVolumeEstimator(conn.K_tilde, G, funcs.q_one, basis, gb, solver="direct", support_mode="nodal")
     est_b = BCVolumeEstimator(conn.K_tilde, G, funcs.q_one, basis, gb, solver="direct", support_mode="nodal")
     est_a.prepare_slab(0.25, 1e-4)
-    d_y = lambda x: np.linalg.norm(x.T - y_test[0], axis=1)
-    d_z = lambda x: np.linalg.norm(x.T - y_test[1], axis=1)
+    def d_y(x):
+        return np.linalg.norm(x.T - y_test[0], axis=1)
+    def d_z(x):
+        return np.linalg.norm(x.T - y_test[1], axis=1)
     tau_u = make_tau_union_caps(y_test[0], 0.25, 0.10, y_test[1], 0.25, d_y, d_z, T)
     v_a = est_a.compute_domain_volume(tau_u, 1e-4)
     v_b = est_b.compute_domain_volume(tau_u, 1e-4)
@@ -647,8 +648,10 @@ def test_3d_redatuming_step1_and_step2_end_to_end() -> None:
             conn_T.K_tilde, G_T, active_T, prop_par, 3e-4,
             basis_T=basis_T, use_exact_local_for_early_times=True,
         )
-        g_t = lambda t: math.exp(-((t - 0.16) / 0.08) ** 2) if t > 0.0 else 0.0
-        s_x = lambda x: np.exp(-(x[0] ** 2 + x[1] ** 2 + (x[2] + 0.18) ** 2) / (0.16 ** 2))
+        def g_t(t):
+            return math.exp(-((t - 0.16) / 0.08) ** 2) if t > 0.0 else 0.0
+        def s_x(x):
+            return np.exp(-(x[0] ** 2 + x[1] ** 2 + (x[2] + 0.18) ** 2) / (0.16 ** 2))
         t_grid_T = np.linspace(0.0, T, N_T + 1)
         oracle_s2 = solve_interior_source(
             ad_full, t_grid_T, g_t=g_t, s_x=s_x, C=acq_full.C_rec, E_collar=E_full, return_final_u=False

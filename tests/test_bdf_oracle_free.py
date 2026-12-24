@@ -26,7 +26,6 @@ from bcm.control import (
     BCVolumeEstimator,
     build_spacetime_gram,
     build_volume_rhs,
-    select_regularization_parameter,
 )
 from bcm.forward import WaveSolverWorkerFactory, record_response_tensor
 from bcm.geometries import (

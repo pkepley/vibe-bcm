@@ -833,7 +833,7 @@ class BoundaryControlSpace:
             start, end = P_csc.indptr[k], P_csc.indptr[k + 1]
             fine_dofs = P_csc.indices[start:end]
             fine_vals = P_csc.data[start:end]
-            touched = [fine_dof_cells[int(fd)] for fd, val in zip(fine_dofs, fine_vals) if abs(val) > 1e-12]
+            touched = [fine_dof_cells[int(fd)] for fd, val in zip(fine_dofs, fine_vals, strict=True) if abs(val) > 1e-12]
             if touched:
                 ctrl_to_fine.append(np.unique(np.concatenate(touched)))
             else:
@@ -1083,13 +1083,13 @@ def _assemble_geometric_source_matrix_3d(
 
             q0_list: list[np.ndarray] = []
             w0_list: list[np.ndarray] = []
-            for a, b in zip(breaks_0[:-1], breaks_0[1:]):
+            for a, b in zip(breaks_0[:-1], breaks_0[1:], strict=True):
                 if b - a > 1e-14:
                     q0_list.append(a + (b - a) * s_1d)
                     w0_list.append((b - a) * w_1d)
             q1_list: list[np.ndarray] = []
             w1_list: list[np.ndarray] = []
-            for a, b in zip(breaks_1[:-1], breaks_1[1:]):
+            for a, b in zip(breaks_1[:-1], breaks_1[1:], strict=True):
                 if b - a > 1e-14:
                     q1_list.append(a + (b - a) * s_1d)
                     w1_list.append((b - a) * w_1d)
@@ -1244,7 +1244,7 @@ def assemble_geometric_source_matrix(
 
         s_pts_list: list[np.ndarray] = []
         w_pts_list: list[np.ndarray] = []
-        for a, b in zip(breaks[:-1], breaks[1:]):
+        for a, b in zip(breaks[:-1], breaks[1:], strict=True):
             ds_seg = b - a
             if ds_seg <= 1e-14:
                 continue

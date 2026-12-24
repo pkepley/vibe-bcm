@@ -214,8 +214,10 @@ def run_demo(
             basis_T=basis_T, use_exact_local_for_early_times=True,
         )
         t_c, x_c, y_c, sigma_t, sigma_x = 0.15, 0.0, -0.25, 0.08, 0.14
-        g_t = lambda t: math.exp(-((t - t_c) / sigma_t) ** 2) if t > 0.0 else 0.0
-        s_x = lambda x: np.exp(-((x[0] - x_c) ** 2 + (x[1] - y_c) ** 2) / (sigma_x ** 2))
+        def g_t(t):
+            return math.exp(-((t - t_c) / sigma_t) ** 2) if t > 0.0 else 0.0
+        def s_x(x):
+            return np.exp(-((x[0] - x_c) ** 2 + (x[1] - y_c) ** 2) / (sigma_x ** 2))
         t_grid_T = np.linspace(0.0, T, N_T + 1)
         oracle_res = solve_interior_source(
             ad_full, t_grid_T, g_t=g_t, s_x=s_x, C=acq_full.C_rec, E_collar=E_full, return_final_u=False
@@ -230,7 +232,7 @@ def run_demo(
             oracle_res.W_gamma[:, : N_half + 1]
         )
 
-        print(f"\n=== Stage 2: Moving Sources (L_cal) ===")
+        print("\n=== Stage 2: Moving Sources (L_cal) ===")
         print(f"  Eq. (40) boundary trace rel_err on [0, T/2]: {tr_err:.4f}")
 
         fac_half = factor_collar_system(conn_half.K_tilde, G_half, active_idx_half, alpha_step2)

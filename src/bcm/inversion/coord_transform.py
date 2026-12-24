@@ -143,7 +143,6 @@ def _solve_depth_slab_schur(
         return diff_vals, conv_arr, iters_arr
 
     U = np.unique(np.concatenate(nonempty)).astype(np.int64)
-    u_size = int(U.size)
     m = int(active_1.size)
 
     # Assemble A_UU = K[U, U] + alpha * G[U, U]

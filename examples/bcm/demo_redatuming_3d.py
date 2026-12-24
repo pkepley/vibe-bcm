@@ -211,7 +211,7 @@ def _plot_redatuming_slices_3d(
     ext_xz = [float(xs_col[0]), float(xs_col[-1]), float(zs_col[0]), float(zs_col[-1])]
     ext_xy = [float(xs_col[0]), float(xs_col[-1]), float(ys_col[0]), float(ys_col[-1])]
 
-    for col_i, (t_val, u_ref, u_rec, err, corr) in enumerate(zip(times, u_refs, u_recs, errs, corrs)):
+    for col_i, (t_val, u_ref, u_rec, err, corr) in enumerate(zip(times, u_refs, u_recs, errs, corrs, strict=True)):
         ref_3d = u_ref.reshape(nz_c, ny_c, nx_c)
         rec_3d = u_rec.reshape(nz_c, ny_c, nx_c)
         vmax = max(float(np.max(np.abs(ref_3d))), 1e-6)
@@ -477,8 +477,10 @@ def main() -> None:
             basis_T=basis_T, use_exact_local_for_early_times=True,
         )
         t_c, z_c, sigma_t, sigma_x = 0.16, -0.22, 0.08, 0.16
-        g_t = lambda t: math.exp(-((t - t_c) / sigma_t) ** 2) if t > 0.0 else 0.0
-        s_x = lambda x: np.exp(-(x[0] ** 2 + x[1] ** 2 + (x[2] - z_c) ** 2) / (sigma_x ** 2))
+        def g_t(t):
+            return math.exp(-((t - t_c) / sigma_t) ** 2) if t > 0.0 else 0.0
+        def s_x(x):
+            return np.exp(-(x[0] ** 2 + x[1] ** 2 + (x[2] - z_c) ** 2) / (sigma_x ** 2))
         t_grid_T = np.linspace(0.0, tier.T, N_T + 1)
         oracle_s2 = solve_interior_source(
             ad_full, t_grid_T, g_t=g_t, s_x=s_x, C=acq_full.C_rec, E_collar=E_full, return_final_u=False

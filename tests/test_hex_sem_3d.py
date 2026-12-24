@@ -32,7 +32,8 @@ from wave_solver import (
 def test_hex_gll_mass_strictly_diagonal(degree: int, pde_form: str) -> None:
     """Verify Q2/Q3 GLL hexahedral mass matrix has zero off-diagonal entries for variable c(x)."""
     mesh = create_uniform_mesh(3, 4, comm=MPI.COMM_SELF, cell_type="hex")
-    c_fn = lambda x: 1.0 + 0.3 * x[0] - 0.2 * x[1] + 0.25 * x[2]
+    def c_fn(x):
+        return 1.0 + 0.3 * x[0] - 0.2 * x[1] + 0.25 * x[2]
     prob = WaveProblem(mesh=mesh, c=c_fn, pde_form=pde_form)  # type: ignore[arg-type]
     tc = TimeStepperConfig.central_difference(dt=0.005, t_end=0.01, n_steps=2)
     sc = SolverConfig(degree=degree, mass_lumping=True, record_every=0, check_cfl=False)

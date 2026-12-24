@@ -122,7 +122,7 @@ class TravelTimeOracle(ABC):
         n_check = max(32, int(math.ceil(s_val / 0.01)))
         t_check = np.linspace(1e-2 * s_val, s_val, n_check)
         pts_dense = sol.sol(t_check)[:d, :].T  # (n_check, d)
-        for t_i, pt in zip(t_check, pts_dense):
+        for t_i, pt in zip(t_check, pts_dense, strict=True):
             if not self.contains_point(pt):
                 raise RuntimeError(
                     f"Normal geodesic from y={y_arr.tolist()} exited Omega at t={t_i:.6f} (x={pt.tolist()})."

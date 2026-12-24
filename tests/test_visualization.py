@@ -36,8 +36,10 @@ def _assert_nonempty_file(path: Path, min_bytes: int = 1000) -> None:
 def test_visualization_2d(tmp_path: Path) -> None:
     """Smoke-test 2D snapshot, grid, GIF animation, and adaptive mesh diagnostics."""
     mesh = create_uniform_mesh(2, 6)
-    c_fn = lambda x: 1.0 + 0.5 * x[0]
-    u0_fn = lambda x: np.exp(-20.0 * ((x[0] - 0.5) ** 2 + (x[1] - 0.5) ** 2))
+    def c_fn(x):
+        return 1.0 + 0.5 * x[0]
+    def u0_fn(x):
+        return np.exp(-20.0 * ((x[0] - 0.5) ** 2 + (x[1] - 0.5) ** 2))
     problem = WaveProblem(mesh=mesh, c=c_fn, u0=u0_fn, v0=0.0)
 
     with WaveSolver(
@@ -90,7 +92,8 @@ def test_visualization_2d(tmp_path: Path) -> None:
 def test_visualization_1d(tmp_path: Path) -> None:
     """Smoke-test 1D snapshot and space-time diagram."""
     mesh = create_uniform_mesh(1, 16)
-    u0_fn = lambda x: np.exp(-40.0 * (x[0] - 0.5) ** 2)
+    def u0_fn(x):
+        return np.exp(-40.0 * (x[0] - 0.5) ** 2)
     problem = WaveProblem(mesh=mesh, c=1.0, u0=u0_fn, v0=0.0)
 
     with WaveSolver(

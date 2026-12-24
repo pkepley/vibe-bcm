@@ -20,6 +20,7 @@ from functools import partial
 import math
 from pathlib import Path
 import time
+from typing import Any
 
 import matplotlib
 
@@ -354,7 +355,7 @@ def plot_alpha_selection_diagnostics(
     # Panel 3: Relative Morozov discrepancy & recovered volume stability
     ax = axes[2]
     rel_rho = rhos / max(sel.b_gram_inv_norm, 1e-30)
-    l3 = ax.loglog(
+    ax.loglog(
         alphas,
         rel_rho,
         "o-",
@@ -1080,7 +1081,7 @@ def main() -> None:
         cb0 = fig_s.colorbar(pcm_c, ax=ax0, fraction=0.046, pad=0.03)
         cb0.ax.tick_params(labelsize=7)
 
-        for ax_s, idx_f in zip(axes_s[1:], strip_indices):
+        for ax_s, idx_f in zip(axes_s[1:], strip_indices, strict=True):
             tpc = ax_s.tricontourf(
                 tri, sub_frames[idx_f], levels=levels, cmap=wave_cmap, norm=wave_norm, extend="both"
             )
@@ -1127,7 +1128,7 @@ def main() -> None:
         ax_field.set_ylim(-1.06, 1.06)
         ax_field.set_xlabel("$x$")
         ax_field.set_ylabel("$y$")
-        title_field = ax_field.set_title(r"$u^{f_\alpha}(t, x)$   |   $t = 0.00 / %.2f$" % T, fontsize=11)
+        title_field = ax_field.set_title(rf"$u^{{f_\alpha}}(t, x)$   |   $t = 0.00 / {T:.2f}$", fontsize=11)
         sm_u = plt.cm.ScalarMappable(cmap=wave_cmap, norm=wave_norm)
         sm_u.set_array([])
         cbar_u = fig.colorbar(sm_u, ax=ax_field, fraction=0.046, pad=0.04, extend="both")

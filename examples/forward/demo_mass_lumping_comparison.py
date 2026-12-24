@@ -410,7 +410,7 @@ def run_2d_mms_convergence_study(output_dir: Path, comm: MPI.Comm) -> Path:
         ex_crit = records["Explicit (beta=0.0, Exact M)"]["dt_crit"]
         lu_crit = records["Explicit (beta=0.0, Lumped M_L)"]["dt_crit"]
         print("Explicit CFL stability limit comparison (dt_crit = 2 / sqrt(lambda_max(M^{-1} K))):")
-        for n, ce, cl in zip(ns, ex_crit, lu_crit):
+        for n, ce, cl in zip(ns, ex_crit, lu_crit, strict=True):
             print(
                 f"  N = {n:2d}: dt_crit(Exact M) = {ce:.6f}, "
                 f"dt_crit(Lumped M_L) = {cl:.6f}  ->  {cl / ce:.2f}x larger timestep with lumping"
@@ -470,7 +470,7 @@ def run_2d_mms_convergence_study(output_dir: Path, comm: MPI.Comm) -> Path:
         lu_crit_arr = np.asarray(records["Explicit (beta=0.0, Lumped M_L)"]["dt_crit"])
         bars1 = ax2.bar(x_pos - width / 2, ex_crit_arr * 1e3, width, color="tab:blue", alpha=0.85, label="Exact M")
         bars2 = ax2.bar(x_pos + width / 2, lu_crit_arr * 1e3, width, color="tab:red", alpha=0.85, label="Lumped M_L")
-        for b1, b2, ce, cl in zip(bars1, bars2, ex_crit_arr, lu_crit_arr):
+        for _b1, b2, ce, cl in zip(bars1, bars2, ex_crit_arr, lu_crit_arr, strict=True):
             ax2.text(
                 b2.get_x() + b2.get_width() / 2.0,
                 b2.get_height() * 1.03,
@@ -697,7 +697,7 @@ def run_2d_lens_comparison(
 
         ex_frames = [hist_ex.u_snapshots[i, :n_verts] for i in snap_indices]
         lu_frames = [hist_lu.u_snapshots[i, :n_verts] for i in snap_indices]
-        diff_frames = [lu - ex for ex, lu in zip(ex_frames, lu_frames)]
+        diff_frames = [lu - ex for ex, lu in zip(ex_frames, lu_frames, strict=True)]
 
         vmax_u = float(max(np.max(np.abs(f)) for f in ex_frames + lu_frames))
         vmax_d = float(max(np.max(np.abs(f)) for f in diff_frames))
@@ -720,7 +720,7 @@ def run_2d_lens_comparison(
         tpc_u = None
         tpc_d = None
         for col, (idx, u_ex, u_lu, u_df) in enumerate(
-            zip(snap_indices, ex_frames, lu_frames, diff_frames)
+            zip(snap_indices, ex_frames, lu_frames, diff_frames, strict=True)
         ):
             t_val = float(times[idx])
             for row, (vals, clim, cmap) in enumerate(
@@ -862,7 +862,7 @@ def run_2d_lens_comparison(
 
             ex_anim = [hist_ex.u_snapshots[i, :n_verts] for i in frame_ids]
             lu_anim = [hist_lu.u_snapshots[i, :n_verts] for i in frame_ids]
-            df_anim = [lu - ex for ex, lu in zip(ex_anim, lu_anim)]
+            df_anim = [lu - ex for ex, lu in zip(ex_anim, lu_anim, strict=True)]
             t_anim = [float(times[i]) for i in frame_ids]
 
             clim_u = max(float(max(np.max(np.abs(f)) for f in ex_anim + lu_anim)), 1e-12)
@@ -879,7 +879,7 @@ def run_2d_lens_comparison(
                 tri, df_anim[0], shading="gouraud", cmap="PiYG", vmin=-clim_d, vmax=clim_d
             )
             titles = ["Exact Mass (M)", "Lumped Mass (M_L)", "Difference (u_lumped - u_exact)"]
-            for ax, ttl in zip(ax_anim, titles):
+            for ax, ttl in zip(ax_anim, titles, strict=True):
                 ax.plot(lens_x, lens_y, color="k", linestyle="--", linewidth=0.8, alpha=0.55)
                 ax.set_aspect("equal")
                 ax.set_xlabel("x")

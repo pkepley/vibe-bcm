@@ -535,7 +535,7 @@ def main() -> None:
         fig, axes = plt.subplots(2, len(snap_idx), figsize=(3.3 * len(snap_idx), 6.2), constrained_layout=True)
         for col_i, f_i in enumerate(snap_idx):
             t_cur = float(times_cap[f_i])
-            im_a = axes[0, col_i].pcolormesh(
+            axes[0, col_i].pcolormesh(
                 X1_xz, -X3_xz, cap_xz[f_i].reshape(X1_xz.shape), shading="auto", cmap="RdBu_r",
                 vmin=-vmax_anim, vmax=vmax_anim,
             )

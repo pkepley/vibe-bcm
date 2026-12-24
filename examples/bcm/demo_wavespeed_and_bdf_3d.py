@@ -525,7 +525,7 @@ def _plot_wavespeed_3d(
         ((-0.80, -0.80), "Background Corner"),
     ]
     fig, axes = plt.subplots(2, 2, figsize=(11.5, 7.6), sharex=True, sharey=True)
-    for ax_r, ((tx, ty), label) in zip(axes.ravel(), targets):
+    for ax_r, ((tx, ty), label) in zip(axes.ravel(), targets, strict=True):
         dists = np.hypot(y_coords[:, 0] - tx, y_coords[:, 1] - ty)
         idx = int(np.argmin(dists))
         m = ws.valid_mask[idx]

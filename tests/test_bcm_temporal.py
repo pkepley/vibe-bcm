@@ -81,7 +81,7 @@ def test_antiderivative_and_gram_matrix_vs_quadrature() -> None:
                 ref = 0.0
             else:
                 ref, _ = scipy.integrate.quad(
-                    lambda t: eval_cubic_bspline((t - ti) / basis.dt_s)
+                    lambda t, ti=ti, tj=tj: eval_cubic_bspline((t - ti) / basis.dt_s)
                     * eval_cubic_bspline((t - tj) / basis.dt_s),
                     lo,
                     hi,
@@ -94,7 +94,7 @@ def test_antiderivative_and_gram_matrix_vs_quadrature() -> None:
     for i in range(basis.n_ts):
         ti = basis.knots[i]
         ref_b, _ = scipy.integrate.quad(
-            lambda t: (basis.T - t) * eval_cubic_bspline((t - ti) / basis.dt_s),
+            lambda t, ti=ti: (basis.T - t) * eval_cubic_bspline((t - ti) / basis.dt_s),
             ti,
             ti + 4.0 * basis.dt_s,
             epsabs=1e-14,
@@ -120,7 +120,7 @@ def test_blagoveshchenskii_kernels_vs_numerical_integration() -> None:
             s = float(grid.times[idx_s])
             upper = min(s, 2.0 * basis.T - s)
             ref, _ = scipy.integrate.quad(
-                lambda t: 0.5 * eval_cubic_bspline((t - ti) / basis.dt_s),
+                lambda t, ti=ti: 0.5 * eval_cubic_bspline((t - ti) / basis.dt_s),
                 0.0,
                 upper,
                 epsabs=1e-13,
@@ -131,7 +131,7 @@ def test_blagoveshchenskii_kernels_vs_numerical_integration() -> None:
         for idx_t in (0, 4, grid.n_tr_T // 2, grid.n_tr_T - 1):
             t_val = float(grid.times_T[idx_t])
             ref_phi, _ = scipy.integrate.quad(
-                lambda s_var: 0.5 * eval_cubic_bspline((s_var - ti) / basis.dt_s),
+                lambda s_var, ti=ti: 0.5 * eval_cubic_bspline((s_var - ti) / basis.dt_s),
                 t_val,
                 basis.T,
                 epsabs=1e-13,
@@ -142,7 +142,8 @@ def test_blagoveshchenskii_kernels_vs_numerical_integration() -> None:
 
 def test_quadrature_order_simpson_vs_trapezoidal() -> None:
     """Verify composite Simpson achieves O(dt^4) vs trapezoidal O(dt^2)."""
-    f = lambda t: np.sin(2.5 * t) * np.exp(-0.3 * t)
+    def f(t):
+        return np.sin(2.5 * t) * np.exp(-0.3 * t)
     exact, _ = scipy.integrate.quad(f, 0.0, 2.0, epsabs=1e-13, epsrel=1e-13)
 
     errs_trap = []

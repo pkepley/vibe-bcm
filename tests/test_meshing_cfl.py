@@ -25,7 +25,8 @@ from wave_solver.sources import UFLSpatialExpression, WaveProblem
 
 def test_adapted_mesh_1d_cfl_uniformity() -> None:
     """1D equidistributed mesh achieves near-uniform local CFL under 4x wave-speed contrast."""
-    c_func = lambda x: 0.5 + 1.5 * x[0]
+    def c_func(x):
+        return 0.5 + 1.5 * x[0]
 
     mesh_unif = create_uniform_mesh(1, 40)
     mesh_adap = create_adapted_mesh_1d(0.0, 1.0, c_func, h_scale=0.025)
@@ -41,9 +42,10 @@ def test_adapted_mesh_1d_cfl_uniformity() -> None:
 def test_adapted_mesh_2d_cfl_uniformity() -> None:
     """2D Gmsh adaptive mesh refines slow lens region and lowers CFL uniformity ratio."""
     # 3.5x contrast Gaussian low-speed inclusion: c=0.5 at (0.5, 0.5), c~1.75 at corners
-    c_func = lambda x: 1.75 - 1.25 * np.exp(
-        -((x[0] - 0.5) ** 2 + (x[1] - 0.5) ** 2) / (2.0 * 0.16**2)
-    )
+    def c_func(x):
+        return 1.75 - 1.25 * np.exp(
+            -((x[0] - 0.5) ** 2 + (x[1] - 0.5) ** 2) / (2.0 * 0.16**2)
+        )
 
     mesh_unif = create_uniform_mesh(2, 20)
     bundle_adap = create_adapted_rectangle_2d(
@@ -74,10 +76,11 @@ def test_estimate_critical_dt_vs_exact_eigenvalue() -> None:
     """Verify solver.dt_crit matches 2/sqrt(lambda_max(M_L^{-1} K)) and separates stable/unstable dt."""
     mesh = create_uniform_mesh(2, 5)
     c_expr = UFLSpatialExpression(lambda x: 1.0 + 0.4 * x[0])
-    u0_fn = lambda x: (
-        np.sin(5.0 * np.pi * x[0]) * np.sin(5.0 * np.pi * x[1])
-        + 0.5 * np.cos(4.0 * np.pi * x[0]) * np.cos(3.0 * np.pi * x[1])
-    )
+    def u0_fn(x):
+        return (
+            np.sin(5.0 * np.pi * x[0]) * np.sin(5.0 * np.pi * x[1])
+            + 0.5 * np.cos(4.0 * np.pi * x[0]) * np.cos(3.0 * np.pi * x[1])
+        )
     problem = WaveProblem(mesh=mesh, c=c_expr, u0=u0_fn, v0=0.0)
 
     # Assemble via WaveSolver and compare power-iteration dt_crit against exact dense eigvalsh
@@ -142,7 +145,8 @@ def test_estimate_critical_dt_vs_exact_eigenvalue() -> None:
 
 def test_mms_on_adapted_mesh_2d() -> None:
     """Verify MMS accuracy on a variable-c adapted 2D Gmsh rectangle."""
-    c_callable = lambda x: 1.0 + 0.35 * np.sin(np.pi * x[0]) * np.cos(np.pi * x[1])
+    def c_callable(x):
+        return 1.0 + 0.35 * np.sin(np.pi * x[0]) * np.cos(np.pi * x[1])
     bundle = create_adapted_rectangle_2d(
         x0=0.0,
         y0=0.0,

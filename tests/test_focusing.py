@@ -101,7 +101,8 @@ def _make_disk_fixture(
 @pytest.fixture(scope="module")
 def operator_disk_fixtures():
     """Small curved P2 disk fixtures for both PDE modes (used by Tests 2 & 3)."""
-    c_var = lambda x: 1.0 + 0.18 * x[0] - 0.10 * x[1]
+    def c_var(x):
+        return 1.0 + 0.18 * x[0] - 0.10 * x[1]
     div_fx = _make_disk_fixture(
         T=1.0, n_ts=10, substeps=8, h_scale=0.28, pde_form="divergence", c=1.0
     )

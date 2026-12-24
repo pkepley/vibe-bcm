@@ -129,7 +129,8 @@ def test_composition_exact_energy_conservation_p2(method: str) -> None:
     c_expr = UFLSpatialExpression(
         lambda x: 1.0 + 0.3 * ufl.sin(math.pi * x[0]) * ufl.cos(math.pi * x[1])
     )
-    u0_fn = lambda x: np.cos(np.pi * x[0]) * np.cos(np.pi * x[1])
+    def u0_fn(x):
+        return np.cos(np.pi * x[0]) * np.cos(np.pi * x[1])
     problem = WaveProblem(mesh=mesh, c=c_expr, u0=u0_fn, v0=0.0, F=None, f=None)
 
     time_cfg = _make_time_config(method, dt=0.025, t_end=0.5, n_steps=20)
@@ -154,17 +155,19 @@ def test_polynomial_exactness_high_order_2d(degree: int, expected_variant: str) 
     """Verify machine-precision polynomial exactness for P2 and P3 (gll_warped) elements."""
     mesh = create_uniform_mesh(2, 4)
     if degree == 2:
-        u_spatial = lambda x: 1.0 + 0.7 * x[0] - 0.4 * x[1] + 0.8 * x[0] ** 2 - 0.5 * x[0] * x[1] + 0.3 * x[1] ** 2
+        def u_spatial(x):
+            return 1.0 + 0.7 * x[0] - 0.4 * x[1] + 0.8 * x[0] ** 2 - 0.5 * x[0] * x[1] + 0.3 * x[1] ** 2
     else:
-        u_spatial = lambda x: (
-            1.0
-            + 0.5 * x[0]
-            - 0.3 * x[1]
-            + 0.4 * x[0] ** 2
-            - 0.6 * x[0] ** 3
-            + 0.35 * x[0] * x[1] ** 2
-            + 0.2 * x[1] ** 3
-        )
+        def u_spatial(x):
+            return (
+                    1.0
+                    + 0.5 * x[0]
+                    - 0.3 * x[1]
+                    + 0.4 * x[0] ** 2
+                    - 0.6 * x[0] ** 3
+                    + 0.35 * x[0] * x[1] ** 2
+                    + 0.2 * x[1] ** 3
+                )
 
     mms = ManufacturedSolution(
         u_fn=lambda t, x: (1.0 + 0.4 * t + 0.3 * t**2) * u_spatial(x),
@@ -326,7 +329,8 @@ def test_isoparametric_curved_disk_p2_beats_straight_mesh() -> None:
     A straight-sided order-1 mesh stalls at O(h^2) (~4x) due to polygonal boundary error, whereas
     an isoparametric order-2 mesh achieves O(h^3) (~7-8x) and much smaller error.
     """
-    c_callable = lambda x: 1.0 + 0.2 * x[0] - 0.15 * x[1]
+    def c_callable(x):
+        return 1.0 + 0.2 * x[0] - 0.15 * x[1]
     mms = ManufacturedSolution(
         u_fn=lambda t, x: ufl.cos(2.0 * t + 0.2) * ufl.cos(math.pi * (x[0] ** 2 + x[1] ** 2)),
         c_fn=lambda x: 1.0 + 0.2 * x[0] - 0.15 * x[1],
@@ -380,7 +384,8 @@ def test_isoparametric_curved_disk_p2_beats_straight_mesh() -> None:
 
 def test_curved_ball_3d_isoparametric_and_cfl_diagnostics() -> None:
     """Verify order-2 3D ball volume accuracy, positive cell sizes, and p-scaled CFL diagnostics."""
-    c_fn = lambda x: 1.0 + 0.2 * x[0]
+    def c_fn(x):
+        return 1.0 + 0.2 * x[0]
     bundle = create_adapted_ball_3d(
         center=(0.0, 0.0, 0.0),
         radius=1.0,
@@ -473,7 +478,8 @@ def test_mass_solver_options_and_rk4_lumped_cg1() -> None:
 
 def test_high_order_visualization_curved_disk_and_1d(tmp_path: Path) -> None:
     """Smoke-test high-order 2D sub-triangulation on a curved disk and 1D P3 plotting with V=None."""
-    c_fn = lambda x: 1.0 + 0.3 * x[0]
+    def c_fn(x):
+        return 1.0 + 0.3 * x[0]
     bundle = create_adapted_disk_2d(
         center=(0.0, 0.0),
         radius=1.0,
@@ -483,7 +489,8 @@ def test_high_order_visualization_curved_disk_and_1d(tmp_path: Path) -> None:
         h_max=0.6,
         mesh_order=2,
     )
-    u0_fn = lambda x: np.exp(-6.0 * (x[0] ** 2 + x[1] ** 2))
+    def u0_fn(x):
+        return np.exp(-6.0 * (x[0] ** 2 + x[1] ** 2))
     problem = WaveProblem(mesh=bundle.mesh, c=c_fn, u0=u0_fn, v0=0.0)
 
     with WaveSolver(

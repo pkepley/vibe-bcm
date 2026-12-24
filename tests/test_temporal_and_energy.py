@@ -92,7 +92,8 @@ def test_energy_conservation() -> None:
     c_expr = UFLSpatialExpression(
         lambda x: 1.0 + 0.3 * ufl.sin(math.pi * x[0]) * ufl.cos(math.pi * x[1])
     )
-    u0_fn = lambda x: np.cos(np.pi * x[0]) * np.cos(np.pi * x[1])
+    def u0_fn(x):
+        return np.cos(np.pi * x[0]) * np.cos(np.pi * x[1])
     problem = WaveProblem(mesh=mesh, c=c_expr, u0=u0_fn, v0=0.0, F=None, f=None)
 
     # 1. Average acceleration (beta=0.25, gamma=0.5): exact discrete energy conservation

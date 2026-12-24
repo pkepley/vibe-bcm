@@ -281,7 +281,7 @@ def test_check2_exact_volume_distortion_and_h_convergence() -> None:
         (AnalyticalOracle.disk(), np.array([1.0, 0.0]), np.array([math.cos(0.3), math.sin(0.3)]), 0.30, 0.9),
     ]:
         ov = compute_overlap_curve(
-            volume_fn=lambda tau, _a: an.exact_domain_volume(tau),
+            volume_fn=lambda tau, _a, an=an: an.exact_domain_volume(tau),
             y=y,
             s=s,
             h=0.025,
@@ -331,8 +331,10 @@ def _run_check3_spot(
         solver="direct",
         support_mode="nodal",
     )
-    dy_ex = lambda x: scen.oracle.distance_from_point(scen.y, x[:2].T)
-    dz_ex = lambda x: scen.oracle.distance_from_point(z_spot, x[:2].T)
+    def dy_ex(x):
+        return scen.oracle.distance_from_point(scen.y, x[:2].T)
+    def dz_ex(x):
+        return scen.oracle.distance_from_point(z_spot, x[:2].T)
     dy_bc = scen.data_lookup.distance_from(scen.y)
     dz_bc = scen.data_lookup.distance_from(z_spot)
     r_true = float(
@@ -619,10 +621,9 @@ def test_check5_test2_disk_constant_bdf_and_arclength_regression(scenario_test2:
     r_true = r_all[keep]
     assert z_pts.shape[0] >= 7
 
-    d_chord, _d_ex = _assert_check5_accuracy_and_alpha_stability(
+    _assert_check5_accuracy_and_alpha_stability(
         scenario_test2, s=s, h=h, z_pts=z_pts, r_true=r_true
     )
-    rmse_chord = float(np.sqrt(np.mean((d_chord - r_true) ** 2)))
 
     # Curved-boundary regression: substitute boundary arc length |theta_i - theta_j| for interior chord distance.
     # Evaluate at shallow depth s=0.15 where probe cone radius r reaches ~0.70 so chord vs. arc-length

@@ -477,7 +477,7 @@ def main() -> None:
     ax.set_ylabel("Max Relative Error")
     ax.set_title("Check 2: Blagoveshchenskii Identity")
     ax.grid(True, axis="y", alpha=0.3)
-    for bar, val in zip(bars, integ_errs):
+    for bar, val in zip(bars, integ_errs, strict=True):
         ax.text(bar.get_x() + bar.get_width() / 2, val * 1.25, f"{val:.1e}", ha="center", va="bottom", fontsize=8)
 
     ax = axes[2]

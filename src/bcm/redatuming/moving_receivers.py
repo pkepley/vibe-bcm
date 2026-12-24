@@ -283,20 +283,20 @@ def move_receiver_snapshot(
     Returns ``(u_collar, h_full)`` where ``u_collar`` has shape ``(N_p,)`` and ``h_full`` has
     shape ``(basis_T.n_ts, N_xs)``.
     """
-    l = int(t_idx)
+    step_idx = int(t_idx)
     n_T = basis_T.n_intervals
-    if l < 0 or l > n_T:
+    if step_idx < 0 or step_idx > n_T:
         raise ValueError(f"t_idx must lie in [0, {n_T}], got {t_idx}.")
     n_xs = local_prop.n_xs
 
-    if l == 0:
+    if step_idx == 0:
         return (
             np.zeros(local_prop.n_points, dtype=np.float64),
             np.zeros((basis_T.n_ts, n_xs), dtype=np.float64),
         )
 
     F_mat = np.asarray(f_coeffs, dtype=np.float64).reshape(basis_T.n_ts, n_xs)
-    shift_steps = n_T - l
+    shift_steps = n_T - step_idx
     f_shifted = shift_control_coefficients(
         F_mat,
         shift_steps=shift_steps,
@@ -377,17 +377,17 @@ def build_moving_receivers_operator(
     L_tensor = np.zeros((n_xs, n_T + 1, n_p), dtype=np.float64)
 
     solve_ls: list[int] = []
-    for l in range(1, n_T + 1):
-        i_shift = n_T - l
-        if (use_exact_local_for_early_times and l <= local_prop.n_r) or (i_shift >= n_ts):
-            if l > local_prop.n_r:
+    for step_idx in range(1, n_T + 1):
+        i_shift = n_T - step_idx
+        if (use_exact_local_for_early_times and step_idx <= local_prop.n_r) or (i_shift >= n_ts):
+            if step_idx > local_prop.n_r:
                 raise ValueError(
-                    f"Cannot evaluate L_tensor at l={l} with i_shift={i_shift} >= n_ts={n_ts} "
+                    f"Cannot evaluate L_tensor at l={step_idx} with i_shift={i_shift} >= n_ts={n_ts} "
                     f"because l > local_prop.n_r={local_prop.n_r}. Use right_unclamped=basis.degree."
                 )
-            L_tensor[:, l, :] = U_loc_use[:, l, :]
+            L_tensor[:, step_idx, :] = U_loc_use[:, step_idx, :]
         else:
-            solve_ls.append(l)
+            solve_ls.append(step_idx)
 
     if not solve_ls or fac.n_active == 0:
         return L_tensor
@@ -407,7 +407,7 @@ def build_moving_receivers_operator(
     j_range = np.arange(n_xs, dtype=np.int64)
     for start in range(0, len(solve_ls), step):
         ls_chunk = solve_ls[start : start + step]
-        shifts_chunk = np.asarray([n_T - l for l in ls_chunk], dtype=np.int64)
+        shifts_chunk = np.asarray([n_T - step_idx for step_idx in ls_chunk], dtype=np.int64)
         col_arr = (shifts_chunk[:, None] * n_xs + j_range[None, :]).reshape(-1)
         if is_presliced:
             rhs_batch = np.ascontiguousarray(K_arr[:, col_arr], dtype=np.float64)

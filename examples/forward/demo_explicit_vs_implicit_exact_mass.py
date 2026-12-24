@@ -554,13 +554,13 @@ def run_part2_2d_scaling(output_dir: Path, comm: MPI.Comm) -> Path:
         solve_vals = [records[(ls, lbl)][-1]["solve_s"] for _, ls, lbl in bar_specs]
         ax2.bar(x_pos, setup_vals, color="tab:gray", alpha=0.85, label="Setup (assemble + factor/AMG)")
         ax2.bar(x_pos, solve_vals, bottom=setup_vals, color="tab:blue", alpha=0.85, label="Time-stepping solve")
-        for i, (su, so) in enumerate(zip(setup_vals, solve_vals)):
+        for i, (su, so) in enumerate(zip(setup_vals, solve_vals, strict=True)):
             ax2.text(i, su + so + 0.03, f"{su + so:.2f}s", ha="center", va="bottom", fontsize=7.8)
         ax2.set_xticks(x_pos)
         ax2.set_xticklabels([b[0] for b in bar_specs], fontsize=7.6)
         ax2.set_ylabel("Wall-clock time (s)")
         ax2.set_title(f"N = {ns[-1]} ({ndofs_list[-1]} DOFs): Setup vs. Solve")
-        ax2.set_ylim(0.0, max(su + so for su, so in zip(setup_vals, solve_vals)) * 1.18)
+        ax2.set_ylim(0.0, max(su + so for su, so in zip(setup_vals, solve_vals, strict=True)) * 1.18)
         ax2.grid(True, axis="y", alpha=0.3)
         ax2.legend(fontsize=8.0, loc="upper right")
 

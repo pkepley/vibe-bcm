@@ -6,7 +6,8 @@ import math
 import os
 from pathlib import Path
 import sys
-from typing import Any, Sequence
+from typing import Any
+from collections.abc import Sequence
 
 import matplotlib
 
@@ -613,7 +614,7 @@ def plot_snapshots_grid_2d(
 
     last_tpc = None
     active_axes: list[Axes] = []
-    for panel_i, (snap_idx, vals) in enumerate(zip(sel_indices, frames)):
+    for panel_i, (snap_idx, vals) in enumerate(zip(sel_indices, frames, strict=True)):
         ax = axes_flat[panel_i]
         active_axes.append(ax)
         last_tpc, _ = _safe_tripcolor(ax, tri, vals, cmap=cmap, vmin=vmin, vmax=vmax)

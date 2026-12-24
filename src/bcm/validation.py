@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 import scipy.linalg
@@ -257,7 +258,8 @@ def check_generalized_spectrum(
     else:
         if is_dense:
             K_tau = np.ascontiguousarray(K_tilde[np.ix_(idx, idx)], dtype=np.float64)
-            mv = lambda v: K_tau @ v
+            def mv(v):
+                return K_tau @ v
         else:
             is_full = n_act == n_full and np.array_equal(idx, np.arange(n_full, dtype=np.int64))
             op = K_tilde if is_full else K_tilde.restricted(idx)

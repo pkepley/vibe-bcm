@@ -469,8 +469,10 @@ def test_moving_receivers_unit_primitives() -> None:
     # 3. Separable vs general project_boundary_source agree to < 1e-13
     basis = BSplineBasis.from_dt_s(T=1.0, dt_s=0.05, degree=3, right_unclamped=3)
     geom_basis = GeometricBoundaryBasis.uniform(LineSegmentCurve((-1.0, 0.0), (1.0, 0.0)), n_xs=11, degree=1)
-    g_t = lambda t: math.exp(-((t - 0.3) / 0.12) ** 2)
-    s_x = lambda pts: np.exp(-(pts[:, 0] / 0.25) ** 2)
+    def g_t(t):
+        return math.exp(-((t - 0.3) / 0.12) ** 2)
+    def s_x(pts):
+        return np.exp(-(pts[:, 0] / 0.25) ** 2)
     c_sep = project_boundary_source(g_t=g_t, s_x=s_x, basis=basis, control_space=geom_basis)
     c_gen = project_boundary_source(
         f_fn=lambda t, pts: g_t(t) * s_x(pts), basis=basis, control_space=geom_basis

@@ -78,7 +78,7 @@ def test_unclamped_partition_of_unity_and_exact_integrals(degree: int) -> None:
                         for k in range(int(round(t_a / dt_s)) + 1, int(round(t_b / dt_s)))
                     ]
                     g_ref, _ = scipy.integrate.quad(
-                        lambda t: float(basis.eval_psi0(t - basis.knots[i]))
+                        lambda t, basis=basis, i=i, m=m: float(basis.eval_psi0(t - basis.knots[i]))
                         * float(basis.eval_psi0(t - basis.knots[m])),
                         t_a,
                         t_b,
@@ -87,7 +87,7 @@ def test_unclamped_partition_of_unity_and_exact_integrals(degree: int) -> None:
                         epsrel=1e-13,
                     )
                     k_ref, _ = scipy.integrate.quad(
-                        lambda t: float(basis.eval_psi0_d1(t - basis.knots[i]))
+                        lambda t, basis=basis, i=i, m=m: float(basis.eval_psi0_d1(t - basis.knots[i]))
                         * float(basis.eval_psi0_d1(t - basis.knots[m])),
                         t_a,
                         t_b,
@@ -105,7 +105,7 @@ def test_unclamped_partition_of_unity_and_exact_integrals(degree: int) -> None:
             t_b = min(T, t_a + (degree + 1) * dt_s)
             pts = [k * dt_s for k in range(int(round(t_a / dt_s)) + 1, int(round(t_b / dt_s)))]
             b_ref, _ = scipy.integrate.quad(
-                lambda t: (T - t) * float(basis.eval_psi0(t - basis.knots[i])),
+                lambda t, basis=basis, i=i: (T - t) * float(basis.eval_psi0(t - basis.knots[i])),
                 t_a,
                 t_b,
                 points=pts,
@@ -131,7 +131,7 @@ def test_unclamped_partition_of_unity_and_exact_integrals(degree: int) -> None:
                     phi_ref = 0.0
                 else:
                     phi_ref, _ = scipy.integrate.quad(
-                        lambda s: 0.5 * float(basis.eval_psi0(s - basis.knots[i])),
+                        lambda s, basis=basis, i=i: 0.5 * float(basis.eval_psi0(s - basis.knots[i])),
                         lo,
                         hi,
                         epsabs=1e-14,

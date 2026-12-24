@@ -251,7 +251,6 @@ def run_temporal_and_energy_study(
     # curved order-2 P2 mesh against a high-resolution semi-discrete reference solution
     # (Yoshida6 at dt = t_end / 160), cleanly avoiding spatial-floor pollution on curved cells.
     bundle, problem_t, _, _ = build_disk_problem(mms, h_scale=0.35, mesh_order=2)
-    mesh = bundle.mesh
     ref_steps = 160
     with WaveSolver(
         problem_t,
@@ -292,7 +291,8 @@ def run_temporal_and_energy_study(
         temporal_results[label] = (dts, errs)
 
     # Free-wave energy conservation on curved P2 inhomogeneous disk (F = 0, f = 0)
-    u0_pulse = lambda x: np.exp(-8.0 * ((x[0] + 0.2) ** 2 + (x[1] - 0.1) ** 2))
+    def u0_pulse(x):
+        return np.exp(-8.0 * ((x[0] + 0.2) ** 2 + (x[1] - 0.1) ** 2))
     free_problem = WaveProblem(mesh=bundle.mesh, c=c_numpy, u0=u0_pulse, v0=0.0, F=None, f=None)
 
     energy_results: dict[str, tuple[np.ndarray, np.ndarray]] = {}
@@ -407,7 +407,7 @@ def plot_temporal_and_energy_figure(
     ax = axes[0]
     markers = ["o", "s", "D", "^", "v"]
     colors = ["tab:gray", "tab:orange", "tab:blue", "tab:purple", "tab:green"]
-    for (label, (dts, errs)), mk, col in zip(temporal_results.items(), markers, colors):
+    for (label, (dts, errs)), mk, col in zip(temporal_results.items(), markers, colors, strict=False):
         ax.loglog(dts, errs, marker=mk, color=col, linewidth=2.0, label=label)
 
     dt_ref = np.array([0.0125, 0.1])
@@ -423,7 +423,7 @@ def plot_temporal_and_energy_figure(
     # Panel 2: Relative discrete energy drift
     ax = axes[1]
     e_colors = ["tab:red", "tab:gray", "tab:orange", "tab:blue", "tab:green"]
-    for (label, (times, drift)), col in zip(energy_results.items(), e_colors):
+    for (label, (times, drift)), col in zip(energy_results.items(), e_colors, strict=False):
         ax.semilogy(times, np.maximum(drift, 1e-16), color=col, linewidth=1.8, label=label)
     ax.set_xlabel("Time $t$")
     ax.set_ylabel(r"Relative Energy Drift $|E(t) - E(0)| / E(0)$")
