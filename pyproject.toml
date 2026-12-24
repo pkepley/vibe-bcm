@@ -9,12 +9,23 @@ description = "General-purpose, dimension- and geometry-agnostic FEniCSx solver 
 readme = "guidance/forward/README.md"
 requires-python = ">=3.11,<3.14"
 
+[project.optional-dependencies]
+dev = ["ruff"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/wave_solver", "src/bcm"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP"]
+ignore = ["E501"]
 
 [tool.pixi.workspace]
 channels = ["conda-forge"]
@@ -36,15 +47,19 @@ pytest = "*"
 [tool.pixi.pypi-dependencies]
 wave-solver = { path = ".", editable = true }
 
+[tool.pixi.feature.dev.dependencies]
+ruff = "*"
+
 [tool.pixi.feature.viz3d.dependencies]
 pyvista = "*"
 
 [tool.pixi.environments]
-default = { solve-group = "default" }
-viz3d = { features = ["viz3d"], solve-group = "default" }
+default = { features = ["dev"], solve-group = "default" }
+viz3d = { features = ["dev", "viz3d"], solve-group = "default" }
 
 [tool.pixi.tasks]
 test = "pytest -v"
+lint = "ruff check src examples tests"
 demo = "python examples/forward/demo_boundary_source_2d.py"
 demo-mass-lumping = "python examples/forward/demo_mass_lumping_comparison.py"
 demo-high-order-disk = "python examples/forward/demo_high_order_disk_2d.py"
