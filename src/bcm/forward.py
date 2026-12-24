@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 from typing import Any, Literal, Protocol
+import warnings
 
 import numpy as np
 from scipy.interpolate import CubicSpline
@@ -853,24 +854,14 @@ class WaveSolverForwardAdapter:
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Run the forward solver on ``[0, t_end]`` recording both ``u`` and ``v = d_t u``.
 
-        For ``t > basis.T``, ``basis.eval_active(t)`` returns empty (zero Neumann forcing),
-        allowing continuous replay through focusing (``[0, T]``) and free radiation (``(T, t_end]``).
-        Returns ``(times, u_snapshots, v_snapshots)`` with snapshot shapes ``(n_frames, n_owned)``.
+        Supports both ``bc_type='neumann'`` and ``bc_type='dirichlet'`` (lifting and Symmetric
+        Nitsche). Once ``t`` passes the support of the last B-spline, boundary forcing vanishes
+        automatically, allowing continuous replay through focusing (``[0, T]``) and free radiation
+        (``(T, t_end]``). Returns ``(times, u_snapshots, v_snapshots)`` with snapshot shapes
+        ``(n_frames, n_owned)``.
         """
         from petsc4py import PETSc
 
-        if self.bc_type == "dirichlet":
-            raise NotImplementedError(
-                "run_control_trajectory is currently implemented for bc_type='neumann' only."
-            )
-        if C is None:
-            raise ValueError(
-                "run_control_trajectory in bc_type='neumann' requires coupling matrix C."
-            )
-
-        n_xs = C.shape[0]
-        F_mat = np.asarray(f_coeffs, dtype=np.float64).reshape(basis.n_ts, n_xs)
-        CT = C.T.tocsr()
         dt_fem = float(self.solver.time_config.dt)
         t_final = float(basis.T if t_end is None else t_end)
         if t_final <= 0.0:
@@ -899,31 +890,84 @@ class WaveSolverForwardAdapter:
                 )
 
         n_owned = self.solver.V.dofmap.index_map.size_local * self.solver.V.dofmap.index_map_bs
-        is_mpi = self._is_parallel_comm
         stride = max(1, int(record_every))
 
-        def _rhs_fn(t_val: float, out_vec: Any) -> bool:
-            idx, vals = basis.eval_active(t_val)
-            if idx.size == 0:
-                return False
-            spatial_w = vals @ F_mat[idx, :]
-            rhs_arr = CT @ spatial_w
-            with out_vec.localForm() as loc:
-                loc.array[:n_owned] = rhs_arr
-            if is_mpi:
-                out_vec.ghostUpdate(
-                    addv=PETSc.InsertMode.INSERT, mode=PETSc.ScatterMode.FORWARD
+        is_dirichlet = self.bc_type == "dirichlet"
+        is_lifting = is_dirichlet and self.dirichlet_method == "lifting"
+        b_dofs: np.ndarray | None = None
+        P_csr: sp.csr_matrix | None = None
+        F_mat: np.ndarray
+
+        if is_dirichlet:
+            b_dofs = self.solver.dirichlet_boundary_dofs
+            if b_dofs is None:
+                raise RuntimeError("WaveSolver has no assembled Dirichlet boundary operators.")
+            P_op = self.P_dirichlet if self.P_dirichlet is not None else C
+            if P_op is None:
+                raise ValueError(
+                    "run_control_trajectory in bc_type='dirichlet' requires adapter.P_dirichlet "
+                    "or P passed in C."
                 )
-            return True
+            P_csr = P_op.tocsr()
+            if P_csr.shape[0] != b_dofs.size:
+                raise ValueError(
+                    f"Expected Dirichlet prolongation P of shape ({b_dofs.size}, N_xs), "
+                    f"got {P_csr.shape}."
+                )
+            n_xs = int(P_csr.shape[1])
+            F_mat = np.asarray(f_coeffs, dtype=np.float64).reshape(basis.n_ts, n_xs)
+            _rhs_fn = self._make_dirichlet_control_rhs(F_mat, P_csr, basis)
+        else:
+            if C is None:
+                raise ValueError(
+                    "run_control_trajectory in bc_type='neumann' requires coupling matrix C."
+                )
+            n_xs = C.shape[0]
+            F_mat = np.asarray(f_coeffs, dtype=np.float64).reshape(basis.n_ts, n_xs)
+            CT = C.T.tocsr()
+            is_mpi = self._is_parallel_comm
+
+            def _rhs_fn(t_val: float, out_vec: Any) -> bool:
+                idx, vals = basis.eval_active(t_val)
+                if idx.size == 0:
+                    return False
+                spatial_w = vals @ F_mat[idx, :]
+                rhs_arr = CT @ spatial_w
+                with out_vec.localForm() as loc:
+                    loc.array[:n_owned] = rhs_arr
+                if is_mpi:
+                    out_vec.ghostUpdate(
+                        addv=PETSc.InsertMode.INSERT, mode=PETSc.ScatterMode.FORWARD
+                    )
+                return True
 
         times_list: list[float] = []
         u_list: list[np.ndarray] = []
         v_list: list[np.ndarray] = []
 
-        def _on_record(_rec_idx: int, t_val: float, u_owned: np.ndarray) -> None:
+        def _append_snapshot(t_val: float, u_owned: np.ndarray) -> None:
+            u_snap = u_owned.astype(np.float64, copy=True)
+            v_snap = self.solver.v.x.array[:n_owned].astype(np.float64, copy=True)
+            if is_lifting:
+                assert b_dofs is not None and P_csr is not None
+                idx0, vals0 = basis.eval_active(t_val)
+                if idx0.size > 0:
+                    u_snap[b_dofs] = P_csr @ (vals0 @ F_mat[idx0, :])
+                else:
+                    u_snap[b_dofs] = 0.0
+                dpsi_t = basis.eval_derivative_matrix(
+                    np.array([t_val], dtype=np.float64)
+                )[:, 0]
+                if np.any(dpsi_t != 0.0):
+                    v_snap[b_dofs] = P_csr @ (dpsi_t @ F_mat)
+                else:
+                    v_snap[b_dofs] = 0.0
             times_list.append(float(t_val))
-            u_list.append(u_owned.astype(np.float64, copy=True))
-            v_list.append(self.solver.v.x.array[:n_owned].astype(np.float64, copy=True))
+            u_list.append(u_snap)
+            v_list.append(v_snap)
+
+        def _on_record(_rec_idx: int, t_val: float, u_owned: np.ndarray) -> None:
+            _append_snapshot(t_val, u_owned)
 
         u_final = self.solver.solve_with_rhs_callable(
             rhs_fn=_rhs_fn,
@@ -935,9 +979,7 @@ class WaveSolverForwardAdapter:
         )
         assert u_final is not None
         if not times_list or abs(times_list[-1] - n_steps * dt_fem) > 1e-12:
-            times_list.append(float(n_steps * dt_fem))
-            u_list.append(u_final)
-            v_list.append(self.solver.v.x.array[:n_owned].astype(np.float64, copy=True))
+            _append_snapshot(float(n_steps * dt_fem), u_final)
 
         return (
             np.asarray(times_list, dtype=np.float64),
@@ -1806,6 +1848,46 @@ class WaveSolverWorkerFactory:
                 enforce_zero_on_partial_endpoints=self.enforce_h01,
                 projection="l2" if self.dirichlet_flux_mode != "variational" else "nodal",
             )
+            if self.receiver_aperture_tags is None and self.extended_receivers is None:
+                is_partial_gamma = (
+                    isinstance(space_out, GeometricAcquisitionSpace)
+                    and hasattr(space_out.geom_basis, "curve")
+                    and not space_out.geom_basis.curve.closed
+                )
+                if (not is_partial_gamma) and self.gamma_tags is not None and facet_tags is not None:
+                    from dolfinx import mesh as dmesh
+                    from wave_solver.meshing import OBSTACLE_TAG
+
+                    gamma_set = (
+                        {int(self.gamma_tags)}
+                        if isinstance(self.gamma_tags, (int, np.integer))
+                        else {int(t) for t in self.gamma_tags}
+                    )
+                    if self.dirichlet_tags is not None:
+                        outer_tags = (
+                            {int(self.dirichlet_tags)}
+                            if isinstance(self.dirichlet_tags, (int, np.integer))
+                            else {int(t) for t in self.dirichlet_tags}
+                        ) - {OBSTACLE_TAG}
+                    else:
+                        tdim = domain.topology.dim
+                        fdim = tdim - 1
+                        domain.topology.create_connectivity(fdim, tdim)
+                        ext_facets = dmesh.exterior_facet_indices(domain.topology)
+                        ext_mask = np.isin(facet_tags.indices, ext_facets)
+                        outer_tags = {
+                            int(t) for t in np.unique(facet_tags.values[ext_mask])
+                        } - {OBSTACLE_TAG}
+                    is_partial_gamma = bool(outer_tags - gamma_set)
+                if is_partial_gamma:
+                    warnings.warn(
+                        "receiver_aperture_tags was omitted on a partial-boundary D-to-N setup; "
+                        "S_one/S_x1/S_x2 will be truncated to Gamma rather than an extended "
+                        "causal aperture R superset Gamma, which breaks Stage 0 volume and "
+                        "harmonic functional identities once waves exit Gamma.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
             r_tags = (
                 self.receiver_aperture_tags
                 if self.receiver_aperture_tags is not None
@@ -1884,6 +1966,46 @@ class WaveSolverWorkerFactory:
                             dirichlet_tags=self.dirichlet_tags,
                         )
         elif self.record_normal_flux:
+            if self.receiver_aperture_tags is None and self.extended_receivers is None:
+                is_partial_gamma = (
+                    isinstance(space_out, GeometricAcquisitionSpace)
+                    and hasattr(space_out.geom_basis, "curve")
+                    and not space_out.geom_basis.curve.closed
+                )
+                if (not is_partial_gamma) and self.gamma_tags is not None and facet_tags is not None:
+                    from dolfinx import mesh as dmesh
+                    from wave_solver.meshing import OBSTACLE_TAG
+
+                    gamma_set = (
+                        {int(self.gamma_tags)}
+                        if isinstance(self.gamma_tags, (int, np.integer))
+                        else {int(t) for t in self.gamma_tags}
+                    )
+                    if self.dirichlet_tags is not None:
+                        outer_tags = (
+                            {int(self.dirichlet_tags)}
+                            if isinstance(self.dirichlet_tags, (int, np.integer))
+                            else {int(t) for t in self.dirichlet_tags}
+                        ) - {OBSTACLE_TAG}
+                    else:
+                        tdim = domain.topology.dim
+                        fdim = tdim - 1
+                        domain.topology.create_connectivity(fdim, tdim)
+                        ext_facets = dmesh.exterior_facet_indices(domain.topology)
+                        ext_mask = np.isin(facet_tags.indices, ext_facets)
+                        outer_tags = {
+                            int(t) for t in np.unique(facet_tags.values[ext_mask])
+                        } - {OBSTACLE_TAG}
+                    is_partial_gamma = bool(outer_tags - gamma_set)
+                if is_partial_gamma:
+                    warnings.warn(
+                        "receiver_aperture_tags was omitted on a partial-boundary D-to-N setup; "
+                        "S_one/S_x1/S_x2 will be truncated to Gamma rather than an extended "
+                        "causal aperture R superset Gamma, which breaks Stage 0 volume and "
+                        "harmonic functional identities once waves exit Gamma.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
             r_tags = (
                 self.receiver_aperture_tags
                 if self.receiver_aperture_tags is not None
