@@ -12,7 +12,7 @@ import scipy.linalg
 from bcm.control import compute_support_mask
 from bcm.geometries import create_adapted_quarter_annulus_2d
 from bcm.spatial import BoundaryControlSpace, coarsen_boundary_mesh_1d
-from bcm.temporal import CubicBSplineBasis
+from bcm.temporal import BSplineBasis
 from wave_solver.meshing import create_adapted_disk_2d, create_adapted_rectangle_2d
 from wave_solver.sources import create_lagrange_space
 
@@ -138,7 +138,7 @@ def test_strict_support_mask_constant_and_spatially_varying_tau() -> None:
     cs = BoundaryControlSpace.from_domain(
         rect.mesh, V_fem, facet_tags=rect.facet_tags, gamma_tags=4, control_degree=1
     )
-    basis = CubicBSplineBasis(T=1.0, n_ts=7)  # dt_s = 0.1, knots = 0.0, 0.1, ..., 0.6
+    basis = BSplineBasis(T=1.0, n_ts=7)  # dt_s = 0.1, knots = 0.0, 0.1, ..., 0.6
 
     # Constant tau = 0.6 -> T - tau = 0.4 -> knots >= 0.4 are i in {4, 5, 6} (3 time indices)
     active_const = compute_support_mask(basis, cs, tau=0.6)

@@ -31,7 +31,7 @@ from bcm import (
     BCVolumeEstimator,
     BoundaryDistanceLookup,
     CircularArcCurve,
-    CubicBSplineBasis,
+    BSplineBasis,
     FEniCSxEikonalOracle,
     GeometricBoundaryBasis,
     LineSegmentCurve,
@@ -60,7 +60,7 @@ from wave_solver import SolverConfig, TimeStepperConfig
 
 def _load_or_record(
     cache_path: Path | None,
-    basis: CubicBSplineBasis,
+    basis: BSplineBasis,
     grid: Any,
     factory: WaveSolverWorkerFactory,
     n_workers: int,
@@ -296,7 +296,7 @@ def _run_test_scenario(
     print("=" * 72)
 
     try:
-        basis = CubicBSplineBasis.from_dt_s(T, dt_s)
+        basis = BSplineBasis.from_dt_s(T, dt_s)
         sub_sp = 10 if bc_type == "dirichlet" else (4 if acquisition_mode == "discrete_receivers" else 2)
         grid = basis.recording_grid(substeps_per_spline=sub_sp)
         r_tags = (1, 2) if bc_type == "dirichlet" else None

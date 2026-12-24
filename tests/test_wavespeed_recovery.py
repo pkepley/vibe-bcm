@@ -15,7 +15,7 @@ from bcm import (
     BoundaryControlSpace,
     CircularArcCurve,
     CoordinateTransformResult,
-    CubicBSplineBasis,
+    BSplineBasis,
     FEniCSxEikonalOracle,
     GeometricAcquisitionSpace,
     GeometricBoundaryBasis,
@@ -121,7 +121,7 @@ def test_non_divergence_energy_reciprocity_and_blagoveshchenskii() -> None:
 
     # 2. Discrete reciprocity + Blagoveshchenskii identity in non-divergence mode
     T = 0.6
-    basis = CubicBSplineBasis(T=T, n_ts=17)  # dt_s = 0.03
+    basis = BSplineBasis(T=T, n_ts=17)  # dt_s = 0.03
     grid = basis.recording_grid(substeps_per_spline=4)  # dt_r = 0.0075
     tc = TimeStepperConfig.suzuki4(dt=grid.dt_r, t_end=2.0 * T)
     sc = SolverConfig(degree=2)
@@ -190,7 +190,7 @@ def test_oracle_riemannian_volume_measure() -> None:
 
 def test_trace_dataset_nondiv_archive_roundtrip(tmp_path: Path) -> None:
     """Verify HDF5 and NPZ serialization round-trips pde_form, S_normal, receiver_weights, b_x_coords, d_normal."""
-    basis = CubicBSplineBasis(T=0.6, n_ts=9)
+    basis = BSplineBasis(T=0.6, n_ts=9)
     grid = basis.recording_grid(substeps_per_spline=4)
     curve = CircularArcCurve(center=(0.0, 0.0), radius=1.0, closed=True)
     gb = GeometricBoundaryBasis(curve, n_panels=16, degree=1)
@@ -254,7 +254,7 @@ def test_stage0_harmonic_functional_identity_curved_disk_all_paths() -> None:
     """Stage 0: verify |B(f, phi) - I_exact(phi)| / |I_exact(phi)| < 1e-3 across Paths 1, 2, and 3 on a heterogeneous curved disk."""
     c_fn = make_two_lens_speed()
     T = 0.6
-    basis = CubicBSplineBasis(T=T, n_ts=21)  # dt_s = 0.025
+    basis = BSplineBasis(T=T, n_ts=21)  # dt_s = 0.025
     grid = basis.recording_grid(substeps_per_spline=4)  # dt_r = 0.00625
     tc = TimeStepperConfig.suzuki4(dt=grid.dt_r, t_end=2.0 * T)
     sc = SolverConfig(degree=2)
@@ -323,7 +323,7 @@ def test_stage0_harmonic_functional_extended_aperture_rectangle() -> None:
     """Stage 0: verify partial-boundary Gamma subsetneq R subset dOmega with extended-aperture S_normal."""
     c_fn = make_halfspace_paper_speed()
     T = 0.5
-    basis = CubicBSplineBasis(T=T, n_ts=17)  # dt_s = 0.025
+    basis = BSplineBasis(T=T, n_ts=17)  # dt_s = 0.025
     grid = basis.recording_grid(substeps_per_spline=4)  # dt_r = 0.00625
     tc = TimeStepperConfig.suzuki4(dt=grid.dt_r, t_end=2.0 * T)
     sc = SolverConfig(degree=2)
@@ -375,7 +375,7 @@ def test_stage0_harmonic_functional_extended_aperture_rectangle() -> None:
 def unit_disk_stage1_fixture():
     """Record constant-speed curved unit disk dataset (exact Galerkin code-verification mode) for Stage 1."""
     T = 0.75
-    basis = CubicBSplineBasis(T=T, n_ts=57)  # dt_s = 0.0125 -> 4*dt_s = 0.05 = s_min
+    basis = BSplineBasis(T=T, n_ts=57)  # dt_s = 0.0125 -> 4*dt_s = 0.05 = s_min
     grid = basis.recording_grid(substeps_per_spline=4)  # dt_r = 0.003125
     tc = TimeStepperConfig.suzuki4(dt=grid.dt_r, t_end=2.0 * T)
     sc = SolverConfig(degree=2)
@@ -428,7 +428,7 @@ def unit_disk_stage1_fixture():
 def unit_disk_stage4_discrete_fixture():
     """Record constant-speed unit disk dataset with IC-1 discrete receivers for Stage 4 blind noisy test."""
     T = 0.75
-    basis = CubicBSplineBasis(T=T, n_ts=57)
+    basis = BSplineBasis(T=T, n_ts=57)
     grid = basis.recording_grid(substeps_per_spline=4)
     tc = TimeStepperConfig.suzuki4(dt=grid.dt_r, t_end=2.0 * T)
     sc = SolverConfig(degree=2)
@@ -483,7 +483,7 @@ def unit_disk_stage4_discrete_fixture():
 def test_stage1_constant_speed_unit_disk(unit_disk_stage1_fixture) -> None:
     """Stage 1: exact Phi_1(y, s_eff) = (1 - s_eff) y and c_hat = 1.0 on curved unit disk."""
     fx = unit_disk_stage1_fixture
-    basis: CubicBSplineBasis = fx["basis"]
+    basis: BSplineBasis = fx["basis"]
     space: GeometricBoundaryBasis = fx["space"]
     ds: TraceDataset = fx["dataset"]
     K_tilde: np.ndarray = fx["K_tilde"]
@@ -585,7 +585,7 @@ def test_stage4_guards_and_blind_noisy_pipeline(unit_disk_stage4_discrete_fixtur
     from dataclasses import replace
 
     fx = unit_disk_stage4_discrete_fixture
-    basis: CubicBSplineBasis = fx["basis"]
+    basis: BSplineBasis = fx["basis"]
     space: GeometricBoundaryBasis = fx["space"]
     ds: TraceDataset = fx["dataset"]
     K_tilde: np.ndarray = fx["K_tilde"]

@@ -31,7 +31,7 @@ from scipy.spatial import cKDTree
 
 from bcm import (
     CircularArcCurve,
-    CubicBSplineBasis,
+    BSplineBasis,
     DiscreteReceiverArray,
     FEniCSxEikonalOracle,
     GeometricBoundaryBasis,
@@ -377,7 +377,7 @@ def main() -> None:
     n_ts = n_intervals - p_deg  # 77 for p=3, 76 for p=4, 75 for p=5
     substeps = int(args.substeps) if args.substeps is not None else (10 if bc_type == "dirichlet" else 4)
     n_panels = 80
-    basis = CubicBSplineBasis(T=T, n_ts=n_ts, degree=p_deg)
+    basis = BSplineBasis(T=T, n_ts=n_ts, degree=p_deg)
     grid = basis.recording_grid(substeps_per_spline=substeps)
 
     is_disc = args.acquisition_mode == "discrete_receivers"

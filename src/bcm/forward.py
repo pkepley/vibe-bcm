@@ -38,7 +38,7 @@ from bcm.spatial import (
     assemble_dirichlet_receiver_weights,
     assemble_normal_flux_operator,
 )
-from bcm.temporal import CubicBSplineBasis, RecordingGrid
+from bcm.temporal import BSplineBasis, RecordingGrid
 
 
 class ForwardRunnerProtocol(Protocol):
@@ -607,7 +607,7 @@ class WaveSolverForwardAdapter:
     def run_control_to_T(
         self,
         f_coeffs: np.ndarray,
-        basis: CubicBSplineBasis,
+        basis: BSplineBasis,
         C: sp.csr_matrix | None = None,
         grid: RecordingGrid | None = None,
         *,
@@ -737,7 +737,7 @@ class WaveSolverForwardAdapter:
     def run_control_trajectory(
         self,
         f_coeffs: np.ndarray,
-        basis: CubicBSplineBasis,
+        basis: BSplineBasis,
         C: sp.csr_matrix | None = None,
         *,
         t_end: float | None = None,
@@ -1192,8 +1192,8 @@ class TraceDataset:
         return int(self.D.shape[2])
 
     @property
-    def basis(self) -> CubicBSplineBasis:
-        return CubicBSplineBasis(
+    def basis(self) -> BSplineBasis:
+        return BSplineBasis(
             T=self.T,
             n_ts=self.n_ts,
             degree=int(self.spline_degree),
@@ -1208,7 +1208,7 @@ class TraceDataset:
         """Return a shallow view re-interpreting the ``[0, 2T]`` traces with ``right_unclamped`` splines crossing ``t = T``."""
         from dataclasses import replace
 
-        new_basis = CubicBSplineBasis.from_dt_s(
+        new_basis = BSplineBasis.from_dt_s(
             self.T,
             self.dt_s,
             degree=int(self.spline_degree),
@@ -1397,16 +1397,8 @@ class TraceDataset:
                     if "receiver_coords" in data
                     else None
                 )
-                pde_form = (
-                    str(data["pde_form"])
-                    if "pde_form" in data
-                    else str(meta.get("pde_form", "divergence"))
-                )
-                bc_type: Any = (
-                    str(data["bc_type"])
-                    if "bc_type" in data
-                    else str(meta.get("bc_type", "neumann"))
-                )
+                pde_form = str(data["pde_form"])
+                bc_type: Any = str(data["bc_type"])
                 S_normal = (
                     np.asarray(data["S_normal"], dtype=np.float64) if "S_normal" in data else None
                 )
@@ -1426,16 +1418,8 @@ class TraceDataset:
                 d_normal = (
                     np.asarray(data["d_normal"], dtype=np.float64) if "d_normal" in data else None
                 )
-                spline_degree = (
-                    int(data["spline_degree"])
-                    if "spline_degree" in data
-                    else int(meta.get("spline_degree", 3))
-                )
-                right_unclamped = (
-                    int(data["right_unclamped"])
-                    if "right_unclamped" in data
-                    else int(meta.get("right_unclamped", 0))
-                )
+                spline_degree = int(data["spline_degree"])
+                right_unclamped = int(data["right_unclamped"])
                 return cls(
                     D=np.asarray(data["D"], dtype=np.float64),
                     T=float(data["T"]),
@@ -1505,15 +1489,13 @@ class TraceDataset:
                     shape=tuple(int(s) for s in grp.attrs["shape"]),
                     dtype=np.float64,
                 )
-                meta = json.loads(str(hf.attrs.get("metadata_json", "{}")))
+                meta = json.loads(str(hf.attrs["metadata_json"]))
                 cb_json = str(hf.attrs.get("control_basis_json", ""))
                 cb = control_basis_from_dict(json.loads(cb_json)) if cb_json else None
-                pde_form = str(hf.attrs.get("pde_form", meta.get("pde_form", "divergence")))
-                bc_type_h5: Any = str(hf.attrs.get("bc_type", meta.get("bc_type", "neumann")))
-                spline_degree_h5 = int(hf.attrs.get("spline_degree", meta.get("spline_degree", 3)))
-                right_unclamped_h5 = int(
-                    hf.attrs.get("right_unclamped", meta.get("right_unclamped", 0))
-                )
+                pde_form = str(hf.attrs["pde_form"])
+                bc_type_h5: Any = str(hf.attrs["bc_type"])
+                spline_degree_h5 = int(hf.attrs["spline_degree"])
+                right_unclamped_h5 = int(hf.attrs["right_unclamped"])
                 return cls(
                     D=D,
                     T=float(hf.attrs["T"]),
@@ -1869,10 +1851,10 @@ def _extract_recording_operators(
     return C_csr, C_csr, None, None, "exact_galerkin"
 
 
-def _record_one_source_compat(
+def _record_one_source(
     runner: Any,
     g_j: sp.csr_matrix,
-    basis: CubicBSplineBasis,
+    basis: BSplineBasis,
     grid: RecordingGrid,
     C_rec: sp.csr_matrix,
     *,
@@ -2034,7 +2016,7 @@ def _worker_record_chunk(
             )
 
             for local_k, j in enumerate(source_indices):
-                proj, raw, s_tr = _record_one_source_compat(
+                proj, raw, s_tr = _record_one_source(
                     runner,
                     C_src.getrow(int(j)),
                     basis,
@@ -2125,7 +2107,7 @@ def _worker_record_chunk(
 
 
 def record_response_tensor(
-    basis: CubicBSplineBasis,
+    basis: BSplineBasis,
     grid: RecordingGrid,
     *,
     runner: ForwardRunnerProtocol | None = None,
@@ -2144,7 +2126,7 @@ def record_response_tensor(
     """Record the full projected Dirichlet trace tensor ``D[k, j, n]`` across all ``N_xs`` sources.
 
     Supports both ``GeometricAcquisitionSpace`` (discrete point-sampled receivers + boundary
-    quadrature, default) and legacy ``BoundaryControlSpace`` (exact Galerkin code-verification mode).
+    quadrature, default) and ``BoundaryControlSpace`` (exact-Galerkin code-verification mode).
     """
     if n_workers < 1:
         raise ValueError(f"n_workers must be >= 1, got {n_workers}")
@@ -2267,7 +2249,7 @@ def record_response_tensor(
                     S_raw_all = np.empty((int(w_dnu_eff.shape[0]), n_src, grid.n_tr), dtype=np.float64)
 
                 for j in range(n_src):
-                    proj, raw, s_tr = _record_one_source_compat(
+                    proj, raw, s_tr = _record_one_source(
                         runner,
                         C_src.getrow(j),
                         basis,

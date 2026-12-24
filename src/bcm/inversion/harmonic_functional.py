@@ -259,7 +259,7 @@ def build_harmonic_functionals(
     n_tr_T = grid.n_tr_T
     b_t = basis.volume_rhs()
 
-    if getattr(dataset, "bc_type", "neumann") == "dirichlet":
+    if dataset.bc_type == "dirichlet":
         if gdim != 2:
             raise NotImplementedError("D-to-N harmonic functionals currently support 2D; use bc_type='neumann' for 3D.")
         if dataset.S_one is None or dataset.S_x1 is None or dataset.S_x2 is None:

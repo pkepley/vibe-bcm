@@ -16,7 +16,7 @@ import scipy.sparse.linalg as spla
 
 from bcm.connecting import ConnectingLinearOperator
 from bcm.spatial import BoundaryControlSpace
-from bcm.temporal import CubicBSplineBasis, quadrature_weights
+from bcm.temporal import BSplineBasis, quadrature_weights
 
 
 def build_spacetime_gram(G_t: sp.spmatrix, G_x: sp.spmatrix) -> sp.csc_matrix:
@@ -69,7 +69,7 @@ def build_spacetime_sobolev_gram(
     return G_reg.astype(np.float64, copy=False)
 
 
-def build_volume_rhs(basis: CubicBSplineBasis, b_x: np.ndarray) -> np.ndarray:
+def build_volume_rhs(basis: BSplineBasis, b_x: np.ndarray) -> np.ndarray:
     """Assemble the exact volume control RHS ``b[i, j] = (int (T-t) psi_i dt) * (int phi_j dS_e)``."""
     b_t = basis.volume_rhs()
     return np.kron(b_t, np.asarray(b_x, dtype=np.float64)).astype(np.float64, copy=False)
@@ -165,7 +165,7 @@ def build_volume_rhs_from_dataset(
     - ``bc_type == 'neumann'``: geometric ``q_one = +b_one = b_t kron b_x``.
     - ``bc_type == 'dirichlet'``: data-dependent ``q_one = -r_one`` contracted from ``dataset.S_one``.
     """
-    bc_type = getattr(dataset, "bc_type", "neumann")
+    bc_type = dataset.bc_type
     if bc_type == "neumann":
         return build_volume_rhs(dataset.basis, dataset.b_x)
     if bc_type == "dirichlet":
@@ -224,7 +224,7 @@ def relative_alpha_metrics(
 
 
 def compute_support_mask(
-    basis: CubicBSplineBasis,
+    basis: BSplineBasis,
     control_space: BoundaryControlSpace,
     tau: float | int | Callable[[np.ndarray], np.ndarray] | Any,
     tol: float = 1e-12,
@@ -438,7 +438,7 @@ def estimate_volume_curve(
     K_tilde: np.ndarray | ConnectingLinearOperator,
     G: sp.spmatrix,
     b: np.ndarray,
-    basis: CubicBSplineBasis,
+    basis: BSplineBasis,
     control_space: BoundaryControlSpace,
     tau_values: Sequence[float],
     alpha: float,
@@ -487,7 +487,7 @@ class BCVolumeEstimator:
         K_tilde: np.ndarray | ConnectingLinearOperator,
         G: sp.spmatrix,
         b: np.ndarray,
-        basis: CubicBSplineBasis,
+        basis: BSplineBasis,
         control_space: BoundaryControlSpace,
         *,
         solver: str = "direct",
@@ -788,7 +788,7 @@ def select_regularization_parameter(
       for ``alpha > morozov_tau * delta_op`` when RHS/quadrature error ``delta_b > 0``; collapses
       cleanly to ``alpha = morozov_tau * delta_op`` when ``delta_b == 0`` (and ``alpha_min`` when
       both noise levels are zero).
-    - ``"morozov"``: Legacy RHS-noise discrepancy ``rho(alpha) = morozov_tau * delta``.
+    - ``"morozov"``: RHS-only Morozov discrepancy ``rho(alpha) = morozov_tau * delta``.
     """
     valid_methods = (
         "l_curve",
@@ -1341,7 +1341,7 @@ def select_regularization_parameter(
 
         if effective_floor > 0.0 and float(selected_rec["alpha"]) < effective_floor:
             warnings.warn(
-                f"Legacy RHS Morozov selected alpha={float(selected_rec['alpha']):.3e} below "
+                f"RHS-only Morozov selected alpha={float(selected_rec['alpha']):.3e} below "
                 f"generalized noise/SPD floor {effective_floor:.3e}.",
                 RuntimeWarning,
                 stacklevel=2,

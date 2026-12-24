@@ -597,10 +597,7 @@ def coarsen_boundary_mesh_1d(
     cells_arr = np.asarray(cells_list, dtype=np.int64)
     coord_el = basix.ufl.element("Lagrange", "interval", q, shape=(gdim,))
     domain_ufl = ufl.Mesh(coord_el)
-    try:
-        return dmesh.create_mesh(fine_submesh.comm, cells_arr, domain_ufl, coords_arr)
-    except TypeError:  # pragma: no cover - DOLFINx <=0.9 fallback
-        return dmesh.create_mesh(fine_submesh.comm, cells_arr, coords_arr, domain_ufl)
+    return dmesh.create_mesh(fine_submesh.comm, cells_arr, domain_ufl, coords_arr)
 
 
 def _cell_sample_points(mesh: dmesh.Mesh, n_1d: int = 5) -> np.ndarray:
@@ -959,20 +956,6 @@ class BoundaryControlSpace:
                 raise ValueError(f"Expected {n_xs} nodal tau values, got shape {vals.shape}.")
             return vals
         raise TypeError(f"Unsupported tau specification of type {type(tau).__name__}")
-
-    def interpolate_boundary_values(self, values: np.ndarray) -> fem.Function:
-        """Construct a ``fem.Function`` on ``self.V_ctrl`` from nodal DOF values of length ``n_xs``."""
-        arr = np.asarray(values, dtype=np.float64).reshape(-1)
-        if arr.size != self.n_xs:
-            raise ValueError(f"Expected {self.n_xs} boundary DOF values, got {arr.size}.")
-        fn = fem.Function(self.V_ctrl)
-        fn.x.array[:] = 0.0
-        if self.active_ctrl_dofs is not None:
-            fn.x.array[self.active_ctrl_dofs] = arr
-        else:
-            fn.x.array[: self.n_xs] = arr
-        fn.x.scatter_forward()
-        return fn
 
 
 def _pull_back_to_parent_cell(

@@ -33,7 +33,7 @@ from bcm import (
     BoundaryControlSpace,
     BoundaryDistanceLookup,
     CircularArcCurve,
-    CubicBSplineBasis,
+    BSplineBasis,
     FEniCSxEikonalOracle,
     GeometricBoundaryBasis,
     LineSegmentCurve,
@@ -79,7 +79,7 @@ _N_WORKERS = min(4, max(1, os.cpu_count() or 1))
 def test_bspline_d2_accuracy_and_continuity() -> None:
     """Verify analytical bspline_d2 matches centered finite differences and vanishes at endpoints."""
     dt_s = 0.04
-    basis = CubicBSplineBasis(T=0.4, n_ts=7)
+    basis = BSplineBasis(T=0.4, n_ts=7)
     assert basis.eval_psi0_d2(0.0) == 0.0
     assert basis.eval_psi0_d2(4.0 * dt_s) == 0.0
     assert basis.eval_psi0_d2(-0.1) == 0.0
@@ -143,7 +143,7 @@ def test_h01_geometric_basis_and_serialization() -> None:
 def test_trace_dataset_dton_archive_roundtrip_and_parallel_match(tmp_path: Path) -> None:
     """Verify D-to-N TraceDataset HDF5/NPZ round-trip and serial vs. parallel worker equality."""
     T = 0.4
-    basis = CubicBSplineBasis(T=T, n_ts=5)  # dt_s = 0.05
+    basis = BSplineBasis(T=T, n_ts=5)  # dt_s = 0.05
     grid = basis.recording_grid(substeps_per_spline=10)  # dt_r = 0.005
     tc = TimeStepperConfig.suzuki4(dt=grid.dt_r, t_end=2.0 * T)
     sc = SolverConfig(degree=2)
@@ -232,7 +232,7 @@ def test_stage0_dton_identities_all_steppers(
     """Stage 0: discrete reciprocity, Blagoveshchenskii, PSD spectrum, and volume/harmonic identities."""
     c_fn = make_two_lens_speed()
     T = 0.6
-    basis = CubicBSplineBasis(T=T, n_ts=9)  # dt_s = 0.05
+    basis = BSplineBasis(T=T, n_ts=9)  # dt_s = 0.05
     grid = basis.recording_grid(substeps_per_spline=10)  # dt_r = 0.005 <= dt_s / 10
     dt_fem = grid.dt_r / float(sub_rec)
 
@@ -309,7 +309,7 @@ def test_stage0_cross_stepper_consistency_and_newmark_reciprocity_convergence() 
     """Verify all consistent-mass steppers agree on D and q_phi, and CN reciprocity converges at O(dt^2)."""
     c_fn = make_two_lens_speed()
     T = 0.5
-    basis = CubicBSplineBasis(T=T, n_ts=7)  # dt_s = 0.05
+    basis = BSplineBasis(T=T, n_ts=7)  # dt_s = 0.05
     grid = basis.recording_grid(substeps_per_spline=10)  # dt_r = 0.005
 
     mesh_fn = partial(
@@ -380,7 +380,7 @@ def test_stage0_cross_stepper_consistency_and_newmark_reciprocity_convergence() 
 def test_stage1_dton_constant_disk_bdf_and_wavespeed() -> None:
     """Stage 1: D-to-N BDF (divergence, RMSE < 0.03) and wave speed (non_divergence, RMSE < 0.05) on unit disk."""
     T = 0.75
-    basis = CubicBSplineBasis(T=T, n_ts=57)  # dt_s = 0.0125
+    basis = BSplineBasis(T=T, n_ts=57)  # dt_s = 0.0125
     grid = basis.recording_grid(substeps_per_spline=10)  # dt_r = 0.00125
     tc = TimeStepperConfig.suzuki4(dt=grid.dt_r, t_end=2.0 * T, n_steps=grid.n_tr - 1)
     sc = SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0)
@@ -533,7 +533,7 @@ def test_stage2_dton_vs_ntod_two_lens_comparison_and_noise() -> None:
     """Stage 2: Compare D-to-N vs. N-to-D spectra, relative-alpha BDF & wave speed, and 1e-3 / 1e-2 noise."""
     c_fn = make_two_lens_speed()
     T = 0.70
-    basis = CubicBSplineBasis(T=T, n_ts=53)  # dt_s = 0.0125
+    basis = BSplineBasis(T=T, n_ts=53)  # dt_s = 0.0125
     grid = basis.recording_grid(substeps_per_spline=10)  # dt_r = 0.00125
     tc = TimeStepperConfig.suzuki4(dt=grid.dt_r, t_end=2.0 * T, n_steps=grid.n_tr - 1)
     sc = SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0)
@@ -720,7 +720,7 @@ def test_stage3_partial_boundary_h01_clamping_and_extended_aperture(pde_form: st
     """Stage 3: H_0^1(Gamma) prevents corner blowup and extended aperture R is required for Stage 0 identities."""
     c_fn = make_halfspace_paper_speed()
     T = 0.5
-    basis = CubicBSplineBasis(T=T, n_ts=17)  # dt_s = 0.025
+    basis = BSplineBasis(T=T, n_ts=17)  # dt_s = 0.025
     grid = basis.recording_grid(substeps_per_spline=10)  # dt_r = 0.0025
     tc = TimeStepperConfig.suzuki4(dt=grid.dt_r, t_end=2.0 * T, n_steps=grid.n_tr - 1)
     sc = SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0)
@@ -729,7 +729,7 @@ def test_stage3_partial_boundary_h01_clamping_and_extended_aperture(pde_form: st
     # distance from Gamma to dOmega \ R is >= 1.3 > T = 0.45 and box depth 1.5 with h_scale=0.14
     # (~11 P2 elements deep) prevents implicit-resolvent precursor from reaching the bottom.
     T = 0.45
-    basis = CubicBSplineBasis(T=T, n_ts=15)  # dt_s = 0.025
+    basis = BSplineBasis(T=T, n_ts=15)  # dt_s = 0.025
     grid = basis.recording_grid(substeps_per_spline=10)  # dt_r = 0.0025
     tc = TimeStepperConfig.suzuki4(dt=grid.dt_r, t_end=2.0 * T, n_steps=grid.n_tr - 1)
     mesh_fn = partial(

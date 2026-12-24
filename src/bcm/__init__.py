@@ -69,7 +69,6 @@ from bcm.focusing import (
     assemble_focusing_gram,
     build_focusing_temporal_space,
     build_metric_free_cap_indices,
-    build_wave_cap_indices,
     solve_focusing_source,
     synthesize_boundary_response,
     synthesize_galerkin_trace,
@@ -89,7 +88,6 @@ from bcm.geometries import (
     DiskObstacle,
     EllipseObstacle,
     GaussianLensSpeed,
-    GaussianLensSpeed3D,
     OBSTACLE_TAG,
     Obstacle2D,
     PolygonObstacle,
@@ -185,7 +183,6 @@ from bcm.spatial import (
 )
 from bcm.temporal import (
     BSplineBasis,
-    CubicBSplineBasis,
     RecordingGrid,
     bspline_d1,
     bspline_d2,
@@ -200,7 +197,6 @@ from bcm.temporal import (
     eval_cubic_bspline_antiderivative,
     eval_cubic_bspline_d1,
     eval_cubic_bspline_d2,
-    eval_cubic_bspline_derivative,
     quadrature_weights,
 )
 from bcm.travel_time import (
@@ -233,7 +229,6 @@ __all__ = [
     "__version__",
     # temporal
     "BSplineBasis",
-    "CubicBSplineBasis",
     "RecordingGrid",
     "cardinal_bspline_gram_diags",
     "cardinal_bspline_stiffness_diags",
@@ -243,7 +238,6 @@ __all__ = [
     "eval_cardinal_bspline_antiderivative",
     "eval_cubic_bspline",
     "eval_cubic_bspline_d1",
-    "eval_cubic_bspline_derivative",
     "bspline_d1",
     "eval_cubic_bspline_d2",
     "bspline_d2",
@@ -289,7 +283,6 @@ __all__ = [
     "create_perforated_disk_2d",
     "GaussianLensSpeed",
     "AffineGaussianSpeed",
-    "GaussianLensSpeed3D",
     "AffineGaussianSpeed3D",
     "make_test3_speed",
     "make_two_lens_speed",
@@ -314,7 +307,6 @@ __all__ = [
     "synthesize_boundary_response",
     "FocusingResult",
     "build_metric_free_cap_indices",
-    "build_wave_cap_indices",
     "solve_focusing_source",
     # forward
     "ForwardRunnerProtocol",

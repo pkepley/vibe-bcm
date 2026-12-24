@@ -34,7 +34,6 @@ from bcm import (
     BoundaryControlSpace,
     CalibratedVolumeEstimator,
     CircularArcCurve,
-    CubicBSplineBasis,
     DiskObstacle,
     EllipseObstacle,
     FEniCSxEikonalOracle,
@@ -227,7 +226,7 @@ def test_stage0_perforated_operator_and_volume_identities(
 ) -> None:
     """Stage 0: reciprocity < 1e-10, Blagoveshchenskii < 1e-3, PSD spectrum, and volume identity < 1e-3."""
     T = 0.6
-    basis = CubicBSplineBasis(T=T, n_ts=9)  # dt_s = 0.05
+    basis = BSplineBasis(T=T, n_ts=9)  # dt_s = 0.05
     grid = basis.recording_grid(substeps_per_spline=10)  # dt_r = 0.005
     tc = TimeStepperConfig.suzuki4(dt=grid.dt_r, t_end=2.0 * T, n_steps=grid.n_tr - 1)
     # Row-sum lumped P1 gives exact machine-precision reciprocity (< 1e-12) for both N-to-D and D-to-N

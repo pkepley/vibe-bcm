@@ -30,7 +30,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from bcm import (
-    CubicBSplineBasis,
+    BSplineBasis,
     DiscreteReceiverArray,
     FEniCSxEikonalOracle,
     GeometricBoundaryBasis,
@@ -357,7 +357,7 @@ def main() -> None:
     n_intervals = 80  # fixed dt_s = 1.0 / 80 = 0.0125 across spline degrees p in {3, 4, 5}
     n_ts = n_intervals - p_deg  # 77 for p=3, 76 for p=4, 75 for p=5
     substeps = int(args.substeps) if args.substeps is not None else (10 if bc_type == "dirichlet" else 4)
-    basis = CubicBSplineBasis(T=T, n_ts=n_ts, degree=p_deg)
+    basis = BSplineBasis(T=T, n_ts=n_ts, degree=p_deg)
     grid = basis.recording_grid(substeps_per_spline=substeps)
 
     # Synthetic forward-simulator box sizing (not used by the blind inverse solver):

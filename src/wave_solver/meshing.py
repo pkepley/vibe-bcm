@@ -14,19 +14,9 @@ import numpy as np
 from petsc4py import PETSc
 import ufl
 
+from dolfinx.io import gmsh as _dolfinx_gmsh
+
 from wave_solver.sources import SpatialSourceLike, eval_speed_at_points
-
-try:
-    from dolfinx.io import gmsh as _dolfinx_gmsh
-except ImportError:  # pragma: no cover - DOLFINx 0.9 fallback
-    from dolfinx.io import gmshio as _dolfinx_gmsh
-
-
-def _unpack_gmsh_mesh(result: Any) -> tuple[dmesh.Mesh, dmesh.MeshTags | None, dmesh.MeshTags | None]:
-    """Unpack ``model_to_mesh`` output across DOLFINx 0.9 (tuple) and 0.10+ (MeshData)."""
-    if hasattr(result, "mesh"):
-        return result.mesh, result.cell_tags, result.facet_tags
-    return result[0], result[1], result[2]
 
 
 @dataclass
@@ -122,10 +112,6 @@ class CFLDiagnostics:
         return float(np.min(self.cell_sizes / self.cell_speeds))
 
     @property
-    def p_scaled_local_cfl(self) -> np.ndarray:
-        return self.local_cfl * (self.degree**2)
-
-    @property
     def p_scaled_cfl_max(self) -> float:
         return float(self.cfl_max * self.degree**2)
 
@@ -208,10 +194,7 @@ def create_adapted_mesh_1d(
     cells = np.column_stack([np.arange(n_cells, dtype=np.int64), np.arange(1, n_cells + 1, dtype=np.int64)])
     coord_el = basix.ufl.element("Lagrange", "interval", 1, shape=(1,))
     domain = ufl.Mesh(coord_el)
-    try:
-        return dmesh.create_mesh(comm, cells, domain, coords)
-    except TypeError:  # pragma: no cover - DOLFINx <=0.9 fallback
-        return dmesh.create_mesh(comm, cells, coords, domain)
+    return dmesh.create_mesh(comm, cells, domain, coords)
 
 
 def create_adapted_gmsh_mesh(
@@ -302,8 +285,8 @@ def create_adapted_gmsh_mesh(
                     gmsh.option.setNumber("Mesh.HighOrderOptimize", int(high_order_optimize))
                     gmsh.model.mesh.optimize("HighOrder")
 
-        res = _dolfinx_gmsh.model_to_mesh(gmsh.model, comm, rank=0, gdim=gdim)
-        domain, cell_tags, facet_tags = _unpack_gmsh_mesh(res)
+        mesh_data = _dolfinx_gmsh.model_to_mesh(gmsh.model, comm, rank=0, gdim=gdim)
+        domain, cell_tags, facet_tags = mesh_data.mesh, mesh_data.cell_tags, mesh_data.facet_tags
         if gdim == 2 and mesh_order == 3 and high_order_optimize > 0:
             # Place each 2D cubic triangle's interior bubble node via Gordon-Hall
             # transfinite blending (x_9 = 1/4 * sum(edge nodes) - 1/6 * sum(vertices))
@@ -1139,10 +1122,7 @@ def create_box_with_active_top_3d(
 
         coord_el = basix.ufl.element("Lagrange", "hexahedron", 1, shape=(3,))
         ufl_dom = ufl.Mesh(coord_el)
-        try:
-            domain = dmesh.create_mesh(comm, cells, ufl_dom, coords)
-        except TypeError:  # pragma: no cover - DOLFINx <=0.9 fallback
-            domain = dmesh.create_mesh(comm, cells, coords, ufl_dom)
+        domain = dmesh.create_mesh(comm, cells, ufl_dom, coords)
 
         domain.topology.create_connectivity(2, 3)
         domain.topology.create_connectivity(2, 0)
@@ -1243,17 +1223,13 @@ def create_box_with_active_top_3d(
 
 
 def _geometry_dofmap(domain: dmesh.Mesh) -> np.ndarray:
-    """Return cell geometry dofmap across DOLFINx 0.9 and 0.10/0.11+."""
-    if hasattr(domain.geometry, "dofmaps"):
-        return domain.geometry.dofmaps[0]
-    return domain.geometry.dofmap
+    """Return cell geometry dofmap."""
+    return domain.geometry.dofmaps[0]
 
 
 def _geometry_cmap(domain: dmesh.Mesh) -> Any:
-    """Return cell coordinate element map across DOLFINx 0.9 and 0.10/0.11+."""
-    if hasattr(domain.geometry, "cmaps"):
-        return domain.geometry.cmaps[0]
-    return domain.geometry.cmap
+    """Return cell coordinate element map."""
+    return domain.geometry.cmaps[0]
 
 
 def _cell_num_corners(cell_name: str, tdim: int) -> int:

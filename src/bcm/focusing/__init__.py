@@ -12,7 +12,6 @@ from bcm.focusing.operators import (
 from bcm.focusing.solver import (
     FocusingResult,
     build_metric_free_cap_indices,
-    build_wave_cap_indices,
     solve_focusing_source,
 )
 from bcm.focusing.spaces import (
@@ -32,6 +31,5 @@ __all__ = [
     "synthesize_boundary_response",
     "FocusingResult",
     "build_metric_free_cap_indices",
-    "build_wave_cap_indices",
     "solve_focusing_source",
 ]

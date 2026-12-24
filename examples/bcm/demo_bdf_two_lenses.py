@@ -56,7 +56,7 @@ from bcm import (
     BoundaryControlSpace,
     BoundaryDistanceLookup,
     CircularArcCurve,
-    CubicBSplineBasis,
+    BSplineBasis,
     FEniCSxEikonalOracle,
     GaussianLensSpeed,
     GeometricBoundaryBasis,
@@ -127,7 +127,7 @@ class _TierData:
     key: str
     label: str
     T: float
-    basis: CubicBSplineBasis
+    basis: BSplineBasis
     control_space: Any
     K_tilde: np.ndarray
     G: Any
@@ -178,7 +178,7 @@ def _load_or_record_tier(
         h_min = float(preset["h_min"])
         h_max = float(preset["h_max"])
         control_degree = int(preset["control_degree"])
-        basis_rec = CubicBSplineBasis(T=T_default, n_ts=int(preset["n_ts"]))
+        basis_rec = BSplineBasis(T=T_default, n_ts=int(preset["n_ts"]))
         sub_rec = 10 if bc_type == "dirichlet" else int(preset["substeps"])
         grid_rec = basis_rec.recording_grid(substeps_per_spline=sub_rec)
         r_tags = (1, 2) if bc_type == "dirichlet" else None

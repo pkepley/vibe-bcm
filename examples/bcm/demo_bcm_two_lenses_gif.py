@@ -36,7 +36,7 @@ from bcm import (
     AlphaSelectionResult,
     BoundaryControlSpace,
     CircularArcCurve,
-    CubicBSplineBasis,
+    BSplineBasis,
     GaussianLensSpeed,
     GeometricAcquisitionSpace,
     GeometricBoundaryBasis,
@@ -562,7 +562,7 @@ def main() -> None:
     c_func = TWO_LENS_SPEED
 
     if args.mesh_only:
-        basis_tmp = CubicBSplineBasis(T=args.T, n_ts=n_ts)
+        basis_tmp = BSplineBasis(T=args.T, n_ts=n_ts)
         grid_tmp = basis_tmp.recording_grid(substeps_per_spline=substeps)
         bundle_m = create_adapted_disk_with_arc_2d(
             c_func=c_func,
@@ -608,7 +608,7 @@ def main() -> None:
         h_min = h_min_cfg
         h_max = h_max_cfg
         control_degree = control_degree_cfg
-        basis_rec = CubicBSplineBasis(T=args.T, n_ts=n_ts)
+        basis_rec = BSplineBasis(T=args.T, n_ts=n_ts)
         grid_rec = basis_rec.recording_grid(substeps_per_spline=substeps)
         r_tags = (1, 2) if bc_type == "dirichlet" else None
         if is_disc:

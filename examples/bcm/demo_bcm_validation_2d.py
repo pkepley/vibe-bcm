@@ -33,7 +33,7 @@ from bcm import (
     BoundaryControlSpace,
     CircularArcCurve,
     ConnectingLinearOperator,
-    CubicBSplineBasis,
+    BSplineBasis,
     GeometricBoundaryBasis,
     TraceDataset,
     WaveSolverForwardAdapter,
@@ -68,8 +68,8 @@ def _build_disk_components(
     method: str,
     coarse_factor: int | None = None,
     bc_type: str = "neumann",
-) -> tuple[WaveSolverForwardAdapter, BoundaryControlSpace, CubicBSplineBasis]:
-    basis = CubicBSplineBasis(T=T, n_ts=n_ts)
+) -> tuple[WaveSolverForwardAdapter, BoundaryControlSpace, BSplineBasis]:
+    basis = BSplineBasis(T=T, n_ts=n_ts)
     grid = basis.recording_grid(substeps_per_spline=substeps_per_spline)
     dt_fem = grid.dt_r / float(substeps_per_record)
 
@@ -158,7 +158,7 @@ def main() -> None:
 
     T = 1.2
     substeps_per_spline = 10 if bc_type == "dirichlet" else 8
-    basis = CubicBSplineBasis(T=T, n_ts=args.n_ts)
+    basis = BSplineBasis(T=T, n_ts=args.n_ts)
     grid = basis.recording_grid(substeps_per_spline=substeps_per_spline)
     tau_grid = np.linspace(0.25, 1.15, 19)
     exact_vols = np.array([math.pi * t * (2.0 - t) if t < 1.0 else math.pi for t in tau_grid])
@@ -343,7 +343,7 @@ def main() -> None:
     print("3. Curved P2 Quarter-Annulus (Partial Boundary Gamma = Outer Arc)")
     print("=" * 72)
     T_qa = 0.8
-    basis_qa = CubicBSplineBasis(T=T_qa, n_ts=13)
+    basis_qa = BSplineBasis(T=T_qa, n_ts=13)
     grid_qa = basis_qa.recording_grid(substeps_per_spline=substeps_per_spline)
     qa_bundle = create_adapted_quarter_annulus_2d(
         r_inner=0.5, r_outer=1.0, h_scale=0.14, mesh_order=2, comm=MPI.COMM_SELF
@@ -393,7 +393,7 @@ def main() -> None:
     print("4. Integrator Benchmark on Blagoveshchenskii Identity (Curved Disk)")
     print("=" * 72)
     T_cmp = 0.8
-    basis_cmp = CubicBSplineBasis(T=T_cmp, n_ts=9)
+    basis_cmp = BSplineBasis(T=T_cmp, n_ts=9)
     sub_cmp = 10 if bc_type == "dirichlet" else 6
     grid_cmp = basis_cmp.recording_grid(substeps_per_spline=sub_cmp)
     integrator_specs = [

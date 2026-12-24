@@ -37,7 +37,7 @@ from bcm.spatial import (
     assemble_geometric_source_matrix,
     assemble_receiver_eval_matrix,
 )
-from bcm.temporal import CubicBSplineBasis
+from bcm.temporal import BSplineBasis
 from bcm.validation import check_discrete_reciprocity, check_generalized_spectrum
 from wave_solver.config import SolverConfig, TimeStepperConfig
 from wave_solver.meshing import create_adapted_disk_2d
@@ -117,7 +117,7 @@ def test_c_invariance_of_control_basis_ic6(tmp_path: Path) -> None:
     """IC-6 test: two very different wave speeds c1, c2 on the same geometry yield bit-identical control basis."""
     arc = CircularArcCurve(center=(0.0, 0.0), radius=1.0, theta0=0.0, theta1=0.5 * math.pi, closed=False)
     geom_basis = GeometricBoundaryBasis.uniform(arc, n_xs=15, degree=1)
-    basis_t = CubicBSplineBasis(T=0.6, n_ts=6)
+    basis_t = BSplineBasis(T=0.6, n_ts=6)
     grid = basis_t.recording_grid(substeps_per_spline=4)
 
     # Speed 1: constant c = 1; Speed 2: strong anomaly reaching right onto Gamma!
@@ -173,7 +173,7 @@ def test_c_invariance_of_control_basis_ic6(tmp_path: Path) -> None:
 def test_discrete_receivers_noncommensurate_parallel_and_volume_recovery(tmp_path: Path) -> None:
     """Default discrete_receivers mode: non-commensurate dt_fem, parallel == serial, NPZ/H5 roundtrip, volume recovery."""
     T = 1.2
-    basis = CubicBSplineBasis(T=T, n_ts=17)  # dt_s = 0.06
+    basis = BSplineBasis(T=T, n_ts=17)  # dt_s = 0.06
     grid = basis.recording_grid(substeps_per_spline=6)  # dt_r = 0.01
     dt_fem = grid.dt_r / math.sqrt(2.0)  # intentionally irrational ratio!
 
@@ -255,7 +255,7 @@ def test_discrete_receivers_noncommensurate_parallel_and_volume_recovery(tmp_pat
 
 def test_default_acquisition_mode_requires_geom_basis() -> None:
     """Default discrete_receivers mode refuses to silently fall back to the FEM mesh."""
-    basis = CubicBSplineBasis(T=0.5, n_ts=4)
+    basis = BSplineBasis(T=0.5, n_ts=4)
     grid = basis.recording_grid(substeps_per_spline=4)
     with pytest.raises(ValueError, match="requires geom_basis"):
         WaveSolverWorkerFactory(

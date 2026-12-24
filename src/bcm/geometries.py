@@ -463,46 +463,6 @@ def make_halfspace_paper_speed() -> AffineGaussianSpeed:
 
 
 @dataclass(frozen=True)
-class GaussianLensSpeed3D:
-    """Picklable 3D multi-lens wave speed ``c(x) = c0 + sum_k amp_k * exp(-|x - center_k|^2 / (2 * sigma_k^2))``.
-
-    Each entry of ``lenses`` is ``(cx, cy, cz, sigma, amplitude)``.
-    """
-
-    c0: float = 1.0
-    lenses: tuple[tuple[float, float, float, float, float], ...] = ()
-
-    def __call__(self, x: np.ndarray) -> np.ndarray:
-        pts = np.asarray(x, dtype=np.float64)
-        vals = np.full(pts.shape[1], float(self.c0), dtype=np.float64)
-        for cx, cy, cz, sigma, amp in self.lenses:
-            r2 = (
-                (pts[0] - float(cx)) ** 2
-                + (pts[1] - float(cy)) ** 2
-                + (pts[2] - float(cz)) ** 2
-            )
-            vals += float(amp) * np.exp(-r2 / (2.0 * float(sigma) ** 2))
-        return vals
-
-    def c_and_grad(self, pt: np.ndarray) -> tuple[float, np.ndarray]:
-        """Return ``(c(pt), grad_c(pt))`` for a 3D point ``pt`` of shape ``(3,)``."""
-        x0, x1, x2 = float(pt[0]), float(pt[1]), float(pt[2])
-        val = float(self.c0)
-        gx, gy, gz = 0.0, 0.0, 0.0
-        for cx, cy, cz, sigma, amp in self.lenses:
-            dx = x0 - float(cx)
-            dy = x1 - float(cy)
-            dz = x2 - float(cz)
-            inv_s2 = 1.0 / (float(sigma) ** 2)
-            bump = float(amp) * math.exp(-0.5 * (dx * dx + dy * dy + dz * dz) * inv_s2)
-            val += bump
-            gx -= bump * dx * inv_s2
-            gy -= bump * dy * inv_s2
-            gz -= bump * dz * inv_s2
-        return float(val), np.array([gx, gy, gz], dtype=np.float64)
-
-
-@dataclass(frozen=True)
 class AffineGaussianSpeed3D:
     """Picklable 3D heterogeneous speed ``c(x) = c0 + a . x + sum_k amp_k * exp(-|x - c_k|^2 / (2 * sigma_k^2))``.
 

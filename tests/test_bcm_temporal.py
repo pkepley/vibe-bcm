@@ -8,7 +8,7 @@ import scipy.integrate
 import scipy.linalg
 
 from bcm.temporal import (
-    CubicBSplineBasis,
+    BSplineBasis,
     build_blagoveshchenskii_kernels,
     eval_cubic_bspline,
     eval_cubic_bspline_antiderivative,
@@ -32,7 +32,7 @@ def test_cubic_bspline_compact_support_and_partition_of_unity() -> None:
 
     # Interior partition of unity and exact reproduction of b(t) = T - t
     T = 1.2
-    basis = CubicBSplineBasis(T=T, n_ts=12)
+    basis = BSplineBasis(T=T, n_ts=12)
     t_interior = np.linspace(3.0 * basis.dt_s, T - 3.0 * basis.dt_s, 200)
     B = basis.eval_matrix(t_interior)  # (n_ts, len(t))
 
@@ -47,7 +47,7 @@ def test_cubic_bspline_compact_support_and_partition_of_unity() -> None:
 
 def test_eval_active_matches_eval_matrix() -> None:
     """Verify fast sparse eval_active matches full eval_matrix everywhere on [0, T]."""
-    basis = CubicBSplineBasis(T=1.5, n_ts=10)
+    basis = BSplineBasis(T=1.5, n_ts=10)
     for t in np.linspace(-0.1, 1.6, 55):
         idx, vals = basis.eval_active(float(t))
         assert idx.size <= 4
@@ -65,7 +65,7 @@ def test_antiderivative_and_gram_matrix_vs_quadrature() -> None:
         exact, _ = scipy.integrate.quad(eval_cubic_bspline, 0.0, hi, points=pts, epsabs=1e-13, epsrel=1e-13)
         assert eval_cubic_bspline_antiderivative(xi) == pytest.approx(exact, abs=1e-13)
 
-    basis = CubicBSplineBasis(T=1.0, n_ts=7)
+    basis = BSplineBasis(T=1.0, n_ts=7)
     G_t = basis.gram_matrix().toarray()
     np.testing.assert_allclose(G_t, G_t.T, atol=1e-16)
     eigs = scipy.linalg.eigvalsh(G_t)
@@ -105,7 +105,7 @@ def test_antiderivative_and_gram_matrix_vs_quadrature() -> None:
 
 def test_blagoveshchenskii_kernels_vs_numerical_integration() -> None:
     """Verify exact analytical Psi_{i'}(s) and Phi_i(t) against direct numerical integration."""
-    basis = CubicBSplineBasis(T=1.2, n_ts=6)
+    basis = BSplineBasis(T=1.2, n_ts=6)
     grid = basis.recording_grid(substeps_per_spline=4)
     Psi_w, Phi_w = build_blagoveshchenskii_kernels(basis, grid, quadrature="trapezoidal")
     w_2T = quadrature_weights(grid.n_tr, grid.dt_r, rule="trapezoidal")
@@ -161,12 +161,12 @@ def test_quadrature_order_simpson_vs_trapezoidal() -> None:
 
 
 def test_from_dt_s_validation() -> None:
-    """Verify CubicBSplineBasis.from_dt_s accepts exact divisors and rejects invalid spacings."""
-    b = CubicBSplineBasis.from_dt_s(T=1.0, dt_s=0.1)
+    """Verify BSplineBasis.from_dt_s accepts exact divisors and rejects invalid spacings."""
+    b = BSplineBasis.from_dt_s(T=1.0, dt_s=0.1)
     assert b.n_ts == 7
     assert b.dt_s == pytest.approx(0.1)
 
     with pytest.raises(ValueError, match="integer multiple"):
-        CubicBSplineBasis.from_dt_s(T=1.0, dt_s=0.13)
+        BSplineBasis.from_dt_s(T=1.0, dt_s=0.13)
     with pytest.raises(ValueError, match=">= 4"):
-        CubicBSplineBasis.from_dt_s(T=1.0, dt_s=0.5)
+        BSplineBasis.from_dt_s(T=1.0, dt_s=0.5)

@@ -14,7 +14,6 @@ import scipy.linalg
 from bcm import (
     BSplineBasis,
     CircularArcCurve,
-    CubicBSplineBasis,
     GeometricBoundaryBasis,
     TraceDataset,
     WaveSolverWorkerFactory,
@@ -63,7 +62,6 @@ def test_cardinal_bspline_properties_and_derivatives(degree: int) -> None:
     # Interior partition of unity and exact linear reproduction
     T = 1.2
     basis = BSplineBasis(T=T, n_ts=12, degree=degree)
-    assert CubicBSplineBasis is BSplineBasis
     assert basis.dt_s == pytest.approx(T / (12 + degree), rel=1e-15)
     assert basis.support_end_psi0 == pytest.approx((degree + 1) * basis.dt_s, rel=1e-15)
     assert basis.pulse_center == pytest.approx(0.5 * (degree + 1) * basis.dt_s, rel=1e-15)

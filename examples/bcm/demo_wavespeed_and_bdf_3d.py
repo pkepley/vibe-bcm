@@ -51,7 +51,7 @@ from bcm import (
     AffineGaussianSpeed3D,
     BCVolumeEstimator,
     BoundaryDistanceLookup,
-    CubicBSplineBasis,
+    BSplineBasis,
     DiscreteReceiverGrid2D,
     FEniCSxEikonalOracle,
     GeometricSurfaceBasis,
@@ -589,7 +589,7 @@ def main() -> None:
         c_fn_3d = AffineGaussianSpeed3D(c0=1.0, grad=(0.0, 0.0, 0.0), lenses=())
         c_fn_2d = AffineGaussianSpeed3D(c0=1.0, grad=(0.0, 0.0, 0.0), lenses=())
 
-    basis = CubicBSplineBasis.from_dt_s(T=tier.T, dt_s=tier.dt_s)
+    basis = BSplineBasis.from_dt_s(T=tier.T, dt_s=tier.dt_s)
     grid = basis.recording_grid(substeps_per_spline=tier.substeps_per_spline)
     dt_fem = grid.dt_r / float(tier.fem_substeps_per_rec)
     n_steps = (grid.n_tr - 1) * tier.fem_substeps_per_rec

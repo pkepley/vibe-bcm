@@ -7,14 +7,14 @@ from dataclasses import dataclass
 import numpy as np
 import scipy.sparse as sp
 
-from bcm.temporal import CubicBSplineBasis, RecordingGrid
+from bcm.temporal import BSplineBasis, RecordingGrid
 
 
 @dataclass(frozen=True)
 class FocusingTemporalSpace:
-    """Interior ``H_0^1(0, T)`` temporal B-spline subspace of ``CubicBSplineBasis``.
+    """Interior ``H_0^1(0, T)`` temporal B-spline subspace of ``BSplineBasis``.
 
-    For ``vibe-bcm``'s shifted ``CubicBSplineBasis``, every basis spline has compact
+    For ``vibe-bcm``'s shifted ``BSplineBasis``, every basis spline has compact
     support ``[i * dt_s, (i + 4) * dt_s] subset [0, T]`` and already vanishes to ``C^2``
     order at ``t = 0`` and ``t = T`` (``is_full_space == True``). Keeping ``interior_t_indices``
     explicitly preserves safety for any future temporal basis with nonzero endpoint splines.
@@ -49,7 +49,7 @@ class FocusingTemporalSpace:
 
 
 def build_focusing_temporal_space(
-    basis: CubicBSplineBasis,
+    basis: BSplineBasis,
     grid: RecordingGrid,
     boundary_tol: float = 1e-12,
 ) -> FocusingTemporalSpace:

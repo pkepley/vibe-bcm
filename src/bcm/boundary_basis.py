@@ -443,18 +443,8 @@ class GeometricBoundaryBasis:
         return self._h_panel
 
     @property
-    def support_half_width(self) -> float:
-        """Representative spatial basis support half-width in arc-length units."""
-        return self._h_panel if self.degree == 1 else 0.75 * self._h_panel
-
-    @property
     def measure(self) -> float:
         return float(np.sum(self._b_x))
-
-    @property
-    def panel_knots_u(self) -> np.ndarray:
-        """Uniform panel boundary parameters ``0, 1/n_panels, ..., 1``."""
-        return np.linspace(0.0, 1.0, self.n_panels + 1, dtype=np.float64)
 
     def integrate_scalar_fn(
         self,

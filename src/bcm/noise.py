@@ -13,7 +13,7 @@ import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 
 from bcm.connecting import ConnectingLinearOperator
-from bcm.temporal import CubicBSplineBasis, RecordingGrid
+from bcm.temporal import BSplineBasis, RecordingGrid
 
 
 def snr_db_to_noise_level_rel(snr_db: float) -> float:
@@ -223,7 +223,7 @@ def inject_dataset_noise(
         U_noisy = res_U.D_noisy
 
     S_one_noisy = None
-    if getattr(dataset, "S_one", None) is not None:
+    if dataset.S_one is not None:
         S_one_noisy, _, _ = inject_scalar_trace_noise(
             dataset.S_one,
             noise_level_rel,
@@ -233,7 +233,7 @@ def inject_dataset_noise(
             mode=mode,
         )
     S_x1_noisy = None
-    if getattr(dataset, "S_x1", None) is not None:
+    if dataset.S_x1 is not None:
         S_x1_noisy, _, _ = inject_scalar_trace_noise(
             dataset.S_x1,
             noise_level_rel,
@@ -243,7 +243,7 @@ def inject_dataset_noise(
             mode=mode,
         )
     S_x2_noisy = None
-    if getattr(dataset, "S_x2", None) is not None:
+    if dataset.S_x2 is not None:
         S_x2_noisy, _, _ = inject_scalar_trace_noise(
             dataset.S_x2,
             noise_level_rel,
@@ -401,7 +401,7 @@ def compute_generalized_operator_norm(
 
 
 def estimate_operator_noise_norm(
-    basis: CubicBSplineBasis,
+    basis: BSplineBasis,
     grid: RecordingGrid,
     G: sp.spmatrix,
     active_indices: np.ndarray | None = None,

@@ -67,15 +67,6 @@ class CollarGrid:
     def gdim(self) -> int:
         return int(self.points.shape[1])
 
-    @property
-    def points_3d(self) -> np.ndarray:
-        """Physical coordinates of shape ``(N_p, 3)`` (padded with ``z = 0`` in 2D)."""
-        if self.points.shape[1] == 3:
-            return self.points.copy()
-        out = np.zeros((self.n_points, 3), dtype=np.float64)
-        out[:, :2] = self.points
-        return out
-
     def inner_product(self, u: np.ndarray, v: np.ndarray) -> float:
         """Approximate ``<u, v>_{L^2(M(Gamma, r); dV)} = sum_k dV_k u_k v_k``."""
         u_arr = np.asarray(u, dtype=np.float64).reshape(-1)

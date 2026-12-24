@@ -13,8 +13,6 @@ import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 
 from bcm.bdf.tau_profiles import (
-    BoundaryDistanceLookup,
-    make_tau_cap,
     make_tau_local_cap,
     make_tau_slab,
 )
@@ -23,7 +21,7 @@ from bcm.connecting import ConnectingLinearOperator
 from bcm.control import compute_support_mask, solve_control_problem
 from bcm.focusing.operators import apply_cross_connecting_rhs
 from bcm.focusing.spaces import FocusingTemporalSpace
-from bcm.temporal import CubicBSplineBasis, RecordingGrid
+from bcm.temporal import BSplineBasis, RecordingGrid
 from bcm.validation import check_generalized_spectrum
 
 
@@ -89,7 +87,7 @@ def _resolve_cap_slab_and_height(
 
 
 def build_metric_free_cap_indices(
-    basis: CubicBSplineBasis,
+    basis: BSplineBasis,
     control_space: SpatialBasisProtocol,
     z_hat: np.ndarray,
     t_hat: float,
@@ -137,43 +135,6 @@ def build_metric_free_cap_indices(
     return active_1, active_2
 
 
-def build_wave_cap_indices(
-    basis: CubicBSplineBasis,
-    control_space: SpatialBasisProtocol,
-    z_hat: np.ndarray,
-    t_hat: float,
-    h_time: float,
-    dist_lookup: BoundaryDistanceLookup,
-    *,
-    support_mode: str = "centered",
-    cap_alignment: Literal["kklo", "centered"] = "kklo",
-    tol: float = 1e-12,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Build Stage 1 sorted ``int64`` active indices ``(active_1, active_2)`` for a metric wave cap."""
-    s, h = _resolve_cap_slab_and_height(t_hat, h_time, basis.T, cap_alignment)
-    z_arr = np.asarray(z_hat, dtype=np.float64).reshape(-1)[:2]
-
-    tau_1 = make_tau_slab(s=s, T=basis.T)
-    tau_2 = make_tau_cap(
-        y=z_arr,
-        s=s,
-        h=h,
-        dist_from_y=dist_lookup.distance_from(z_arr),
-        T=basis.T,
-    )
-
-    active_1 = compute_support_mask(basis, control_space, tau_1, tol=tol, support_mode=support_mode)
-    active_2 = compute_support_mask(basis, control_space, tau_2, tol=tol, support_mode=support_mode)
-
-    diff = np.setdiff1d(active_2, active_1)
-    if diff.size == 0:
-        raise ValueError(
-            f"Empty Stage 1 wave-cap difference (active_1={active_1.size}, active_2={active_2.size}) "
-            f"for z_hat={z_arr.tolist()}, t_hat={t_hat}, h_time={h_time}, support_mode={support_mode!r}."
-        )
-    return active_1, active_2
-
-
 def solve_focusing_source(
     K_tilde: np.ndarray | ConnectingLinearOperator,
     G_full: sp.spmatrix,
@@ -182,7 +143,7 @@ def solve_focusing_source(
     G_Y: sp.spmatrix,
     tspace: FocusingTemporalSpace,
     D: np.ndarray,
-    basis: CubicBSplineBasis,
+    basis: BSplineBasis,
     grid: RecordingGrid,
     b_x: np.ndarray,
     active_1: np.ndarray,

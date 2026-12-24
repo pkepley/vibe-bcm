@@ -13,7 +13,7 @@ import scipy.linalg
 from bcm import (
     BoundaryControlSpace,
     CircularArcCurve,
-    CubicBSplineBasis,
+    BSplineBasis,
     GeometricBoundaryBasis,
     LineSegmentCurve,
     bspline_d1,
@@ -38,7 +38,7 @@ def test_bspline_d1_and_temporal_stiffness_matrix_vs_quadrature() -> None:
         assert eval_cubic_bspline_d1(xi) == pytest.approx(fd, abs=1e-8)
 
     # Check vector evaluation and second derivative consistency
-    basis = CubicBSplineBasis(T=1.2, n_ts=9)
+    basis = BSplineBasis(T=1.2, n_ts=9)
     ts = np.linspace(0.05, 4.0 * basis.dt_s - 0.05, 17)
     d1_vec = bspline_d1(ts, basis.dt_s)
     assert np.allclose(d1_vec, basis.eval_psi0_d1(ts), atol=1e-15)
@@ -155,7 +155,7 @@ def test_boundary_control_space_stiffness_native_and_coarse() -> None:
 
 def test_build_spacetime_sobolev_gram_identities_and_frequency_damping() -> None:
     """Verify Sobolev Gram bilinear form, sparsity preservation, guards, and high-frequency damping."""
-    basis = CubicBSplineBasis(T=1.0, n_ts=8)
+    basis = BSplineBasis(T=1.0, n_ts=8)
     circle = CircularArcCurve(center=(0.0, 0.0), radius=1.0, closed=True)
     gb = GeometricBoundaryBasis(circle, n_panels=12, degree=1)
 

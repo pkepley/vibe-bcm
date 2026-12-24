@@ -28,7 +28,7 @@ from bcm.forward import (
 )
 from bcm.geometries import create_adapted_quarter_annulus_2d
 from bcm.spatial import BoundaryControlSpace, coarsen_boundary_mesh_1d
-from bcm.temporal import CubicBSplineBasis
+from bcm.temporal import BSplineBasis
 from bcm.validation import (
     check_blagoveshchenskii_identity,
     check_connecting_matrix_spectrum,
@@ -48,9 +48,9 @@ def _make_disk_worker(
     h_scale: float = 0.25,
     method: str = "suzuki4",
     coarse_factor: int | None = None,
-) -> tuple[WaveSolverForwardAdapter, BoundaryControlSpace, CubicBSplineBasis]:
+) -> tuple[WaveSolverForwardAdapter, BoundaryControlSpace, BSplineBasis]:
     """Build a serial curved P2 disk WaveSolverForwardAdapter and BoundaryControlSpace."""
-    basis = CubicBSplineBasis(T=T, n_ts=n_ts)
+    basis = BSplineBasis(T=T, n_ts=n_ts)
     grid = basis.recording_grid(substeps_per_spline=substeps_per_spline)
     dt_fem = grid.dt_r / float(substeps_per_record)
 
@@ -138,7 +138,7 @@ def test_mandatory_validation_curved_disk(coarse_factor: int | None) -> None:
 def test_mandatory_validation_quarter_annulus_partial_gamma() -> None:
     """Run all 3 mandatory Section 7 checks on a curved quarter-annulus with partial Gamma."""
     T = 0.8
-    basis = CubicBSplineBasis(T=T, n_ts=9)
+    basis = BSplineBasis(T=T, n_ts=9)
     grid = basis.recording_grid(substeps_per_spline=8)
     dt_fem = grid.dt_r / 2.0
 
@@ -274,7 +274,7 @@ def test_archive_hdf5_and_npz_roundtrip(tmp_path: Path) -> None:
 
 def test_multiprocessing_spawn_matches_serial() -> None:
     """Verify spawn multiprocessing (n_workers=2) reproduces serial recording to machine precision."""
-    basis = CubicBSplineBasis(T=0.6, n_ts=5)
+    basis = BSplineBasis(T=0.6, n_ts=5)
     grid = basis.recording_grid(substeps_per_spline=6)
     factory = WaveSolverWorkerFactory(
         mesh_factory=partial(create_adapted_disk_2d, h_scale=0.32, mesh_order=2),
@@ -296,7 +296,7 @@ def test_multiprocessing_spawn_matches_serial() -> None:
 def test_curved_disk_euclidean_volume_recovery() -> None:
     """End-to-end physics check: recover exact Euclidean volume m(tau) = pi * tau * (2 - tau) on unit disk."""
     T = 1.2
-    basis = CubicBSplineBasis(T=T, n_ts=21)  # dt_s = 0.05
+    basis = BSplineBasis(T=T, n_ts=21)  # dt_s = 0.05
     grid = basis.recording_grid(substeps_per_spline=6)  # dt_r = 0.05 / 6
     adapter, cs, _ = _make_disk_worker(
         T=T,
@@ -445,7 +445,7 @@ def test_alpha_selection_methods_synthetic_and_cg_equivalence() -> None:
 def test_alpha_selection_end_to_end_bc_matrix_free() -> None:
     """Verify principled alpha selection end-to-end on a curved BC problem (dense & matrix-free FFT)."""
     T = 0.8
-    basis = CubicBSplineBasis(T=T, n_ts=9)
+    basis = BSplineBasis(T=T, n_ts=9)
     grid = basis.recording_grid(substeps_per_spline=6)
     adapter, cs, _ = _make_disk_worker(
         T=T, n_ts=9, substeps_per_spline=6, substeps_per_record=1, h_scale=0.28, method="suzuki4"

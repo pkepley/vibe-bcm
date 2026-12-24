@@ -13,7 +13,7 @@ from bcm.connecting import ConnectingLinearOperator
 from bcm.forward import TraceDataset, WaveSolverForwardAdapter
 from bcm.noise import _g_lanczos_extremal_eigs
 from bcm.spatial import BoundaryControlSpace, GeometricAcquisitionSpace
-from bcm.temporal import CubicBSplineBasis, RecordingGrid
+from bcm.temporal import BSplineBasis, RecordingGrid
 
 
 @dataclass(frozen=True)
@@ -119,7 +119,7 @@ def check_discrete_reciprocity(D: np.ndarray, norm_floor: float = 1e-15) -> Reci
 def check_blagoveshchenskii_identity(
     adapter: WaveSolverForwardAdapter,
     control_space: BoundaryControlSpace | GeometricAcquisitionSpace,
-    basis: CubicBSplineBasis,
+    basis: BSplineBasis,
     K_tilde: np.ndarray | ConnectingLinearOperator,
     *,
     grid: RecordingGrid | None = None,
@@ -320,10 +320,10 @@ def check_harmonic_functional_identity(
     grid = dataset.grid
     n_ts = basis.n_ts
     n_xs = space.n_xs
-    if forward_solver.bc_type != getattr(dataset, "bc_type", "neumann"):
+    if forward_solver.bc_type != dataset.bc_type:
         raise ValueError(
             f"bc_type mismatch: forward_solver has {forward_solver.bc_type!r} "
-            f"but dataset has {getattr(dataset, 'bc_type', 'neumann')!r}."
+            f"but dataset has {dataset.bc_type!r}."
         )
     if forward_solver.bc_type == "dirichlet":
         if forward_solver.P_dirichlet is None:
@@ -450,10 +450,10 @@ def check_volume_functional_identity(
 
     if n_trials < 1:
         raise ValueError(f"n_trials must be >= 1, got {n_trials}.")
-    if forward_solver.bc_type != getattr(dataset, "bc_type", "neumann"):
+    if forward_solver.bc_type != dataset.bc_type:
         raise ValueError(
             f"bc_type mismatch: forward_solver has {forward_solver.bc_type!r} "
-            f"but dataset has {getattr(dataset, 'bc_type', 'neumann')!r}."
+            f"but dataset has {dataset.bc_type!r}."
         )
 
     solver = forward_solver.solver

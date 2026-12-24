@@ -12,7 +12,6 @@ from scipy.sparse.linalg import LinearOperator
 
 from bcm.temporal import (
     BSplineBasis,
-    CubicBSplineBasis,
     RecordingGrid,
     build_blagoveshchenskii_kernels,
 )
@@ -37,7 +36,7 @@ class ConnectingMatrixResult:
 
 def assemble_connecting_matrix(
     D: np.ndarray,
-    basis: CubicBSplineBasis,
+    basis: BSplineBasis,
     grid: RecordingGrid,
     quadrature: str = "simpson",
 ) -> ConnectingMatrixResult:
@@ -135,7 +134,7 @@ def assemble_subhorizon_connecting_matrix(
 
 def assemble_collar_connecting_blocks(
     D: np.ndarray,
-    basis: CubicBSplineBasis,
+    basis: BSplineBasis,
     grid: RecordingGrid,
     active_time_indices: np.ndarray,
     quadrature: str = "simpson",
@@ -264,7 +263,7 @@ class ConnectingLinearOperator(LinearOperator):
     def __init__(
         self,
         D: np.ndarray,
-        basis: CubicBSplineBasis,
+        basis: BSplineBasis,
         grid: RecordingGrid,
         quadrature: str = "simpson",
     ) -> None:

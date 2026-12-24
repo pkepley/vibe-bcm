@@ -31,7 +31,7 @@ from bcm.geometries import (
     create_adapted_rectangle_with_active_top_2d,
     make_test3_speed,
 )
-from bcm.temporal import CubicBSplineBasis
+from bcm.temporal import BSplineBasis
 from bcm.travel_time import AnalyticalOracle, FEniCSxEikonalOracle, TravelTimeOracle
 from bcm.validation import check_generalized_spectrum
 from wave_solver.config import SolverConfig, TimeStepperConfig
@@ -45,7 +45,7 @@ class _BCScenario:
     name: str
     T: float
     dt_s: float
-    basis: CubicBSplineBasis
+    basis: BSplineBasis
     control_space: GeometricBoundaryBasis
     K_tilde: np.ndarray
     G: Any
@@ -71,7 +71,7 @@ def _build_scenario(
     c_and_grad: Any,
     substeps_per_spline: int = 4,
 ) -> _BCScenario:
-    basis = CubicBSplineBasis.from_dt_s(T, dt_s)
+    basis = BSplineBasis.from_dt_s(T, dt_s)
     grid = basis.recording_grid(substeps_per_spline=substeps_per_spline)
     dt_fem = grid.dt_r * 0.83  # non-commensurate
     factory = WaveSolverWorkerFactory(

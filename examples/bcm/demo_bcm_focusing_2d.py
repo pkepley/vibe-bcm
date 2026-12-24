@@ -41,7 +41,7 @@ import scipy.linalg
 from bcm import (
     BoundaryControlSpace,
     CircularArcCurve,
-    CubicBSplineBasis,
+    BSplineBasis,
     GaussianLensSpeed,
     GeometricBoundaryBasis,
     TraceDataset,
@@ -432,7 +432,7 @@ def main() -> None:
             flush=True,
         )
         h_scale, h_min, h_max, ctrl_deg = h_scale_cfg, h_min_cfg, h_max_cfg, ctrl_deg_cfg
-        basis_rec = CubicBSplineBasis(T=T_cfg, n_ts=n_ts_cfg)
+        basis_rec = BSplineBasis(T=T_cfg, n_ts=n_ts_cfg)
         grid_rec = basis_rec.recording_grid(substeps_per_spline=substeps_cfg)
         mesh_fac = partial(
             create_adapted_disk_2d,

@@ -41,17 +41,13 @@ __all__ = [
 
 
 def _geometry_dofmap(mesh: dmesh.Mesh) -> np.ndarray:
-    """Return cell-to-geometry-node connectivity across DOLFINx 0.9–0.11+."""
-    if hasattr(mesh.geometry, "dofmaps"):
-        return np.asarray(mesh.geometry.dofmaps[0])
-    return np.asarray(mesh.geometry.dofmap)
+    """Return cell-to-geometry-node connectivity."""
+    return np.asarray(mesh.geometry.dofmaps[0])
 
 
 def _geometry_cmap(mesh: dmesh.Mesh) -> Any:
-    """Return the mesh coordinate element across DOLFINx 0.9–0.11+."""
-    if hasattr(mesh.geometry, "cmaps"):
-        return mesh.geometry.cmaps[0]
-    return mesh.geometry.cmap
+    """Return the mesh coordinate element."""
+    return mesh.geometry.cmaps[0]
 
 
 def _geometry_degree(mesh: dmesh.Mesh) -> int:
@@ -182,29 +178,24 @@ def _push_forward_reference_points_2d(
     n_geom_dofs = geom_dofmap.shape[1]
 
     phi_g: np.ndarray | None = None
-    if hasattr(cmap, "tabulate"):
-        tab = np.asarray(cmap.tabulate(0, ref_pts), dtype=np.float64)
+    try:
+        raw_variant = getattr(cmap, "variant", basix.LagrangeVariant.equispaced)
+        variant = (
+            basix.LagrangeVariant(raw_variant)
+            if isinstance(raw_variant, int)
+            else raw_variant
+        )
+        geom_be = basix.create_element(
+            basix.ElementFamily.P,
+            mesh.basix_cell(),
+            int(cmap.degree),
+            variant,
+        )
+        tab = np.asarray(geom_be.tabulate(0, ref_pts), dtype=np.float64)
         if tab.ndim == 4 and tab.shape[1] == n_ref and tab.shape[2] == n_geom_dofs:
             phi_g = tab[0, :, :, 0]
-    if phi_g is None:
-        try:
-            raw_variant = getattr(cmap, "variant", basix.LagrangeVariant.equispaced)
-            variant = (
-                basix.LagrangeVariant(raw_variant)
-                if isinstance(raw_variant, int)
-                else raw_variant
-            )
-            geom_be = basix.create_element(
-                basix.ElementFamily.P,
-                mesh.basix_cell(),
-                int(cmap.degree),
-                variant,
-            )
-            tab = np.asarray(geom_be.tabulate(0, ref_pts), dtype=np.float64)
-            if tab.ndim == 4 and tab.shape[1] == n_ref and tab.shape[2] == n_geom_dofs:
-                phi_g = tab[0, :, :, 0]
-        except Exception:
-            phi_g = None
+    except Exception:
+        phi_g = None
 
     if phi_g is not None:
         return np.einsum("rk,ckd->crd", phi_g, cell_coords_2d)

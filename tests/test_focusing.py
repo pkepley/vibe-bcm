@@ -24,7 +24,7 @@ from bcm.focusing import (
 from bcm.forward import WaveSolverForwardAdapter, record_response_tensor
 from bcm.noise import inject_trace_noise
 from bcm.spatial import BoundaryControlSpace
-from bcm.temporal import CubicBSplineBasis
+from bcm.temporal import BSplineBasis
 from bcm.validation import check_generalized_spectrum
 from wave_solver.config import SolverConfig, TimeStepperConfig
 from wave_solver.meshing import create_adapted_disk_2d
@@ -34,7 +34,7 @@ from wave_solver.sources import WaveProblem
 
 def _smooth_random_control(
     rng: np.random.Generator,
-    basis: CubicBSplineBasis,
+    basis: BSplineBasis,
     cs: BoundaryControlSpace,
 ) -> np.ndarray:
     """Construct a smooth random space-time control vector in V_h (for tight quadrature checks)."""
@@ -74,7 +74,7 @@ def _make_disk_fixture(
     c: object = 1.0,
     substeps_per_record: int = 2,
 ):
-    basis = CubicBSplineBasis(T=T, n_ts=n_ts)
+    basis = BSplineBasis(T=T, n_ts=n_ts)
     grid = basis.recording_grid(substeps_per_spline=substeps)
     dt_fem = grid.dt_r / float(substeps_per_record)
 
@@ -134,7 +134,7 @@ def focusing_disk_fixture():
 # ---------------------------------------------------------------------------
 def test_focusing_temporal_space_boundary_values_and_stiffness() -> None:
     T = 1.2
-    basis = CubicBSplineBasis(T=T, n_ts=33)
+    basis = BSplineBasis(T=T, n_ts=33)
     grid = basis.recording_grid(substeps_per_spline=8)
     tspace = build_focusing_temporal_space(basis, grid)
 
@@ -159,7 +159,7 @@ def test_focusing_temporal_space_boundary_values_and_stiffness() -> None:
         S_quad += (dpsi * w_q[None, :]) @ dpsi.T
     assert np.allclose(S_dense, S_quad, rtol=1e-13, atol=1e-13)
 
-    # Project g(t) = sin^3(pi * t / T) (vanishes to C^2 at 0, T like CubicBSplineBasis)
+    # Project g(t) = sin^3(pi * t / T) (vanishes to C^2 at 0, T like BSplineBasis)
     # onto Y_h and verify c^T S_t_y c matches int_0^T (g'(t))^2 dt = 9 pi^2 / (16 T)
     gp6, gw6 = np.polynomial.legendre.leggauss(6)
     rhs = np.zeros(basis.n_ts, dtype=np.float64)

@@ -34,7 +34,7 @@ from PIL import Image
 from bcm import (
     BoundaryControlSpace,
     CircularArcCurve,
-    CubicBSplineBasis,
+    BSplineBasis,
     GeometricAcquisitionSpace,
     GeometricBoundaryBasis,
     TraceDataset,
@@ -243,7 +243,7 @@ def main() -> None:
         )
         h_scale = default_h
         control_degree = int(args.control_degree)
-        basis_rec = CubicBSplineBasis(T=args.T, n_ts=args.n_ts)
+        basis_rec = BSplineBasis(T=args.T, n_ts=args.n_ts)
         grid_rec = basis_rec.recording_grid(substeps_per_spline=substeps_cfg)
         r_tags = (1, 2) if (bc_type == "dirichlet" and is_arc) else None
         if is_disc:

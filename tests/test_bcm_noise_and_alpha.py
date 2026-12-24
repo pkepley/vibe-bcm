@@ -28,7 +28,7 @@ from bcm.noise import (
     inject_trace_noise,
 )
 from bcm.spatial import BoundaryControlSpace
-from bcm.temporal import CubicBSplineBasis
+from bcm.temporal import BSplineBasis
 from bcm.validation import (
     check_discrete_reciprocity,
     check_generalized_spectrum,
@@ -214,7 +214,7 @@ def test_operator_floor_generalized_discrepancy_and_warnings() -> None:
 def test_bc_noise_sweep_and_antisymmetric_delta_op_and_nested_masks() -> None:
     """End-to-end Phase 1 check on a small curved disk: antisymmetric delta_op, monotonic alpha, nested SPD."""
     T = 0.8
-    basis = CubicBSplineBasis(T=T, n_ts=9)
+    basis = BSplineBasis(T=T, n_ts=9)
     grid = basis.recording_grid(substeps_per_spline=6)
 
     bundle = create_adapted_disk_2d(h_scale=0.30, mesh_order=2, comm=MPI.COMM_SELF)

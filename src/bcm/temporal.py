@@ -359,10 +359,6 @@ def eval_cubic_bspline_d1(xi: float | np.ndarray) -> float | np.ndarray:
     return out
 
 
-# Backwards-compatible alias for wave-focusing callers
-eval_cubic_bspline_derivative = eval_cubic_bspline_d1
-
-
 def bspline_d1(
     t: float | np.ndarray, dt_s: float, degree: int = 3
 ) -> float | np.ndarray:
@@ -770,10 +766,6 @@ class BSplineBasis:
         )
 
 
-# Backwards-compatible alias: CubicBSplineBasis(T, n_ts) defaults to degree=3 and accepts degree=4, 5, ...
-CubicBSplineBasis = BSplineBasis
-
-
 def quadrature_weights(n_points: int, dt_r: float, rule: str = "simpson") -> np.ndarray:
     """Return 1D composite quadrature weights on ``n_points`` uniform nodes spaced by ``dt_r``."""
     if n_points < 2:
@@ -807,7 +799,7 @@ def quadrature_weights(n_points: int, dt_r: float, rule: str = "simpson") -> np.
 
 
 def build_blagoveshchenskii_kernels(
-    basis: CubicBSplineBasis,
+    basis: BSplineBasis,
     grid: RecordingGrid,
     quadrature: str = "simpson",
 ) -> tuple[np.ndarray, np.ndarray]:

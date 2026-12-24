@@ -35,7 +35,7 @@ from bcm.geometries import (
     make_test3_speed,
 )
 from bcm.noise import estimate_operator_noise_norm, inject_trace_noise
-from bcm.temporal import CubicBSplineBasis
+from bcm.temporal import BSplineBasis
 from bcm.travel_time import AnalyticalOracle, FEniCSxEikonalOracle
 from bcm.validation import check_generalized_spectrum
 from wave_solver.config import SolverConfig, TimeStepperConfig
@@ -47,7 +47,7 @@ def test_ic3_oracle_guard_blocks_bc_estimator() -> None:
     """Passing a ground-truth TravelTimeOracle to a BCVolumeEstimator BDF path must raise ValueError."""
     seg = LineSegmentCurve(start=(-1.0, 0.0), end=(1.0, 0.0))
     gb = GeometricBoundaryBasis.uniform(seg, n_xs=9, degree=1)
-    basis = CubicBSplineBasis(T=0.6, n_ts=5)
+    basis = BSplineBasis(T=0.6, n_ts=5)
     G = build_spacetime_gram(basis.gram_matrix(), gb.G_x)
     b = build_volume_rhs(basis, gb.b_x)
     n = basis.n_ts * gb.n_xs
@@ -95,7 +95,7 @@ def test_oracle_free_bdf_flat_rectangle_discrete_receivers_clean_and_noisy() -> 
     """End-to-end oracle-free BDF on Test 1 using discrete_receivers (noise-free and 1e-3 noise)."""
     T, dt_s = 1.0, 0.0125
     s, h = 0.30, 0.045
-    basis = CubicBSplineBasis.from_dt_s(T, dt_s)
+    basis = BSplineBasis.from_dt_s(T, dt_s)
     grid = basis.recording_grid(substeps_per_spline=4)
     dt_fem = grid.dt_r * 0.83  # non-commensurate
 
@@ -196,7 +196,7 @@ def test_oracle_free_bdf_heterogeneous_disk_independent_reference() -> None:
     """End-to-end oracle-free BDF on heterogeneous curved disk (Test 3) with independent finer eikonal mesh."""
     T, dt_s = 0.75, 0.0125
     s, h = 0.25, 0.045
-    basis = CubicBSplineBasis.from_dt_s(T, dt_s)
+    basis = BSplineBasis.from_dt_s(T, dt_s)
     grid = basis.recording_grid(substeps_per_spline=4)
     dt_fem = grid.dt_r * 0.79  # non-commensurate
 

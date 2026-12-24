@@ -45,7 +45,7 @@ from PIL import Image
 
 from bcm import (
     BoundaryDistanceLookup,
-    CubicBSplineBasis,
+    BSplineBasis,
     DiscreteReceiverGrid2D,
     FEniCSxEikonalOracle,
     GeometricSurfaceBasis,
@@ -136,7 +136,7 @@ def _save_fixed_palette_gif(
 def _propagate_control_slices(
     adapter,
     acq,
-    basis: CubicBSplineBasis,
+    basis: BSplineBasis,
     f_full: np.ndarray,
     E_xz,
     E_yz,
@@ -230,7 +230,7 @@ def main() -> None:
     h_mult = float(args.h_mult) if args.h_mult is not None else float(spec["h_mult"])
     alpha_eff = float(args.alpha) if args.alpha is not None else float(spec["alpha"])
 
-    basis = CubicBSplineBasis.from_dt_s(T=T, dt_s=dt_s)
+    basis = BSplineBasis.from_dt_s(T=T, dt_s=dt_s)
     grid = basis.recording_grid(substeps_per_spline=4)
     dt_fem = grid.dt_r / 2.0
     n_steps_2T = (grid.n_tr - 1) * 2

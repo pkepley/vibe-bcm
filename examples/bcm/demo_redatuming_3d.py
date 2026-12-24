@@ -44,7 +44,7 @@ import numpy as np
 
 from bcm import (
     AffineGaussianSpeed3D,
-    CubicBSplineBasis,
+    BSplineBasis,
     DiscreteReceiverGrid2D,
     GeometricAcquisitionSpace,
     GeometricSurfaceBasis,
@@ -285,7 +285,7 @@ def main() -> None:
     gx = (-tier.gamma_half, tier.gamma_half)
     gy = (-tier.gamma_half, tier.gamma_half)
 
-    basis_T = CubicBSplineBasis.from_dt_s(T=tier.T, dt_s=tier.dt_s, right_unclamped=0)
+    basis_T = BSplineBasis.from_dt_s(T=tier.T, dt_s=tier.dt_s, right_unclamped=0)
     grid_T = basis_T.recording_grid(substeps_per_spline=4)
     dt_fem_full = grid_T.dt_r / 2.0
 

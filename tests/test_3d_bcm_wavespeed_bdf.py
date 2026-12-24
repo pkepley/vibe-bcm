@@ -17,7 +17,7 @@ from bcm import (
     BCVolumeEstimator,
     BoundaryDistanceLookup,
     ConnectingLinearOperator,
-    CubicBSplineBasis,
+    BSplineBasis,
     DiscreteReceiverGrid2D,
     GeometricAcquisitionSpace,
     GeometricSurfaceBasis,
@@ -120,7 +120,7 @@ def test_3d_stage0_identities_and_batched_fft(tmp_path: Path) -> None:
         lenses=((0.0, 0.0, -0.35, 0.30, -0.15),),
     )
     T = 0.50
-    basis = CubicBSplineBasis.from_dt_s(T=T, dt_s=0.05)  # n_ts = 7
+    basis = BSplineBasis.from_dt_s(T=T, dt_s=0.05)  # n_ts = 7
     grid = basis.recording_grid(substeps_per_spline=4)  # dt_r = 0.0125, n_tr = 81
     dt_fem = grid.dt_r / 2.0
 
@@ -242,7 +242,7 @@ def test_3d_stage0_identities_and_batched_fft(tmp_path: Path) -> None:
 def test_3d_oracle_free_bdf_and_wavespeed_recovery() -> None:
     """End-to-end 3D oracle-free BDF reconstruction and 3D Proposition 6 wave speed recovery on a 3D box."""
     T, dt_s = 0.70, 0.035  # 20 intervals, n_ts = 17
-    basis = CubicBSplineBasis.from_dt_s(T=T, dt_s=dt_s)
+    basis = BSplineBasis.from_dt_s(T=T, dt_s=dt_s)
     grid = basis.recording_grid(substeps_per_spline=4)  # dt_r = 0.00875, n_tr = 161
     dt_fem = grid.dt_r / 2.0
 
@@ -418,7 +418,7 @@ def test_3d_redatuming_collar_and_step1() -> None:
     assert d_check == pytest.approx(math.log(1.30), rel=1e-12)
 
     T, dt_s = 0.70, 0.07
-    basis = CubicBSplineBasis.from_dt_s(T=T, dt_s=dt_s)
+    basis = BSplineBasis.from_dt_s(T=T, dt_s=dt_s)
     patch = PlanarRectPatch(x_bounds=gx, y_bounds=gy, z=0.0)
     gb = GeometricSurfaceBasis.uniform(patch, n_u=4, n_v=4, degree=1)
 
@@ -537,7 +537,7 @@ def test_3d_redatuming_step1_and_step2_end_to_end() -> None:
     N_half = N_T // 2  # 10
     gx, gy = (-1.4, 1.4), (-1.4, 1.4)
 
-    basis_T = CubicBSplineBasis.from_dt_s(T=T, dt_s=dt_s, right_unclamped=0)
+    basis_T = BSplineBasis.from_dt_s(T=T, dt_s=dt_s, right_unclamped=0)
     grid_T = basis_T.recording_grid(substeps_per_spline=4)
     dt_fem_full = grid_T.dt_r / 2.0
 

@@ -7,7 +7,7 @@ import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 
 from bcm.focusing.spaces import FocusingTemporalSpace, build_focusing_temporal_space
-from bcm.temporal import CubicBSplineBasis, RecordingGrid, quadrature_weights
+from bcm.temporal import BSplineBasis, RecordingGrid, quadrature_weights
 
 
 def _validate_D(D: np.ndarray, grid: RecordingGrid) -> np.ndarray:
@@ -21,7 +21,7 @@ def _validate_D(D: np.ndarray, grid: RecordingGrid) -> np.ndarray:
 
 def assemble_energy_matrix(
     D: np.ndarray,
-    basis: CubicBSplineBasis,
+    basis: BSplineBasis,
     grid: RecordingGrid,
     *,
     tspace: FocusingTemporalSpace | None = None,
@@ -62,7 +62,7 @@ def assemble_energy_matrix(
 
 def assemble_cross_connecting_matrix(
     D: np.ndarray,
-    basis: CubicBSplineBasis,
+    basis: BSplineBasis,
     grid: RecordingGrid,
     *,
     tspace: FocusingTemporalSpace | None = None,
@@ -145,7 +145,7 @@ def synthesize_galerkin_trace(
 def apply_cross_connecting_rhs(
     D: np.ndarray,
     psi_alpha: np.ndarray,
-    basis: CubicBSplineBasis,
+    basis: BSplineBasis,
     grid: RecordingGrid,
     *,
     tspace: FocusingTemporalSpace | None = None,
