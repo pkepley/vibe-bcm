@@ -19,7 +19,7 @@ import ufl
 from ufl.algorithms import expand_derivatives
 
 from wave_solver.config import SolutionHistory, SolverConfig, TimeStepperConfig
-from wave_solver.meshing import estimate_critical_dt
+from wave_solver.meshing import OBSTACLE_TAG, estimate_critical_dt
 from wave_solver.sources import (
     WaveProblem,
     build_speed_ufl,
@@ -473,27 +473,47 @@ class WaveSolver:
             tdim = mesh.topology.dim
             fdim = tdim - 1
             mesh.topology.create_connectivity(fdim, tdim)
+            obs_facets = (
+                self.problem.facet_tags.find(OBSTACLE_TAG)
+                if self.problem.facet_tags is not None
+                else np.empty(0, dtype=np.int32)
+            )
+            dir_tags: tuple[int, ...] | None = None
             if self.problem.dirichlet_tags is not None:
                 if self.problem.facet_tags is None:
                     raise ValueError(
                         "problem.facet_tags must be provided when dirichlet_tags is specified."
                     )
-                tags = (
+                dir_tags = (
                     (int(self.problem.dirichlet_tags),)
                     if isinstance(self.problem.dirichlet_tags, (int, np.integer))
                     else tuple(int(t) for t in self.problem.dirichlet_tags)
                 )
-                if not tags:
+                if not dir_tags:
                     raise ValueError("dirichlet_tags must be non-empty when specified.")
-                parts = [self.problem.facet_tags.find(tag) for tag in tags]
+                parts = [self.problem.facet_tags.find(tag) for tag in dir_tags]
                 dir_facets = np.unique(np.concatenate(parts)).astype(np.int32)
                 if dir_facets.size == 0:
-                    raise ValueError(f"dirichlet_tags={tags} matched zero facets.")
+                    raise ValueError(f"dirichlet_tags={dir_tags} matched zero facets.")
             else:
+                if obs_facets.size > 0:
+                    raise ValueError(
+                        f"Perforated mesh contains OBSTACLE_TAG={OBSTACLE_TAG} facets (sound-hard "
+                        "obstacle boundary), but problem.dirichlet_tags is None. Pass explicit "
+                        "outer-boundary dirichlet_tags so OBSTACLE_TAG facets are never silently "
+                        "clamped."
+                    )
                 dir_facets = dmesh.exterior_facet_indices(mesh.topology)
             B_dofs = np.sort(
                 fem.locate_dofs_topological(self.V, fdim, dir_facets)
             ).astype(np.int32)
+            if dir_tags is not None and obs_facets.size > 0 and OBSTACLE_TAG not in dir_tags:
+                obs_dofs = fem.locate_dofs_topological(self.V, fdim, obs_facets)
+                if np.intersect1d(B_dofs, obs_dofs).size > 0:
+                    raise ValueError(
+                        f"OBSTACLE_TAG={OBSTACLE_TAG} DOFs were inadvertently included in "
+                        f"Dirichlet boundary set B_dofs for dirichlet_tags={dir_tags}."
+                    )
             n_owned = int(self.V.dofmap.index_map.size_local * self.V.dofmap.index_map_bs)
             I_dofs = np.setdiff1d(np.arange(n_owned, dtype=np.int32), B_dofs)
             self._dirichlet_bc = fem.dirichletbc(PETSc.ScalarType(0.0), B_dofs, self.V)

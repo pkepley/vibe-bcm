@@ -152,16 +152,13 @@ def test_unit_perforated_meshes_and_dirichlet_guard() -> None:
         assert np.intersect1d(blk.boundary_dofs, obs_dofs).size == 0
         assert np.all(np.isin(obs_dofs, blk.interior_dofs))
 
-    # Unguarded (dirichlet_tags=None) WOULD clamp obstacle DOFs — demonstrating necessity of the guard
+    # Unguarded (dirichlet_tags=None) must raise ValueError to prevent silent clamping of dSigma
     prob_unguarded = WaveProblem(
         mesh=mb_d.mesh, c=1.0, facet_tags=mb_d.facet_tags, bc_type="dirichlet"
     )
     with WaveSolver(prob_unguarded, tc, sc) as sol_un:
-        sol_un.assemble()
-        blk_un = sol_un.dirichlet_blocks
-        assert blk_un is not None
-        obs_dofs = fem.locate_dofs_topological(sol_un.V, 1, mb_d.facet_tags.find(OBSTACLE_TAG))
-        assert np.all(np.isin(obs_dofs, blk_un.boundary_dofs))
+        with pytest.raises(ValueError, match="OBSTACLE_TAG"):
+            sol_un.assemble()
 
 
 def test_unit_radius_extraction_snr_and_hull_metrics() -> None:
