@@ -271,6 +271,18 @@ def check_generalized_spectrum(
         smallest = ritz[:k_eff].copy()
         largest = ritz[-k_eff:][::-1].copy()
         exact_dense = False
+        # Unshifted Lanczos on high-condition-number matrices (e.g. quintic right-unclamped
+        # D-to-N with lambda_max / |lambda_min| ~ 1e7) can miss tiny negative modes localized
+        # near t = T. By Cauchy interlacing, lambda_min(K_tail, G_tail) >= lambda_min(K, G),
+        # so an exact dense check on the trailing temporal block is a rigorous, cheap safeguard.
+        if is_dense:
+            m_tail = min(600, n_act)
+            tail = slice(n_act - m_tail, n_act)
+            K_tail = 0.5 * (K_tau[tail, tail] + K_tau[tail, tail].T)
+            G_tail = G_tau[tail, tail].toarray()
+            eigs_tail = scipy.linalg.eigh(K_tail, G_tail, eigvals_only=True)
+            if float(eigs_tail[0]) < float(smallest[0]):
+                smallest = np.sort(np.concatenate([smallest, eigs_tail[:k_eff]]))[:k_eff]
 
     lmin = float(smallest[0])
     lmax = float(largest[0])

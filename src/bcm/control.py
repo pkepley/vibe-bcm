@@ -620,7 +620,10 @@ class BCVolumeEstimator:
         S = Add - Z.T @ Z
         S = 0.5 * (S + S.T)
         b_tilde = self.b[delta] - A1d.T @ f1
-        Ls = scipy.linalg.cho_factor(S, lower=True, overwrite_a=True, check_finite=False)
+        try:
+            Ls = scipy.linalg.cho_factor(S, lower=True, overwrite_a=True, check_finite=False)
+        except scipy.linalg.LinAlgError:
+            return None
         f_d = scipy.linalg.cho_solve(Ls, b_tilde, check_finite=False)
         self.n_slab_schur_solves += 1
         return float(vol1 + np.dot(b_tilde, f_d))
