@@ -309,8 +309,8 @@ def main() -> None:
         "--spline-degree",
         type=int,
         choices=(3, 4, 5),
-        default=3,
-        help="Temporal cardinal B-spline degree p (3=cubic default, 4=quartic, 5=quintic).",
+        default=None,
+        help="Temporal cardinal B-spline degree p (default: 5 for D-to-N, 3 for N-to-D).",
     )
     parser.add_argument(
         "--right-unclamped",
@@ -342,7 +342,11 @@ def main() -> None:
 
     t_start = time.perf_counter()
     bc_type: str = args.bc_type
-    p_deg: int = int(args.spline_degree)
+    p_deg: int = (
+        int(args.spline_degree)
+        if args.spline_degree is not None
+        else (5 if bc_type == "dirichlet" else 3)
+    )
     flux_mode: str = str(args.flux_mode) if bc_type == "dirichlet" else "variational"
     bc_suffix = "_dton" if bc_type == "dirichlet" else ""
     deg_suffix = f"_p{p_deg}" if p_deg != 3 else ""
@@ -498,7 +502,7 @@ def main() -> None:
         )
         ad_chk, sp_chk = fac()
         try:
-            funcs_chk = build_harmonic_functionals(sp_chk, ds, quadrature="simpson", prefer_path="auto")
+            funcs_chk = build_harmonic_functionals(sp_chk, ds, quadrature="auto", prefer_path="auto")
             rep0 = check_harmonic_functional_identity(ad_chk, sp_chk, ds, funcs_chk, rng=0, n_trials=3)
             print(
                 f"[Stage 0 Check] max_rel_error={rep0.max_rel_error:.3e} "
@@ -523,7 +527,7 @@ def main() -> None:
         print(f"[Noise] Injected rel={args.noise_rel:.2e} (sigma_D={noise_res.sigma_abs:.3e})", flush=True)
 
     rec_rep = check_discrete_reciprocity(ds.D)
-    conn = assemble_connecting_matrix(ds.D, ds.basis, ds.grid, quadrature="simpson")
+    conn = assemble_connecting_matrix(ds.D, ds.basis, ds.grid, quadrature="auto")
     beta_t_eff = 0.0
     beta_x_eff = 0.0
     if args.reg_norm == "h1":
@@ -568,7 +572,7 @@ def main() -> None:
         flush=True,
     )
 
-    funcs = build_harmonic_functionals(space, ds, quadrature="simpson", prefer_path="auto")
+    funcs = build_harmonic_functionals(space, ds, quadrature="auto", prefer_path="auto")
 
     # Independent finer eikonal oracle on [-3.5, 3.5] x [-1.2, 0.0] for exact geodesic reference
     ref_bundle = create_adapted_rectangle_with_active_top_2d(
