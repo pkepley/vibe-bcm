@@ -72,7 +72,7 @@ def _load_or_record(
         ds = TraceDataset.load(cache_path)
         cb_ok = (ds.control_basis is not None) if factory.acquisition_mode == "discrete_receivers" else True
         nxs_ok = (expected_n_xs is None) or (ds.n_xs == expected_n_xs)
-        if cb_ok and nxs_ok and ds.n_ts == basis.n_ts and ds.n_tr == grid.n_tr:
+        if cb_ok and nxs_ok and ds.n_ts == basis.n_ts and ds.n_tr == grid.n_tr and ds.spline_degree == basis.degree:
             print(f"  Loaded cached traces from {cache_path}")
             if ds.control_basis is not None:
                 return ds, ds.control_basis
@@ -165,12 +165,19 @@ def _run_test_scenario(
     noise_level_rel: float = 0.0,
     noise_seed: int = 0,
     bc_type: str = "neumann",
+    spline_degree: int | None = None,
     right_unclamped: int = 0,
     reg_norm: str = "l2",
 ) -> dict[str, Any]:
     alphas = (1e-4, 1e-3, 1e-2) if bc_type == "dirichlet" else (1e-5, 1e-4, 1e-3)
     alpha_mid = alphas[1]
-    bc_suffix = "_dton" if bc_type == "dirichlet" else ""
+    p_deg: int = (
+        int(spline_degree)
+        if spline_degree is not None
+        else (5 if bc_type == "dirichlet" else 3)
+    )
+    deg_suffix = f"_p{p_deg}" if p_deg != 3 else ""
+    bc_suffix = ("_dton" if bc_type == "dirichlet" else "") + deg_suffix
     extra_sfx = (f"_u{right_unclamped}" if right_unclamped > 0 else "") + (
         "_h1" if reg_norm == "h1" else ""
     )
@@ -296,7 +303,7 @@ def _run_test_scenario(
     print("=" * 72)
 
     try:
-        basis = BSplineBasis.from_dt_s(T, dt_s)
+        basis = BSplineBasis.from_dt_s(T, dt_s, degree=p_deg)
         sub_sp = 10 if bc_type == "dirichlet" else (4 if acquisition_mode == "discrete_receivers" else 2)
         grid = basis.recording_grid(substeps_per_spline=sub_sp)
         r_tags = (1, 2) if bc_type == "dirichlet" else None
@@ -344,7 +351,7 @@ def _run_test_scenario(
         D_use = ds_use.D
         U_use = ds_use.U_rec
         recip = check_discrete_reciprocity(D_use)
-        conn = assemble_connecting_matrix(D_use, basis, grid, quadrature="simpson")
+        conn = assemble_connecting_matrix(D_use, basis, grid, quadrature="auto")
         if reg_norm == "h1":
             h_x_c = float(cs.h_panel) if hasattr(cs, "h_panel") else float(
                 np.median(np.sort(np.linalg.norm(cs.dof_coords[:, None, :2] - cs.dof_coords[None, :, :2], axis=2), axis=1)[:, 1])
@@ -355,7 +362,7 @@ def _run_test_scenario(
             )
         else:
             G = build_spacetime_gram(basis.gram_matrix(), cs.G_x)
-        b = build_volume_rhs_from_dataset(ds_use, quadrature="simpson")
+        b = build_volume_rhs_from_dataset(ds_use, quadrature="auto")
         spec_full = check_generalized_spectrum(conn.K_tilde, G)
         est_op = estimate_operator_noise_norm(
             basis, grid, G, method="from_antisymmetric", D=D_use, n_draws=3, seed=5
@@ -588,6 +595,13 @@ def main() -> None:
         help="Boundary data type: 'neumann' (N-to-D, default) or 'dirichlet' (D-to-N)",
     )
     parser.add_argument(
+        "--spline-degree",
+        type=int,
+        choices=(3, 4, 5),
+        default=None,
+        help="Temporal cardinal B-spline degree p (default: 5 for D-to-N, 3 for N-to-D).",
+    )
+    parser.add_argument(
         "--acquisition-mode",
         choices=("discrete_receivers", "exact_galerkin"),
         default="discrete_receivers",
@@ -631,12 +645,19 @@ def main() -> None:
             noise_level_rel=args.noise_level_rel,
             noise_seed=args.noise_seed,
             bc_type=args.bc_type,
+            spline_degree=args.spline_degree,
             right_unclamped=args.right_unclamped,
             reg_norm=args.reg_norm,
         )
         for tid in args.tests
     ]
-    extra_sfx_top = (f"_u{args.right_unclamped}" if args.right_unclamped > 0 else "") + (
+    p_deg_top = (
+        int(args.spline_degree)
+        if args.spline_degree is not None
+        else (5 if args.bc_type == "dirichlet" else 3)
+    )
+    deg_sfx_top = f"_p{p_deg_top}" if p_deg_top != 3 else ""
+    extra_sfx_top = deg_sfx_top + (f"_u{args.right_unclamped}" if args.right_unclamped > 0 else "") + (
         "_h1" if args.reg_norm == "h1" else ""
     )
     _plot_overlap_diagnostics(

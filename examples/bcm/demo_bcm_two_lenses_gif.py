@@ -415,7 +415,14 @@ def main() -> None:
         help="Resolution preset: 'baseline' (h_scale=0.055, N=6,018) or 'tier3' (h_scale=0.04, N=11,097)",
     )
     parser.add_argument("--T", type=float, default=1.05, help="Control time horizon T")
-    parser.add_argument("--n-ts", type=int, default=None, help="Number of temporal cubic B-splines")
+    parser.add_argument("--n-ts", type=int, default=None, help="Number of temporal B-splines")
+    parser.add_argument(
+        "--spline-degree",
+        type=int,
+        choices=(3, 4, 5),
+        default=None,
+        help="Temporal cardinal B-spline degree p (default: 5 for D-to-N, 3 for N-to-D).",
+    )
     parser.add_argument("--substeps", type=int, default=None, help="Recording substeps per dt_s")
     parser.add_argument("--h-scale", type=float, default=None, help="Variable-c mesh h_scale")
     parser.add_argument("--h-min", type=float, default=None, help="Variable-c mesh minimum element size")
@@ -497,7 +504,13 @@ def main() -> None:
     args = parser.parse_args()
 
     bc_type: str = args.bc_type
-    bc_suffix = "_dton" if bc_type == "dirichlet" else ""
+    p_deg: int = (
+        int(args.spline_degree)
+        if args.spline_degree is not None
+        else (5 if bc_type == "dirichlet" else 3)
+    )
+    deg_suffix = f"_p{p_deg}" if p_deg != 3 else ""
+    bc_suffix = ("_dton" if bc_type == "dirichlet" else "") + deg_suffix
     preset = TIER_PRESETS[args.tier]
     n_ts = int(args.n_ts) if args.n_ts is not None else int(preset["n_ts"])  # type: ignore[arg-type]
     substeps = (
@@ -563,7 +576,7 @@ def main() -> None:
     c_func = TWO_LENS_SPEED
 
     if args.mesh_only:
-        basis_tmp = BSplineBasis(T=args.T, n_ts=n_ts)
+        basis_tmp = BSplineBasis(T=args.T, n_ts=n_ts, degree=p_deg)
         grid_tmp = basis_tmp.recording_grid(substeps_per_spline=substeps)
         bundle_m = create_adapted_disk_with_arc_2d(
             c_func=c_func,
@@ -609,7 +622,7 @@ def main() -> None:
         h_min = h_min_cfg
         h_max = h_max_cfg
         control_degree = control_degree_cfg
-        basis_rec = BSplineBasis(T=args.T, n_ts=n_ts)
+        basis_rec = BSplineBasis(T=args.T, n_ts=n_ts, degree=p_deg)
         grid_rec = basis_rec.recording_grid(substeps_per_spline=substeps)
         r_tags = (1, 2) if bc_type == "dirichlet" else None
         if is_disc:
@@ -725,7 +738,7 @@ def main() -> None:
         )
         assert inv_basis.n_xs == ds.n_xs, f"Mesh DOF mismatch ({inv_basis.n_xs} vs {ds.n_xs})."
 
-    conn = assemble_connecting_matrix(D_use, basis, grid, quadrature="simpson")
+    conn = assemble_connecting_matrix(D_use, basis, grid, quadrature="auto")
     if args.reg_norm == "h1":
         if hasattr(inv_basis, "h_panel"):
             h_x_ctrl = float(inv_basis.h_panel)
@@ -745,7 +758,7 @@ def main() -> None:
         )
     else:
         G = build_spacetime_gram(basis.gram_matrix(), inv_basis.G_x)
-    b = build_volume_rhs_from_dataset(ds_use, quadrature="simpson")
+    b = build_volume_rhs_from_dataset(ds_use, quadrature="auto")
     spec_g = check_generalized_spectrum(conn.K_tilde, G)
     est_op = estimate_operator_noise_norm(
         basis, grid, G, method="from_antisymmetric", D=D_use, n_draws=3, seed=5

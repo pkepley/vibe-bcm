@@ -174,6 +174,9 @@ def run_benchmark1(out_dir: Path, n_workers: int, use_cache: bool) -> None:
     basis = BSplineBasis.from_dt_s(T=T, dt_s=0.025, degree=3, right_unclamped=2)
     grid = basis.recording_grid(substeps_per_spline=6)
     tc = TimeStepperConfig.suzuki4(dt=grid.dt_r, t_end=2.0 * T, n_steps=grid.n_tr - 1)
+    basis_d2n = BSplineBasis.from_dt_s(T=T, dt_s=0.025, degree=5, right_unclamped=3)
+    grid_d2n = basis_d2n.recording_grid(substeps_per_spline=10)
+    tc_d2n = TimeStepperConfig.suzuki4(dt=grid_d2n.dt_r, t_end=2.0 * T, n_steps=grid_d2n.n_tr - 1)
     sc = SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0)
 
     gamma_curve = LineSegmentCurve(start=(0.0, 0.0), end=(1.0, 0.0), outward_normal_vec=(0.0, -1.0))
@@ -203,7 +206,7 @@ def run_benchmark1(out_dir: Path, n_workers: int, use_cache: bool) -> None:
     ds_sq = _load_or_record(out_dir / "obs_b1_sq_n2d.h5", basis, grid, WaveSolverWorkerFactory(mesh_factory=mesh_sq, **common_n2d), n_workers, {"benchmark": "1b_sq"}, use_cache=use_cache)
 
     common_d2n = dict(
-        time_config=tc,
+        time_config=tc_d2n,
         solver_config=sc,
         c=1.0,
         gamma_tags=1,
@@ -217,8 +220,8 @@ def run_benchmark1(out_dir: Path, n_workers: int, use_cache: bool) -> None:
         receiver_aperture_tags=(1, 2, 3, 4),
         enforce_h01=True,
     )
-    ds_bg_d2n = _load_or_record(out_dir / "obs_b1_bg_d2n.h5", basis, grid, WaveSolverWorkerFactory(mesh_factory=mesh_bg, **common_d2n), n_workers, {"benchmark": "1_bg_d2n"}, use_cache=use_cache)
-    ds_disk_d2n = _load_or_record(out_dir / "obs_b1_disk_d2n.h5", basis, grid, WaveSolverWorkerFactory(mesh_factory=mesh_disk, **common_d2n), n_workers, {"benchmark": "1a_disk_d2n"}, use_cache=use_cache)
+    ds_bg_d2n = _load_or_record(out_dir / "obs_b1_bg_d2n_p5.h5", basis_d2n, grid_d2n, WaveSolverWorkerFactory(mesh_factory=mesh_bg, **common_d2n), n_workers, {"benchmark": "1_bg_d2n"}, use_cache=use_cache)
+    ds_disk_d2n = _load_or_record(out_dir / "obs_b1_disk_d2n_p5.h5", basis_d2n, grid_d2n, WaveSolverWorkerFactory(mesh_factory=mesh_disk, **common_d2n), n_workers, {"benchmark": "1a_disk_d2n"}, use_cache=use_cache)
 
     # Slab calibration across noiseless / 14 dB / 7 dB
     r_slab = np.linspace(0.1, 0.5, 17)
@@ -313,9 +316,12 @@ def run_benchmark1(out_dir: Path, n_workers: int, use_cache: bool) -> None:
 def run_benchmark2(out_dir: Path, n_workers: int, use_cache: bool) -> None:
     print("\n=== Benchmark 2: Curved Disk (c=1, T=1.0, full vs partial arc, N-to-D & D-to-N) ===")
     T = 1.0
-    basis = BSplineBasis.from_dt_s(T=T, dt_s=0.025, degree=3, right_unclamped=2)
-    grid = basis.recording_grid(substeps_per_spline=6)
-    tc = TimeStepperConfig.suzuki4(dt=grid.dt_r, t_end=2.0 * T, n_steps=grid.n_tr - 1)
+    basis_n2d = BSplineBasis.from_dt_s(T=T, dt_s=0.025, degree=3, right_unclamped=2)
+    grid_n2d = basis_n2d.recording_grid(substeps_per_spline=6)
+    tc_n2d = TimeStepperConfig.suzuki4(dt=grid_n2d.dt_r, t_end=2.0 * T, n_steps=grid_n2d.n_tr - 1)
+    basis_d2n = BSplineBasis.from_dt_s(T=T, dt_s=0.025, degree=5, right_unclamped=3)
+    grid_d2n = basis_d2n.recording_grid(substeps_per_spline=10)
+    tc_d2n = TimeStepperConfig.suzuki4(dt=grid_d2n.dt_r, t_end=2.0 * T, n_steps=grid_d2n.n_tr - 1)
     sc = SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0)
 
     obs = DiskObstacle(center=(0.2, 0.25), radius=0.25)
@@ -351,9 +357,13 @@ def run_benchmark2(out_dir: Path, n_workers: int, use_cache: bool) -> None:
         )
     ):
         for col, bc_type in enumerate(("neumann", "dirichlet")):
+            basis_bc = basis_d2n if bc_type == "dirichlet" else basis_n2d
+            grid_bc = grid_d2n if bc_type == "dirichlet" else grid_n2d
+            tc_bc = tc_d2n if bc_type == "dirichlet" else tc_n2d
+            deg_sfx = "_p5" if bc_type == "dirichlet" else ""
             gb_use = gb_base.with_zero_endpoints() if (ap_name == "part" and bc_type == "dirichlet") else gb_base
             kw = dict(
-                time_config=tc,
+                time_config=tc_bc,
                 solver_config=sc,
                 c=1.0,
                 gamma_tags=1,
@@ -367,8 +377,8 @@ def run_benchmark2(out_dir: Path, n_workers: int, use_cache: bool) -> None:
                 receiver_aperture_tags=r_tags if bc_type == "dirichlet" else None,
                 enforce_h01=True,
             )
-            ds_bg = _load_or_record(out_dir / f"obs_b2_{ap_name}_bg_{bc_type}.h5", basis, grid, WaveSolverWorkerFactory(mesh_factory=m_bg, **kw), n_workers, {"benchmark": f"2_{ap_name}"}, use_cache=use_cache)
-            ds_o = _load_or_record(out_dir / f"obs_b2_{ap_name}_obs_{bc_type}.h5", basis, grid, WaveSolverWorkerFactory(mesh_factory=m_o, **kw), n_workers, {"benchmark": f"2_{ap_name}"}, use_cache=use_cache)
+            ds_bg = _load_or_record(out_dir / f"obs_b2_{ap_name}_bg_{bc_type}{deg_sfx}.h5", basis_bc, grid_bc, WaveSolverWorkerFactory(mesh_factory=m_bg, **kw), n_workers, {"benchmark": f"2_{ap_name}"}, use_cache=use_cache)
+            ds_o = _load_or_record(out_dir / f"obs_b2_{ap_name}_obs_{bc_type}{deg_sfx}.h5", basis_bc, grid_bc, WaveSolverWorkerFactory(mesh_factory=m_o, **kw), n_workers, {"benchmark": f"2_{ap_name}"}, use_cache=use_cache)
             est = CalibratedVolumeEstimator(
                 ds_o,
                 ds_bg,
@@ -411,9 +421,12 @@ def run_benchmark3(out_dir: Path, n_workers: int, use_cache: bool) -> None:
     print("\n=== Benchmark 3: Heterogeneous Two-Lens Disk (divergence vs non-divergence) ===")
     c_fn = make_two_lens_speed()
     T = 0.9
-    basis = BSplineBasis.from_dt_s(T=T, dt_s=0.025, degree=3, right_unclamped=2)
-    grid = basis.recording_grid(substeps_per_spline=6)
-    tc = TimeStepperConfig.suzuki4(dt=grid.dt_r, t_end=2.0 * T, n_steps=grid.n_tr - 1)
+    basis_n2d = BSplineBasis.from_dt_s(T=T, dt_s=0.025, degree=3, right_unclamped=2)
+    grid_n2d = basis_n2d.recording_grid(substeps_per_spline=6)
+    tc_n2d = TimeStepperConfig.suzuki4(dt=grid_n2d.dt_r, t_end=2.0 * T, n_steps=grid_n2d.n_tr - 1)
+    basis_d2n = BSplineBasis.from_dt_s(T=T, dt_s=0.025, degree=5, right_unclamped=3)
+    grid_d2n = basis_d2n.recording_grid(substeps_per_spline=10)
+    tc_d2n = TimeStepperConfig.suzuki4(dt=grid_d2n.dt_r, t_end=2.0 * T, n_steps=grid_d2n.n_tr - 1)
     sc = SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0)
 
     obs = DiskObstacle(center=(-0.25, 0.1), radius=0.2)
@@ -442,8 +455,12 @@ def run_benchmark3(out_dir: Path, n_workers: int, use_cache: bool) -> None:
         vols: dict[str, np.ndarray] = {}
         for pde_form in ("divergence", "non_divergence"):
             for bc_type in ("neumann", "dirichlet"):
+                basis_bc = basis_d2n if bc_type == "dirichlet" else basis_n2d
+                grid_bc = grid_d2n if bc_type == "dirichlet" else grid_n2d
+                tc_bc = tc_d2n if bc_type == "dirichlet" else tc_n2d
+                deg_sfx = "_p5" if bc_type == "dirichlet" else ""
                 kw = dict(
-                    time_config=tc,
+                    time_config=tc_bc,
                     solver_config=sc,
                     c=c_fn,
                     gamma_tags=1,
@@ -455,8 +472,8 @@ def run_benchmark3(out_dir: Path, n_workers: int, use_cache: bool) -> None:
                     bc_type=bc_type,
                     dirichlet_tags=(1,) if bc_type == "dirichlet" else None,
                 )
-                ds_bg = _load_or_record(out_dir / f"obs_b3_bg_{pde_form}_{bc_type}.h5", basis, grid, WaveSolverWorkerFactory(mesh_factory=m_bg, **kw), n_workers, {"benchmark": "3"}, use_cache=use_cache)
-                ds_o = _load_or_record(out_dir / f"obs_b3_obs_{pde_form}_{bc_type}.h5", basis, grid, WaveSolverWorkerFactory(mesh_factory=m_o, **kw), n_workers, {"benchmark": "3"}, use_cache=use_cache)
+                ds_bg = _load_or_record(out_dir / f"obs_b3_bg_{pde_form}_{bc_type}{deg_sfx}.h5", basis_bc, grid_bc, WaveSolverWorkerFactory(mesh_factory=m_bg, **kw), n_workers, {"benchmark": "3"}, use_cache=use_cache)
+                ds_o = _load_or_record(out_dir / f"obs_b3_obs_{pde_form}_{bc_type}{deg_sfx}.h5", basis_bc, grid_bc, WaveSolverWorkerFactory(mesh_factory=m_o, **kw), n_workers, {"benchmark": "3"}, use_cache=use_cache)
                 est = CalibratedVolumeEstimator(
                     ds_o,
                     ds_bg,

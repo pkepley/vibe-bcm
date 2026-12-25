@@ -68,8 +68,9 @@ def _build_disk_components(
     method: str,
     coarse_factor: int | None = None,
     bc_type: str = "neumann",
+    spline_degree: int = 3,
 ) -> tuple[WaveSolverForwardAdapter, BoundaryControlSpace, BSplineBasis]:
-    basis = BSplineBasis(T=T, n_ts=n_ts)
+    basis = BSplineBasis(T=T, n_ts=n_ts, degree=spline_degree)
     grid = basis.recording_grid(substeps_per_spline=substeps_per_spline)
     dt_fem = grid.dt_r / float(substeps_per_record)
 
@@ -129,6 +130,13 @@ def main() -> None:
         help="Boundary data type: 'neumann' (N-to-D, default) or 'dirichlet' (D-to-N)",
     )
     parser.add_argument(
+        "--spline-degree",
+        type=int,
+        choices=(3, 4, 5),
+        default=None,
+        help="Temporal cardinal B-spline degree p (default: 5 for D-to-N, 3 for N-to-D).",
+    )
+    parser.add_argument(
         "--right-unclamped",
         type=int,
         default=0,
@@ -151,14 +159,20 @@ def main() -> None:
     out_dir: Path = args.output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     bc_type: str = args.bc_type
-    bc_suffix = "_dton" if bc_type == "dirichlet" else ""
+    p_deg: int = (
+        int(args.spline_degree)
+        if args.spline_degree is not None
+        else (5 if bc_type == "dirichlet" else 3)
+    )
+    deg_suffix = f"_p{p_deg}" if p_deg != 3 else ""
+    bc_suffix = ("_dton" if bc_type == "dirichlet" else "") + deg_suffix
     extra_sfx = (f"_u{args.right_unclamped}" if args.right_unclamped > 0 else "") + (
         "_h1" if args.reg_norm == "h1" else ""
     )
 
     T = 1.2
     substeps_per_spline = 10 if bc_type == "dirichlet" else 8
-    basis = BSplineBasis(T=T, n_ts=args.n_ts)
+    basis = BSplineBasis(T=T, n_ts=args.n_ts, degree=p_deg)
     grid = basis.recording_grid(substeps_per_spline=substeps_per_spline)
     tau_grid = np.linspace(0.25, 1.15, 19)
     exact_vols = np.array([math.pi * t * (2.0 - t) if t < 1.0 else math.pi for t in tau_grid])
@@ -192,9 +206,9 @@ def main() -> None:
         for noise_lvl in (0.0, 1e-3, 1e-2):
             ds_n, _ = inject_dataset_noise(ds_disc, noise_lvl, seed=0)
             D_use = ds_n.D
-            b_disc = build_volume_rhs_from_dataset(ds_n, quadrature="simpson")
+            b_disc = build_volume_rhs_from_dataset(ds_n, quadrature="auto")
             rec_n = check_discrete_reciprocity(D_use)
-            conn_n = assemble_connecting_matrix(D_use, basis_d, grid_d, quadrature="simpson")
+            conn_n = assemble_connecting_matrix(D_use, basis_d, grid_d, quadrature="auto")
             spec_g = check_generalized_spectrum(conn_n.K_tilde, G_disc)
             est_op = estimate_operator_noise_norm(
                 basis_d, grid_d, G_disc, method="from_antisymmetric", D=D_use, n_draws=3, seed=5
@@ -269,12 +283,12 @@ def main() -> None:
     assert np.array_equal(ds_loaded.D, ds_disk.D)
 
     recip_disk = check_discrete_reciprocity(ds_loaded.D)
-    conn_disk = assemble_connecting_matrix(ds_loaded.D, basis, grid, quadrature="simpson")
+    conn_disk = assemble_connecting_matrix(ds_loaded.D, basis, grid, quadrature="auto")
     spec_disk = check_connecting_matrix_spectrum(conn_disk.M_mat, conn_disk.K_tilde)
     eigs_disk = scipy.linalg.eigvalsh(conn_disk.K_tilde)
 
     adapter_disk, cs_disk, _ = _build_disk_components(
-        T, args.n_ts, substeps_per_spline, 1, args.h_scale, "suzuki4", None, bc_type=bc_type
+        T, args.n_ts, substeps_per_spline, 1, args.h_scale, "suzuki4", None, bc_type=bc_type, spline_degree=p_deg
     )
     try:
         blag_disk = check_blagoveshchenskii_identity(
@@ -284,7 +298,7 @@ def main() -> None:
         adapter_disk.close()
 
     # Matrix-free FFT consistency check
-    K_mf = ConnectingLinearOperator(ds_loaded.D, basis, grid, quadrature="simpson")
+    K_mf = ConnectingLinearOperator(ds_loaded.D, basis, grid, quadrature="auto")
     rng = np.random.default_rng(42)
     v_test = rng.standard_normal(conn_disk.size)
     mf_err = float(np.linalg.norm(K_mf.matvec(v_test) - conn_disk.K_tilde @ v_test)) / float(
@@ -322,10 +336,10 @@ def main() -> None:
         basis, grid, worker_factory=factory_coarse, n_workers=args.workers
     )
     recip_coarse = check_discrete_reciprocity(ds_coarse.D)
-    conn_coarse = assemble_connecting_matrix(ds_coarse.D, basis, grid, quadrature="simpson")
+    conn_coarse = assemble_connecting_matrix(ds_coarse.D, basis, grid, quadrature="auto")
     spec_coarse = check_connecting_matrix_spectrum(conn_coarse.M_mat, conn_coarse.K_tilde)
     adapter_c, cs_coarse, _ = _build_disk_components(
-        T, args.n_ts, substeps_per_spline, 1, args.h_scale, "suzuki4", 2, bc_type=bc_type
+        T, args.n_ts, substeps_per_spline, 1, args.h_scale, "suzuki4", 2, bc_type=bc_type, spline_degree=p_deg
     )
     try:
         blag_coarse = check_blagoveshchenskii_identity(
@@ -343,7 +357,7 @@ def main() -> None:
     print("3. Curved P2 Quarter-Annulus (Partial Boundary Gamma = Outer Arc)")
     print("=" * 72)
     T_qa = 0.8
-    basis_qa = BSplineBasis(T=T_qa, n_ts=13)
+    basis_qa = BSplineBasis(T=T_qa, n_ts=13, degree=p_deg)
     grid_qa = basis_qa.recording_grid(substeps_per_spline=substeps_per_spline)
     qa_bundle = create_adapted_quarter_annulus_2d(
         r_inner=0.5, r_outer=1.0, h_scale=0.14, mesh_order=2, comm=MPI.COMM_SELF
@@ -379,7 +393,7 @@ def main() -> None:
             )
         ds_qa = record_response_tensor(basis_qa, grid_qa, runner=qa_adapter, control_space=cs_qa)
         recip_qa = check_discrete_reciprocity(ds_qa.D)
-        conn_qa = assemble_connecting_matrix(ds_qa.D, basis_qa, grid_qa, quadrature="simpson")
+        conn_qa = assemble_connecting_matrix(ds_qa.D, basis_qa, grid_qa, quadrature="auto")
         blag_qa = check_blagoveshchenskii_identity(
             qa_adapter, cs_qa, basis_qa, conn_qa.K_tilde, grid=grid_qa, n_trials=2, seed=2
         )
@@ -393,7 +407,7 @@ def main() -> None:
     print("4. Integrator Benchmark on Blagoveshchenskii Identity (Curved Disk)")
     print("=" * 72)
     T_cmp = 0.8
-    basis_cmp = BSplineBasis(T=T_cmp, n_ts=9)
+    basis_cmp = BSplineBasis(T=T_cmp, n_ts=9, degree=p_deg)
     sub_cmp = 10 if bc_type == "dirichlet" else 6
     grid_cmp = basis_cmp.recording_grid(substeps_per_spline=sub_cmp)
     integrator_specs = [
@@ -404,10 +418,12 @@ def main() -> None:
     integ_labels: list[str] = []
     integ_errs: list[float] = []
     for label, method, sub in integrator_specs:
-        ad_i, cs_i, _ = _build_disk_components(T_cmp, 9, sub_cmp, sub, 0.28, method, None, bc_type=bc_type)
+        ad_i, cs_i, _ = _build_disk_components(
+            T_cmp, 9, sub_cmp, sub, 0.28, method, None, bc_type=bc_type, spline_degree=p_deg
+        )
         try:
             ds_i = record_response_tensor(basis_cmp, grid_cmp, runner=ad_i, control_space=cs_i)
-            conn_i = assemble_connecting_matrix(ds_i.D, basis_cmp, grid_cmp, quadrature="simpson")
+            conn_i = assemble_connecting_matrix(ds_i.D, basis_cmp, grid_cmp, quadrature="auto")
             blag_i = check_blagoveshchenskii_identity(
                 ad_i, cs_i, basis_cmp, conn_i.K_tilde, grid=grid_cmp, n_trials=3, seed=5
             )
@@ -421,9 +437,9 @@ def main() -> None:
     print("5. Euclidean Volume Recovery on Curved Unit Disk (c = 1)")
     print("=" * 72)
     G_disk = build_spacetime_gram(basis.gram_matrix(), cs_disk.G_x)
-    b_disk = build_volume_rhs_from_dataset(ds_loaded, quadrature="simpson")
+    b_disk = build_volume_rhs_from_dataset(ds_loaded, quadrature="auto")
     G_coarse = build_spacetime_gram(basis.gram_matrix(), cs_coarse.G_x)
-    b_coarse = build_volume_rhs_from_dataset(ds_coarse, quadrature="simpson")
+    b_coarse = build_volume_rhs_from_dataset(ds_coarse, quadrature="auto")
 
     tau_grid = np.linspace(0.25, 1.15, 19)
     exact_vols = np.array([math.pi * t * (2.0 - t) if t < 1.0 else math.pi for t in tau_grid])
@@ -561,9 +577,9 @@ def main() -> None:
     for noise_lvl in (0.0, 1e-3, 1e-2):
         ds_n, _ = inject_dataset_noise(ds_disc, noise_lvl, seed=0)
         D_use = ds_n.D
-        b_disc = build_volume_rhs_from_dataset(ds_n, quadrature="simpson")
+        b_disc = build_volume_rhs_from_dataset(ds_n, quadrature="auto")
         rec_n = check_discrete_reciprocity(D_use)
-        conn_n = assemble_connecting_matrix(D_use, basis, grid, quadrature="simpson")
+        conn_n = assemble_connecting_matrix(D_use, basis, grid, quadrature="auto")
         spec_g = check_generalized_spectrum(conn_n.K_tilde, G_disc)
         est_op = estimate_operator_noise_norm(
             basis, grid, G_disc, method="from_antisymmetric", D=D_use, n_draws=3, seed=5

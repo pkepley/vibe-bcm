@@ -136,7 +136,14 @@ def main() -> None:
         help="Optional support constraint tau in (0, T]. Default None solves full unmasked K f = b.",
     )
     parser.add_argument("--T", type=float, default=1.2, help="Control time horizon T")
-    parser.add_argument("--n-ts", type=int, default=33, help="Number of temporal cubic B-splines")
+    parser.add_argument("--n-ts", type=int, default=33, help="Number of temporal B-splines")
+    parser.add_argument(
+        "--spline-degree",
+        type=int,
+        choices=(3, 4, 5),
+        default=None,
+        help="Temporal cardinal B-spline degree p (default: 5 for D-to-N, 3 for N-to-D).",
+    )
     parser.add_argument("--substeps", type=int, default=None, help="Recording substeps per temporal spline dt_s")
     parser.add_argument("--h-scale", type=float, default=None, help="Mesh h_scale (default 0.14 full / 0.12 arc)")
     parser.add_argument("--control-degree", type=int, default=1, help="Spatial boundary control degree (1 or 2)")
@@ -181,7 +188,13 @@ def main() -> None:
     args = parser.parse_args()
 
     bc_type: str = args.bc_type
-    bc_suffix = "_dton" if bc_type == "dirichlet" else ""
+    p_deg: int = (
+        int(args.spline_degree)
+        if args.spline_degree is not None
+        else (5 if bc_type == "dirichlet" else 3)
+    )
+    deg_suffix = f"_p{p_deg}" if p_deg != 3 else ""
+    bc_suffix = ("_dton" if bc_type == "dirichlet" else "") + deg_suffix
     alpha_cfg = float(args.alpha) if args.alpha is not None else (1e-3 if bc_type == "dirichlet" else 1e-5)
     substeps_cfg = int(args.substeps) if args.substeps is not None else (10 if bc_type == "dirichlet" else 8)
 
@@ -243,7 +256,7 @@ def main() -> None:
         )
         h_scale = default_h
         control_degree = int(args.control_degree)
-        basis_rec = BSplineBasis(T=args.T, n_ts=args.n_ts)
+        basis_rec = BSplineBasis(T=args.T, n_ts=args.n_ts, degree=p_deg)
         grid_rec = basis_rec.recording_grid(substeps_per_spline=substeps_cfg)
         r_tags = (1, 2) if (bc_type == "dirichlet" and is_arc) else None
         if is_disc:
@@ -331,7 +344,7 @@ def main() -> None:
         )
         assert inv_basis.n_xs == ds.n_xs, f"Mesh DOF mismatch ({inv_basis.n_xs} vs {ds.n_xs}); delete {args.h5}."
 
-    conn = assemble_connecting_matrix(D_use, basis, grid, quadrature="simpson")
+    conn = assemble_connecting_matrix(D_use, basis, grid, quadrature="auto")
     if args.reg_norm == "h1":
         if hasattr(inv_basis, "h_panel"):
             h_x_ctrl = float(inv_basis.h_panel)
@@ -351,7 +364,7 @@ def main() -> None:
         )
     else:
         G = build_spacetime_gram(basis.gram_matrix(), inv_basis.G_x)
-    b = build_volume_rhs_from_dataset(ds_use, quadrature="simpson")
+    b = build_volume_rhs_from_dataset(ds_use, quadrature="auto")
     spec_g = check_generalized_spectrum(conn.K_tilde, G)
     est_op = estimate_operator_noise_norm(
         basis, grid, G, method="from_antisymmetric", D=D_use, n_draws=3, seed=5

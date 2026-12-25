@@ -150,15 +150,23 @@ def _load_or_record_tier(
     noise_seed: int = 0,
     morozov_tau: float = 1.05,
     bc_type: str = "neumann",
+    spline_degree: int | None = None,
     right_unclamped: int = 0,
     reg_norm: str = "l2",
 ) -> _TierData:
     preset = TIER_PRESETS[tier_key]
+    p_deg: int = (
+        int(spline_degree)
+        if spline_degree is not None
+        else (5 if bc_type == "dirichlet" else 3)
+    )
+    deg_suffix = f"_p{p_deg}" if p_deg != 3 else ""
     is_disc = acquisition_mode == "discrete_receivers"
     base_h5: Path = preset["h5_discrete"] if is_disc else preset["h5"]
+    tag_h5 = ("_dton" if bc_type == "dirichlet" else "") + deg_suffix
     h5_path = (
-        base_h5.with_name(base_h5.stem.replace("_traces", "_dton_traces") + base_h5.suffix)
-        if bc_type == "dirichlet"
+        base_h5.with_name(base_h5.stem.replace("_traces", f"{tag_h5}_traces") + base_h5.suffix)
+        if tag_h5
         else base_h5
     )
 
@@ -178,7 +186,7 @@ def _load_or_record_tier(
         h_min = float(preset["h_min"])
         h_max = float(preset["h_max"])
         control_degree = int(preset["control_degree"])
-        basis_rec = BSplineBasis(T=T_default, n_ts=int(preset["n_ts"]))
+        basis_rec = BSplineBasis(T=T_default, n_ts=int(preset["n_ts"]), degree=p_deg)
         sub_rec = 10 if bc_type == "dirichlet" else int(preset["substeps"])
         grid_rec = basis_rec.recording_grid(substeps_per_spline=sub_rec)
         r_tags = (1, 2) if bc_type == "dirichlet" else None
@@ -281,7 +289,7 @@ def _load_or_record_tier(
                 f"archived dataset {h5_path} (n_xs={ds.n_xs})."
             )
 
-    conn = assemble_connecting_matrix(D_use, basis, grid, quadrature="simpson")
+    conn = assemble_connecting_matrix(D_use, basis, grid, quadrature="auto")
     if reg_norm == "h1":
         h_x_c = float(cs.h_panel) if hasattr(cs, "h_panel") else float(
             np.median(np.sort(np.linalg.norm(cs.dof_coords[:, None, :2] - cs.dof_coords[None, :, :2], axis=2), axis=1)[:, 1])
@@ -292,7 +300,7 @@ def _load_or_record_tier(
         )
     else:
         G = build_spacetime_gram(basis.gram_matrix(), cs.G_x)
-    b = build_volume_rhs_from_dataset(ds_use, quadrature="simpson")
+    b = build_volume_rhs_from_dataset(ds_use, quadrature="auto")
     spec_full = check_generalized_spectrum(conn.K_tilde, G)
     est_op = estimate_operator_noise_norm(
         basis, grid, G, method="from_antisymmetric", D=D_use, n_draws=3, seed=5
@@ -885,6 +893,13 @@ def main() -> None:
         help="Boundary data type: 'neumann' (N-to-D, default) or 'dirichlet' (D-to-N)",
     )
     parser.add_argument(
+        "--spline-degree",
+        type=int,
+        choices=(3, 4, 5),
+        default=None,
+        help="Temporal cardinal B-spline degree p (default: 5 for D-to-N, 3 for N-to-D).",
+    )
+    parser.add_argument(
         "--acquisition-mode",
         choices=("discrete_receivers", "exact_galerkin"),
         default="discrete_receivers",
@@ -938,7 +953,13 @@ def main() -> None:
     out_dir: Path = args.output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     bc_type: str = args.bc_type
-    bc_suffix = "_dton" if bc_type == "dirichlet" else ""
+    p_deg: int = (
+        int(args.spline_degree)
+        if args.spline_degree is not None
+        else (5 if bc_type == "dirichlet" else 3)
+    )
+    deg_suffix = f"_p{p_deg}" if p_deg != 3 else ""
+    bc_suffix = ("_dton" if bc_type == "dirichlet" else "") + deg_suffix
     extra_sfx = (f"_u{args.right_unclamped}" if args.right_unclamped > 0 else "") + (
         "_h1" if args.reg_norm == "h1" else ""
     )
@@ -984,6 +1005,7 @@ def main() -> None:
             noise_seed=args.noise_seed,
             morozov_tau=args.morozov_tau,
             bc_type=bc_type,
+            spline_degree=p_deg,
             right_unclamped=args.right_unclamped,
             reg_norm=args.reg_norm,
         )
