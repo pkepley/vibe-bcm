@@ -257,7 +257,18 @@ def main() -> None:
         help="Tikhonov regularization parameter (default: 5e-5 N-to-D, or 0.003*lambda_max for D-to-N).",
     )
     parser.add_argument("--lam", type=float, default=None, help="Spline smoothing lam (None = GCV).")
-    parser.add_argument("--h-mult", type=int, default=5, help="Wave-cap height in multiples of dt_s.")
+    parser.add_argument(
+        "--h-mult",
+        type=int,
+        default=None,
+        help="Wave-cap height in multiples of dt_s (default: 7 for D-to-N, 5 for N-to-D).",
+    )
+    parser.add_argument(
+        "--n-intervals",
+        type=int,
+        default=None,
+        help="Number of temporal spline intervals on [0, T] (default: 100 for D-to-N, 68 for N-to-D).",
+    )
     parser.add_argument("--noise-rel", type=float, default=0.0, help="Relative Gaussian noise on D and S_*.")
     parser.add_argument("--noise-seed", type=int, default=0, help="Noise RNG seed.")
     parser.add_argument(
@@ -305,7 +316,12 @@ def main() -> None:
         default=None,
         help="Temporal cardinal B-spline degree p (default: 5 for D-to-N, 3 for N-to-D).",
     )
-    parser.add_argument("--right-unclamped", type=int, default=0)
+    parser.add_argument(
+        "--right-unclamped",
+        type=int,
+        default=None,
+        help="Number of right-endpoint splines crossing t=T (default: (p+1)//2 for D-to-N, 0 for N-to-D).",
+    )
     parser.add_argument(
         "--substeps",
         type=int,
@@ -331,20 +347,31 @@ def main() -> None:
     step_suffix = f"_{stepper}" if stepper != "suzuki4" else ""
     quad_suffix = f"_{quad_rule}" if quad_rule != "auto" else ""
 
-    # Clean non-aliasing geometry: h_panel = 2*pi/40 = 0.157 >= 2 * h_scale (0.075)
+    # Clean non-aliasing geometry: h_panel = 2*pi/36 = 0.175 (~3 FEM edges per panel at h_scale=0.06)
     T = 0.85
-    n_intervals = 68  # dt_s = 0.0125
+    n_intervals = (
+        int(args.n_intervals)
+        if args.n_intervals is not None
+        else (100 if bc_type == "dirichlet" else 68)
+    )
+    h_mult = int(args.h_mult) if args.h_mult is not None else (7 if bc_type == "dirichlet" else 5)
+    r_unc_eff = (
+        int(args.right_unclamped)
+        if args.right_unclamped is not None
+        else ((p_deg + 1) // 2 if bc_type == "dirichlet" else 0)
+    )
+    nint_suffix = f"_n{n_intervals}" if n_intervals != 68 else ""
     n_ts = n_intervals - p_deg
     substeps = int(args.substeps) if args.substeps is not None else (10 if bc_type == "dirichlet" else 6)
-    n_panels = 40
+    n_panels = 36
     basis = BSplineBasis(T=T, n_ts=n_ts, degree=p_deg)
     grid = basis.recording_grid(substeps_per_spline=substeps)
 
     is_disc = args.acquisition_mode == "discrete_receivers"
     archive_name = (
-        f"wavespeed_constant_disk_nondiv_discrete{bc_suffix}{deg_suffix}{step_suffix}.h5"
+        f"wavespeed_constant_disk_nondiv_discrete{bc_suffix}{deg_suffix}{nint_suffix}{step_suffix}.h5"
         if is_disc
-        else f"wavespeed_constant_disk_nondiv_galerkin{bc_suffix}{deg_suffix}{step_suffix}.h5"
+        else f"wavespeed_constant_disk_nondiv_galerkin{bc_suffix}{deg_suffix}{nint_suffix}{step_suffix}.h5"
     )
     archive_path = args.output_dir / archive_name
 
@@ -355,9 +382,9 @@ def main() -> None:
         center=(0.0, 0.0),
         radius=1.0,
         c_func=1.0,
-        h_scale=0.075,
-        h_min=0.055,
-        h_max=0.095,
+        h_scale=0.06,
+        h_min=0.045,
+        h_max=0.075,
         mesh_order=2,
     )
     tc = _make_time_config(stepper, dt=grid.dt_r, t_end=2.0 * T, n_steps=grid.n_tr - 1)
@@ -426,8 +453,8 @@ def main() -> None:
             ad_chk.close()
         space = ds.control_basis if (is_disc and ds.control_basis is not None) else sp_chk
 
-    if args.right_unclamped != 0:
-        ds = ds.with_right_unclamped(int(args.right_unclamped))
+    if r_unc_eff != 0:
+        ds = ds.with_right_unclamped(r_unc_eff)
         print(
             f"[Temporal] Re-interpreted with right_unclamped={ds.right_unclamped} "
             f"(N_ts={ds.n_ts}, min_active_tau={ds.basis.min_active_tau:.4f})",
@@ -505,7 +532,7 @@ def main() -> None:
     y_coords = all_pts[order]
 
     dt_s = ds.basis.dt_s
-    h_cap = float(args.h_mult) * dt_s
+    h_cap = float(h_mult) * dt_s
     s_min = max(0.075, ds.basis.min_active_tau)
     s_max = T - h_cap - 0.125
     n_s = int(round((s_max - s_min) / (2.0 * dt_s))) + 1
@@ -551,7 +578,7 @@ def main() -> None:
     spl_suffix = "_wspl" if args.robust_spline else ""
     noise_suffix = f"_noise{args.noise_rel:.0e}".replace("-", "m") if args.noise_rel > 0.0 else ""
     mode_suffix = "_oracle" if args.distance_mode == "oracle" else ""
-    suffix = f"{bc_suffix}{deg_suffix}{step_suffix}{quad_suffix}{reg_suffix}{spl_suffix}{unc_suffix}{mode_suffix}{noise_suffix}"
+    suffix = f"{bc_suffix}{deg_suffix}{nint_suffix}{step_suffix}{quad_suffix}{reg_suffix}{spl_suffix}{unc_suffix}{mode_suffix}{noise_suffix}"
 
     deg_tag = f", p={ds.spline_degree}" if ds.spline_degree != 3 else ""
     unc_tag = f", r={ds.right_unclamped}" if ds.right_unclamped > 0 else ""

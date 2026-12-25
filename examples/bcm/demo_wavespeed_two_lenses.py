@@ -281,7 +281,18 @@ def main() -> None:
         help="Tikhonov regularization parameter (default: 5e-5 N-to-D, or boundary-scaled 0.008*lambda_max for D-to-N).",
     )
     parser.add_argument("--lam", type=float, default=None, help="Spline smoothing lam (None = GCV).")
-    parser.add_argument("--h-mult", type=int, default=5, help="Wave-cap height in multiples of dt_s.")
+    parser.add_argument(
+        "--h-mult",
+        type=int,
+        default=None,
+        help="Wave-cap height in multiples of dt_s (default: 8 for D-to-N, 5 for N-to-D).",
+    )
+    parser.add_argument(
+        "--n-intervals",
+        type=int,
+        default=None,
+        help="Number of temporal spline intervals on [0, T] (default: 120 for D-to-N, 80 for N-to-D).",
+    )
     parser.add_argument("--noise-rel", type=float, default=0.0, help="Relative Gaussian noise on D and S_*.")
     parser.add_argument("--noise-seed", type=int, default=0, help="Noise RNG seed.")
     parser.add_argument(
@@ -334,8 +345,8 @@ def main() -> None:
     parser.add_argument(
         "--right-unclamped",
         type=int,
-        default=0,
-        help="Number of right-endpoint splines crossing t=T (0=clamped default; recommended peak-at-T sweet spot is (p+1)//2, i.e. 2 for p=3,4 or 3 for p=5).",
+        default=None,
+        help="Number of right-endpoint splines crossing t=T (default: (p+1)//2 for D-to-N, 0 for N-to-D).",
     )
     parser.add_argument(
         "--substeps",
@@ -377,8 +388,19 @@ def main() -> None:
     alpha_arg = float(args.alpha) if args.alpha is not None else None
     c_fn = make_two_lens_speed()
     T = 0.80
-    n_intervals = 80  # fixed dt_s = 0.010 across spline degrees p in {3, 4, 5}
-    n_ts = n_intervals - p_deg  # 77 for p=3, 76 for p=4, 75 for p=5
+    n_intervals = (
+        int(args.n_intervals)
+        if args.n_intervals is not None
+        else (120 if bc_type == "dirichlet" else 80)
+    )
+    h_mult = int(args.h_mult) if args.h_mult is not None else (8 if bc_type == "dirichlet" else 5)
+    r_unc_eff = (
+        int(args.right_unclamped)
+        if args.right_unclamped is not None
+        else ((p_deg + 1) // 2 if bc_type == "dirichlet" else 0)
+    )
+    nint_suffix = f"_n{n_intervals}" if n_intervals != 80 else ""
+    n_ts = n_intervals - p_deg
     substeps = int(args.substeps) if args.substeps is not None else (10 if bc_type == "dirichlet" else 4)
     n_panels = 80
     basis = BSplineBasis(T=T, n_ts=n_ts, degree=p_deg)
@@ -386,9 +408,9 @@ def main() -> None:
 
     is_disc = args.acquisition_mode == "discrete_receivers"
     archive_name = (
-        f"wavespeed_two_lenses_nondiv_discrete{bc_suffix}{deg_suffix}{flux_suffix}.h5"
+        f"wavespeed_two_lenses_nondiv_discrete{bc_suffix}{deg_suffix}{nint_suffix}{flux_suffix}.h5"
         if is_disc
-        else f"wavespeed_two_lenses_nondiv_galerkin{bc_suffix}{deg_suffix}.h5"
+        else f"wavespeed_two_lenses_nondiv_galerkin{bc_suffix}{deg_suffix}{nint_suffix}.h5"
     )
     archive_path = args.output_dir / archive_name
 
@@ -491,8 +513,8 @@ def main() -> None:
             ad_chk.close()
         space = ds.control_basis if (is_disc and ds.control_basis is not None) else sp_chk
 
-    if args.right_unclamped != 0:
-        ds = ds.with_right_unclamped(int(args.right_unclamped))
+    if r_unc_eff != 0:
+        ds = ds.with_right_unclamped(r_unc_eff)
         print(
             f"[Temporal] Re-interpreted traces with right_unclamped={ds.right_unclamped} "
             f"(N_ts={ds.n_ts}, min_active_tau={ds.basis.min_active_tau:.4f})",
@@ -604,7 +626,7 @@ def main() -> None:
         s_min = max(0.05, ds.basis.min_active_tau)
         n_s_grid = max(16, int(round((0.675 - s_min) / 0.025)) + 1)
         s_grid = np.linspace(s_min, 0.675, n_s_grid)
-        h = float(args.h_mult) * ds.dt_s
+        h = float(h_mult) * ds.dt_s
 
         print(
             f"[Inversion] Reconstructing Phi_{{c,h}} on {y_coords.shape[0]}x{s_grid.size} grid "
@@ -656,7 +678,7 @@ def main() -> None:
         spl_sfx = "_wspl" if args.robust_spline else ""
         unc_sfx = f"_u{ds.right_unclamped}" if ds.right_unclamped > 0 else ""
         noise_sfx = "" if args.noise_rel == 0.0 else f"_noise{args.noise_rel:.0e}".replace("-", "m")
-        suffix = f"{bc_suffix}{deg_suffix}{flux_suffix}{reg_sfx}{spl_sfx}{unc_sfx}{noise_sfx}"
+        suffix = f"{bc_suffix}{deg_suffix}{nint_suffix}{flux_suffix}{reg_sfx}{spl_sfx}{unc_sfx}{noise_sfx}"
         deg_tag = f", p={ds.spline_degree}" if ds.spline_degree != 3 else ""
         unc_tag = f", r={ds.right_unclamped}" if ds.right_unclamped > 0 else ""
         flux_tag = f", {flux_mode}" if flux_mode != "variational" else ""
