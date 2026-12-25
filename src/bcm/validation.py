@@ -284,6 +284,39 @@ def check_generalized_spectrum(
             if float(eigs_tail[0]) < float(smallest[0]):
                 smallest = np.sort(np.concatenate([smallest, eigs_tail[:k_eff]]))[:k_eff]
 
+            # Rigorous Cholesky SPD verification: if the unshifted Lanczos + trailing-block
+            # lower bound still underestimates |lambda_min| (e.g. a Schur-complement negative mode
+            # coupling the right-unclamped boundary block to interior modes), bracket the exact
+            # minimum SPD shift via Cholesky factorization.
+            lmin_est = float(smallest[0])
+            lmax_est = max(float(largest[0]), 1e-15)
+            shift = max(0.0, -lmin_est) + 1e-11 * lmax_est
+            G_coo = G_tau.tocoo()
+
+            def _is_spd(alpha_test: float) -> bool:
+                A_chk = np.array(K_tau, dtype=np.float64, copy=True)
+                A_chk[G_coo.row, G_coo.col] += alpha_test * G_coo.data
+                try:
+                    scipy.linalg.cho_factor(A_chk, lower=True, overwrite_a=True, check_finite=False)
+                    return True
+                except scipy.linalg.LinAlgError:
+                    return False
+
+            if not _is_spd(shift):
+                lo = shift
+                hi = max(shift * 2.0, 1e-9 * lmax_est)
+                while hi < lmax_est and not _is_spd(hi):
+                    lo = hi
+                    hi *= 2.5
+                # Refine bracket with 3 bisection steps (~15% precision)
+                for _ in range(3):
+                    mid = 0.5 * (lo + hi)
+                    if _is_spd(mid):
+                        hi = mid
+                    else:
+                        lo = mid
+                smallest = np.sort(np.concatenate([smallest, np.array([-hi], dtype=np.float64)]))[:k_eff]
+
     lmin = float(smallest[0])
     lmax = float(largest[0])
     return GeneralizedSpectrumReport(
