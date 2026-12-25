@@ -166,7 +166,7 @@ def _run_test_scenario(
     noise_seed: int = 0,
     bc_type: str = "neumann",
     spline_degree: int | None = None,
-    right_unclamped: int = 0,
+    right_unclamped: int | None = None,
     reg_norm: str = "l2",
 ) -> dict[str, Any]:
     alphas = (1e-4, 1e-3, 1e-2) if bc_type == "dirichlet" else (1e-5, 1e-4, 1e-3)
@@ -176,22 +176,30 @@ def _run_test_scenario(
         if spline_degree is not None
         else (5 if bc_type == "dirichlet" else 3)
     )
+    r_unc: int = (
+        int(right_unclamped)
+        if right_unclamped is not None
+        else ((p_deg + 1) // 2 if bc_type == "dirichlet" else 0)
+    )
+    is_dton_refined = bc_type == "dirichlet"
     deg_suffix = f"_p{p_deg}" if p_deg != 3 else ""
-    bc_suffix = ("_dton" if bc_type == "dirichlet" else "") + deg_suffix
-    extra_sfx = (f"_u{right_unclamped}" if right_unclamped > 0 else "") + (
+    fine_suffix = "_fine" if is_dton_refined else ""
+    bc_suffix = ("_dton" if bc_type == "dirichlet" else "") + deg_suffix + fine_suffix
+    extra_sfx = (f"_u{r_unc}" if r_unc > 0 else "") + (
         "_h1" if reg_norm == "h1" else ""
     )
     if test_id == 1:
         name = "Test 1: Flat Constant"
-        T, dt_s = 1.0, 0.0125
+        T = 1.0
+        dt_s = (1.0 / 120.0) if is_dton_refined else 0.0125
         s, h = 0.30, 0.045
         mesh_fac = partial(
             create_adapted_rectangle_with_active_top_2d,
             x_bounds=(-3.0, 3.0),
             y_bounds=(-1.5, 0.0),
             gamma_x=(-1.5, 1.5),
-            h_scale=0.14,
-            h_gamma=0.032,
+            h_scale=0.09 if is_dton_refined else 0.14,
+            h_gamma=0.016 if is_dton_refined else 0.032,
             transition_width=0.22,
             mesh_order=1,
         )
@@ -210,14 +218,15 @@ def _run_test_scenario(
         diag_labels = ["$z=y$", "$z_1=0.25$", "$z_1=0.55$"]
     elif test_id == 2:
         name = "Test 2: Curved Disk Constant"
-        T, dt_s = 0.9, 0.015
+        T = 0.9
+        dt_s = 0.010 if is_dton_refined else 0.015
         s, h = 0.30, 0.045
         mesh_fac = partial(
             create_adapted_disk_with_arc_2d,
             radius=1.0,
             arc_angles=(-2.0 * math.pi / 3.0, 2.0 * math.pi / 3.0),
-            h_scale=0.10,
-            h_gamma=0.025,
+            h_scale=0.075 if is_dton_refined else 0.10,
+            h_gamma=0.017 if is_dton_refined else 0.025,
             transition_width=0.20,
             mesh_order=2,
             include_midpoint_vertex=True,
@@ -243,7 +252,8 @@ def _run_test_scenario(
         diag_labels = ["$\\theta=0$", "$\\theta=0.25$", "$\\theta=0.60$"]
     elif test_id == 3:
         name = "Test 3: Curved Disk Heterogeneous"
-        T, dt_s = 0.75, 0.0125
+        T = 0.75
+        dt_s = (0.75 / 90.0) if is_dton_refined else 0.0125
         s, h = 0.25, 0.04
         speed = make_test3_speed()
         mesh_fac = partial(
@@ -251,8 +261,8 @@ def _run_test_scenario(
             radius=1.0,
             arc_angles=(-2.0 * math.pi / 3.0, 2.0 * math.pi / 3.0),
             c_func=speed,
-            h_scale=0.10,
-            h_gamma=0.025,
+            h_scale=0.075 if is_dton_refined else 0.10,
+            h_gamma=0.017 if is_dton_refined else 0.025,
             transition_width=0.20,
             mesh_order=2,
             include_midpoint_vertex=True,
@@ -341,8 +351,8 @@ def _run_test_scenario(
         ds, cs = _load_or_record(
             cache_path, basis, grid, factory, n_workers, metadata={"test_id": test_id, "name": name}
         )
-        if right_unclamped != 0:
-            ds = ds.with_right_unclamped(int(right_unclamped))
+        if r_unc != 0:
+            ds = ds.with_right_unclamped(r_unc)
             basis = ds.basis
             grid = ds.grid
 
@@ -519,7 +529,7 @@ def _run_test_scenario(
         axes[1].legend(fontsize=8)
         axes[1].grid(True, alpha=0.3)
 
-        unc_tag = f", r={right_unclamped}" if right_unclamped > 0 else ""
+        unc_tag = f", r={r_unc}" if r_unc > 0 else ""
         reg_tag = f", {reg_norm.upper()}" if reg_norm == "h1" else ""
         fig.suptitle(f"{name} ({bc_type}{unc_tag}{reg_tag}, {mode_desc}, {noise_desc})", fontsize=11.5)
         fig.tight_layout()
@@ -616,8 +626,8 @@ def main() -> None:
     parser.add_argument(
         "--right-unclamped",
         type=int,
-        default=0,
-        help="Number of right-endpoint temporal splines crossing t=T (0=clamped default; peak-at-T sweet spot is (p+1)//2, e.g. 2 for cubic).",
+        default=None,
+        help="Number of right-endpoint temporal splines crossing t=T (default: (p+1)//2 for D-to-N, 0 for N-to-D).",
     )
     parser.add_argument(
         "--reg-norm",
@@ -656,8 +666,13 @@ def main() -> None:
         if args.spline_degree is not None
         else (5 if args.bc_type == "dirichlet" else 3)
     )
-    deg_sfx_top = f"_p{p_deg_top}" if p_deg_top != 3 else ""
-    extra_sfx_top = deg_sfx_top + (f"_u{args.right_unclamped}" if args.right_unclamped > 0 else "") + (
+    r_unc_top = (
+        int(args.right_unclamped)
+        if args.right_unclamped is not None
+        else ((p_deg_top + 1) // 2 if args.bc_type == "dirichlet" else 0)
+    )
+    deg_sfx_top = (f"_p{p_deg_top}" if p_deg_top != 3 else "") + ("_fine" if args.bc_type == "dirichlet" else "")
+    extra_sfx_top = deg_sfx_top + (f"_u{r_unc_top}" if r_unc_top > 0 else "") + (
         "_h1" if args.reg_norm == "h1" else ""
     )
     _plot_overlap_diagnostics(

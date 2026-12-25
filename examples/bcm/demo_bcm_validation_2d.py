@@ -139,8 +139,8 @@ def main() -> None:
     parser.add_argument(
         "--right-unclamped",
         type=int,
-        default=0,
-        help="Number of right-endpoint temporal splines crossing t=T (0=clamped default; peak-at-T sweet spot is (p+1)//2, e.g. 2 for cubic).",
+        default=None,
+        help="Number of right-endpoint temporal splines crossing t=T (default: (p+1)//2 for D-to-N, 0 for N-to-D).",
     )
     parser.add_argument(
         "--reg-norm",
@@ -164,15 +164,22 @@ def main() -> None:
         if args.spline_degree is not None
         else (5 if bc_type == "dirichlet" else 3)
     )
+    r_unc_eff: int = (
+        int(args.right_unclamped)
+        if args.right_unclamped is not None
+        else ((p_deg + 1) // 2 if bc_type == "dirichlet" else 0)
+    )
     deg_suffix = f"_p{p_deg}" if p_deg != 3 else ""
-    bc_suffix = ("_dton" if bc_type == "dirichlet" else "") + deg_suffix
-    extra_sfx = (f"_u{args.right_unclamped}" if args.right_unclamped > 0 else "") + (
+    fine_suffix = "_fine" if bc_type == "dirichlet" else ""
+    bc_suffix = ("_dton" if bc_type == "dirichlet" else "") + deg_suffix + fine_suffix
+    extra_sfx = (f"_u{r_unc_eff}" if r_unc_eff > 0 else "") + (
         "_h1" if args.reg_norm == "h1" else ""
     )
 
     T = 1.2
     substeps_per_spline = 10 if bc_type == "dirichlet" else 8
-    basis = BSplineBasis(T=T, n_ts=args.n_ts, degree=p_deg)
+    n_ts_eff = 50 if (bc_type == "dirichlet" and args.n_ts == 33) else args.n_ts
+    basis = BSplineBasis(T=T, n_ts=n_ts_eff, degree=p_deg)
     grid = basis.recording_grid(substeps_per_spline=substeps_per_spline)
     tau_grid = np.linspace(0.25, 1.15, 19)
     exact_vols = np.array([math.pi * t * (2.0 - t) if t < 1.0 else math.pi for t in tau_grid])
@@ -182,8 +189,8 @@ def main() -> None:
         if not disc_h5.exists():
             raise FileNotFoundError(f"--discrete-only requires cached archive {disc_h5}")
         ds_disc = TraceDataset.load(disc_h5)
-        if args.right_unclamped != 0:
-            ds_disc = ds_disc.with_right_unclamped(int(args.right_unclamped))
+        if r_unc_eff != 0:
+            ds_disc = ds_disc.with_right_unclamped(r_unc_eff)
         assert ds_disc.control_basis is not None
         basis_d = ds_disc.basis
         grid_d = ds_disc.grid
@@ -288,7 +295,7 @@ def main() -> None:
     eigs_disk = scipy.linalg.eigvalsh(conn_disk.K_tilde)
 
     adapter_disk, cs_disk, _ = _build_disk_components(
-        T, args.n_ts, substeps_per_spline, 1, args.h_scale, "suzuki4", None, bc_type=bc_type, spline_degree=p_deg
+        T, n_ts_eff, substeps_per_spline, 1, args.h_scale, "suzuki4", None, bc_type=bc_type, spline_degree=p_deg
     )
     try:
         blag_disk = check_blagoveshchenskii_identity(
@@ -339,7 +346,7 @@ def main() -> None:
     conn_coarse = assemble_connecting_matrix(ds_coarse.D, basis, grid, quadrature="auto")
     spec_coarse = check_connecting_matrix_spectrum(conn_coarse.M_mat, conn_coarse.K_tilde)
     adapter_c, cs_coarse, _ = _build_disk_components(
-        T, args.n_ts, substeps_per_spline, 1, args.h_scale, "suzuki4", 2, bc_type=bc_type, spline_degree=p_deg
+        T, n_ts_eff, substeps_per_spline, 1, args.h_scale, "suzuki4", 2, bc_type=bc_type, spline_degree=p_deg
     )
     try:
         blag_coarse = check_blagoveshchenskii_identity(
@@ -552,8 +559,9 @@ def main() -> None:
     circle = CircularArcCurve(center=(0.0, 0.0), radius=1.0, closed=True)
     geom_basis = GeometricBoundaryBasis.uniform(circle, n_xs=cs_disk.n_xs, degree=1)
     dt_fem_nc = grid.dt_r * 0.83
+    h_scale_disc = (0.5 * args.h_scale) if bc_type == "dirichlet" else args.h_scale
     factory_disc = WaveSolverWorkerFactory(
-        mesh_factory=partial(create_adapted_disk_2d, h_scale=args.h_scale, mesh_order=2),
+        mesh_factory=partial(create_adapted_disk_2d, h_scale=h_scale_disc, mesh_order=2),
         time_config=TimeStepperConfig.suzuki4(dt=dt_fem_nc, t_end=2.0 * T + 2.0 * dt_fem_nc),
         solver_config=SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0),
         c=1.0,
@@ -568,10 +576,14 @@ def main() -> None:
         worker_factory=factory_disc,
         n_workers=args.workers,
         archive_path=out_dir / f"bcm_disk_discrete{bc_suffix}_traces.h5",
-        metadata={"geometry": "unit_disk_p2_discrete", "method": "suzuki4", "h_scale": args.h_scale},
+        metadata={"geometry": "unit_disk_p2_discrete", "method": "suzuki4", "h_scale": h_scale_disc},
     )
+    if r_unc_eff != 0:
+        ds_disc = ds_disc.with_right_unclamped(r_unc_eff)
     assert ds_disc.control_basis is not None
-    G_disc = build_spacetime_gram(basis.gram_matrix(), ds_disc.control_basis.G_x)
+    basis_d6 = ds_disc.basis
+    grid_d6 = ds_disc.grid
+    G_disc = build_spacetime_gram(basis_d6.gram_matrix(), ds_disc.control_basis.G_x)
     disc_vols: dict[float, tuple[np.ndarray, float]] = {}
     base_alpha_disc = 1e-3 if bc_type == "dirichlet" else 1e-4
     for noise_lvl in (0.0, 1e-3, 1e-2):
@@ -579,17 +591,17 @@ def main() -> None:
         D_use = ds_n.D
         b_disc = build_volume_rhs_from_dataset(ds_n, quadrature="auto")
         rec_n = check_discrete_reciprocity(D_use)
-        conn_n = assemble_connecting_matrix(D_use, basis, grid, quadrature="auto")
+        conn_n = assemble_connecting_matrix(D_use, basis_d6, grid_d6, quadrature="auto")
         spec_g = check_generalized_spectrum(conn_n.K_tilde, G_disc)
         est_op = estimate_operator_noise_norm(
-            basis, grid, G_disc, method="from_antisymmetric", D=D_use, n_draws=3, seed=5
+            basis_d6, grid_d6, G_disc, method="from_antisymmetric", D=D_use, n_draws=3, seed=5
         )
         alpha_use = max(base_alpha_disc, 1.2 * est_op.delta_op, 1.5 * spec_g.spd_alpha_floor)
         _, vols_d, _ = estimate_volume_curve(
             conn_n.K_tilde,
             G_disc,
             b_disc,
-            basis,
+            basis_d6,
             ds_disc.control_basis,
             tau_grid,
             alpha=alpha_use,

@@ -151,7 +151,7 @@ def _load_or_record_tier(
     morozov_tau: float = 1.05,
     bc_type: str = "neumann",
     spline_degree: int | None = None,
-    right_unclamped: int = 0,
+    right_unclamped: int | None = None,
     reg_norm: str = "l2",
 ) -> _TierData:
     preset = TIER_PRESETS[tier_key]
@@ -160,10 +160,17 @@ def _load_or_record_tier(
         if spline_degree is not None
         else (5 if bc_type == "dirichlet" else 3)
     )
+    r_unc: int = (
+        int(right_unclamped)
+        if right_unclamped is not None
+        else ((p_deg + 1) // 2 if bc_type == "dirichlet" else 0)
+    )
+    is_dton_refined = bc_type == "dirichlet"
     deg_suffix = f"_p{p_deg}" if p_deg != 3 else ""
+    fine_suffix = "_fine" if is_dton_refined else ""
     is_disc = acquisition_mode == "discrete_receivers"
     base_h5: Path = preset["h5_discrete"] if is_disc else preset["h5"]
-    tag_h5 = ("_dton" if bc_type == "dirichlet" else "") + deg_suffix
+    tag_h5 = ("_dton" if bc_type == "dirichlet" else "") + deg_suffix + fine_suffix
     h5_path = (
         base_h5.with_name(base_h5.stem.replace("_traces", f"{tag_h5}_traces") + base_h5.suffix)
         if tag_h5
@@ -182,11 +189,18 @@ def _load_or_record_tier(
             f"[{preset['label']}] Recording traces (bc={bc_type}, mode={acquisition_mode}) -> {h5_path} (workers={n_workers}) ...",
             flush=True,
         )
-        h_scale = float(preset["h_scale"])
-        h_min = float(preset["h_min"])
-        h_max = float(preset["h_max"])
+        if is_dton_refined:
+            h_scale = 0.028 if tier_key == "tier3" else 0.038
+            h_min = 0.013 if tier_key == "tier3" else 0.017
+            h_max = 0.052 if tier_key == "tier3" else 0.068
+            n_ts_rec = 198 if tier_key == "tier3" else 148
+        else:
+            h_scale = float(preset["h_scale"])
+            h_min = float(preset["h_min"])
+            h_max = float(preset["h_max"])
+            n_ts_rec = int(preset["n_ts"])
         control_degree = int(preset["control_degree"])
-        basis_rec = BSplineBasis(T=T_default, n_ts=int(preset["n_ts"]), degree=p_deg)
+        basis_rec = BSplineBasis(T=T_default, n_ts=n_ts_rec, degree=p_deg)
         sub_rec = 10 if bc_type == "dirichlet" else int(preset["substeps"])
         grid_rec = basis_rec.recording_grid(substeps_per_spline=sub_rec)
         r_tags = (1, 2) if bc_type == "dirichlet" else None
@@ -252,8 +266,8 @@ def _load_or_record_tier(
             },
         )
 
-    if right_unclamped != 0:
-        ds = ds.with_right_unclamped(int(right_unclamped))
+    if r_unc != 0:
+        ds = ds.with_right_unclamped(r_unc)
     ds_use, _ = inject_dataset_noise(ds, noise_level_rel, seed=noise_seed)
     D_use = ds_use.D
     U_use = ds_use.U_rec
@@ -926,8 +940,8 @@ def main() -> None:
     parser.add_argument(
         "--right-unclamped",
         type=int,
-        default=0,
-        help="Number of right-endpoint temporal splines crossing t=T (0=clamped default; peak-at-T sweet spot is (p+1)//2, e.g. 2 for cubic).",
+        default=None,
+        help="Number of right-endpoint temporal splines crossing t=T (default: (p+1)//2 for D-to-N, 0 for N-to-D).",
     )
     parser.add_argument(
         "--reg-norm",
@@ -958,9 +972,15 @@ def main() -> None:
         if args.spline_degree is not None
         else (5 if bc_type == "dirichlet" else 3)
     )
+    r_unc_eff: int = (
+        int(args.right_unclamped)
+        if args.right_unclamped is not None
+        else ((p_deg + 1) // 2 if bc_type == "dirichlet" else 0)
+    )
     deg_suffix = f"_p{p_deg}" if p_deg != 3 else ""
-    bc_suffix = ("_dton" if bc_type == "dirichlet" else "") + deg_suffix
-    extra_sfx = (f"_u{args.right_unclamped}" if args.right_unclamped > 0 else "") + (
+    fine_suffix = "_fine" if bc_type == "dirichlet" else ""
+    bc_suffix = ("_dton" if bc_type == "dirichlet" else "") + deg_suffix + fine_suffix
+    extra_sfx = (f"_u{r_unc_eff}" if r_unc_eff > 0 else "") + (
         "_h1" if args.reg_norm == "h1" else ""
     )
     out_sfx = f"{bc_suffix}{extra_sfx}"
@@ -1006,7 +1026,7 @@ def main() -> None:
             morozov_tau=args.morozov_tau,
             bc_type=bc_type,
             spline_degree=p_deg,
-            right_unclamped=args.right_unclamped,
+            right_unclamped=r_unc_eff,
             reg_norm=args.reg_norm,
         )
         for key in ("baseline", "tier3")

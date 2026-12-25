@@ -342,10 +342,16 @@ def main() -> None:
         help="D-to-N boundary flux acquisition mode: 'variational' (default), 'consistent_flux' (3b pointwise Gresho-Sani), or 'direct_gradient' (pointwise nu.grad u).",
     )
     parser.add_argument(
+        "--h-scale",
+        type=float,
+        default=None,
+        help="Half-space adapted mesh size scale (default: 0.085 for D-to-N, 0.11 for N-to-D).",
+    )
+    parser.add_argument(
         "--elements-per-panel",
         type=float,
         default=None,
-        help="Optional boundary mesh supersampling ratio (FEM edges per control panel near receivers; defaults to 2.5 when --flux-mode != variational).",
+        help="Boundary mesh supersampling ratio near receivers (default: 2.5 for D-to-N non-variational, 2.0 for D-to-N variational, 0 for N-to-D).",
     )
     parser.add_argument("--force-record", action="store_true")
     parser.add_argument("--output-dir", type=Path, default=Path("outputs"))
@@ -404,21 +410,25 @@ def main() -> None:
         receiver_x = (-4.5, 4.5)
     gamma_x = (-3.0, 3.0)
 
+    h_scale_eff = float(args.h_scale) if args.h_scale is not None else (0.085 if bc_type == "dirichlet" else 0.11)
+    epp_eff = (
+        float(args.elements_per_panel)
+        if args.elements_per_panel is not None
+        else (2.5 if (bc_type == "dirichlet" and flux_mode != "variational") else (2.0 if bc_type == "dirichlet" else 0.0))
+    )
+    h_suffix = f"_h{int(round(1000 * h_scale_eff)):03d}" if abs(h_scale_eff - 0.11) > 1e-6 else ""
+    epp_suffix = f"_b{epp_eff:g}" if (epp_eff > 0.0 and flux_mode == "variational") else ""
+
     is_disc = args.acquisition_mode == "discrete_receivers"
     archive_name = (
-        f"wavespeed_halfspace_nondiv_discrete{bc_suffix}{deg_suffix}{nint_suffix}{flux_suffix}.h5"
+        f"wavespeed_halfspace_nondiv_discrete{bc_suffix}{deg_suffix}{nint_suffix}{h_suffix}{epp_suffix}{flux_suffix}.h5"
         if is_disc
-        else f"wavespeed_halfspace_nondiv_galerkin{bc_suffix}{deg_suffix}{nint_suffix}.h5"
+        else f"wavespeed_halfspace_nondiv_galerkin{bc_suffix}{deg_suffix}{nint_suffix}{h_suffix}{epp_suffix}.h5"
     )
     archive_path = args.output_dir / archive_name
 
     gamma_curve = LineSegmentCurve(start=(gamma_x[0], 0.0), end=(gamma_x[1], 0.0), outward_normal_vec=(0.0, 1.0))
     gb = GeometricBoundaryBasis(gamma_curve, n_panels=72, degree=1)  # h_x = 6/72 = 0.0833, n_xs = 73 (71 H01)
-    epp_eff = (
-        float(args.elements_per_panel)
-        if args.elements_per_panel is not None
-        else (2.5 if (bc_type == "dirichlet" and flux_mode != "variational") else 0.0)
-    )
     bdy_ref = None
     if epp_eff > 0.0:
         R_ref_curve = LineSegmentCurve(
@@ -428,9 +438,11 @@ def main() -> None:
             R_ref_curve, n_receivers=int(round(40.0 * (receiver_x[1] - receiver_x[0]))), quadrature="gauss_panel"
         ).coords
         bdy_ref = BoundaryRefinementSpec.from_panel_width(
-            ref_pts, gb.h_panel, elements_per_panel=epp_eff, transition_width=0.25
+            ref_pts, gb.h_panel, elements_per_panel=epp_eff, transition_width=0.35
         )
 
+    h_min_eff = 0.025 if (bc_type == "dirichlet" and (h_scale_eff < 0.10 or epp_eff > 0.0)) else 0.055
+    h_max_eff = 0.13 if h_scale_eff <= 0.09 else 0.16
     mesh_fn = partial(
         create_adapted_rectangle_with_active_top_2d,
         x_bounds=x_bounds,
@@ -438,9 +450,9 @@ def main() -> None:
         gamma_x=gamma_x,
         receiver_x=receiver_x,
         c_func=c_fn,
-        h_scale=0.11,
-        h_min=0.055,
-        h_max=0.16,
+        h_scale=h_scale_eff,
+        h_min=h_min_eff,
+        h_max=h_max_eff,
         mesh_order=1,
         boundary_refinement=bdy_ref,
     )
@@ -700,7 +712,7 @@ def main() -> None:
         spl_sfx = "_wspl" if args.robust_spline else ""
         unc_sfx = f"_u{ds.right_unclamped}" if ds.right_unclamped > 0 else ""
         noise_sfx = "" if args.noise_rel == 0.0 else f"_noise{args.noise_rel:.0e}".replace("-", "m")
-        suffix = f"{bc_suffix}{deg_suffix}{nint_suffix}{flux_suffix}{reg_sfx}{spl_sfx}{unc_sfx}{noise_sfx}"
+        suffix = f"{bc_suffix}{deg_suffix}{nint_suffix}{h_suffix}{epp_suffix}{flux_suffix}{reg_sfx}{spl_sfx}{unc_sfx}{noise_sfx}"
         deg_tag = f", p={ds.spline_degree}" if ds.spline_degree != 3 else ""
         unc_tag = f", r={ds.right_unclamped}" if ds.right_unclamped > 0 else ""
         flux_tag = f", {flux_mode}" if flux_mode != "variational" else ""

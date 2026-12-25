@@ -136,7 +136,7 @@ def main() -> None:
         help="Optional support constraint tau in (0, T]. Default None solves full unmasked K f = b.",
     )
     parser.add_argument("--T", type=float, default=1.2, help="Control time horizon T")
-    parser.add_argument("--n-ts", type=int, default=33, help="Number of temporal B-splines")
+    parser.add_argument("--n-ts", type=int, default=None, help="Number of temporal B-splines (default: 50 for D-to-N, 33 for N-to-D)")
     parser.add_argument(
         "--spline-degree",
         type=int,
@@ -165,8 +165,8 @@ def main() -> None:
     parser.add_argument(
         "--right-unclamped",
         type=int,
-        default=0,
-        help="Number of right-endpoint temporal splines crossing t=T (0=clamped default; peak-at-T sweet spot is (p+1)//2, e.g. 2 for cubic).",
+        default=None,
+        help="Number of right-endpoint temporal splines crossing t=T (default: (p+1)//2 for D-to-N, 0 for N-to-D).",
     )
     parser.add_argument(
         "--reg-norm",
@@ -193,15 +193,22 @@ def main() -> None:
         if args.spline_degree is not None
         else (5 if bc_type == "dirichlet" else 3)
     )
+    r_unc_eff: int = (
+        int(args.right_unclamped)
+        if args.right_unclamped is not None
+        else ((p_deg + 1) // 2 if bc_type == "dirichlet" else 0)
+    )
+    n_ts_cfg: int = int(args.n_ts) if args.n_ts is not None else (50 if bc_type == "dirichlet" else 33)
     deg_suffix = f"_p{p_deg}" if p_deg != 3 else ""
-    bc_suffix = ("_dton" if bc_type == "dirichlet" else "") + deg_suffix
+    fine_suffix = "_fine" if bc_type == "dirichlet" else ""
+    bc_suffix = ("_dton" if bc_type == "dirichlet" else "") + deg_suffix + fine_suffix
     alpha_cfg = float(args.alpha) if args.alpha is not None else (1e-3 if bc_type == "dirichlet" else 1e-5)
     substeps_cfg = int(args.substeps) if args.substeps is not None else (10 if bc_type == "dirichlet" else 8)
 
     is_arc = args.gamma == "quarter-arc"
     is_disc = args.acquisition_mode == "discrete_receivers"
     tag_mode = "_discrete" if is_disc else ""
-    extra_sfx = (f"_u{args.right_unclamped}" if args.right_unclamped > 0 else "") + (
+    extra_sfx = (f"_u{r_unc_eff}" if r_unc_eff > 0 else "") + (
         "_h1" if args.reg_norm == "h1" else ""
     )
     if args.h5 is None:
@@ -248,15 +255,16 @@ def main() -> None:
         h_scale = float(ds.metadata.get("h_scale", default_h))
         control_degree = int(ds.metadata.get("control_degree", args.control_degree))
     else:
+        # For D-to-N discrete receivers, refine the FEM mesh to >= 2 edges per control panel
+        h_scale = (0.5 * default_h) if (bc_type == "dirichlet" and is_disc and args.h_scale is None) else default_h
         print(
             f"Recording curved P2 unit disk traces (gamma={args.gamma}, bc={bc_type}, mode={args.acquisition_mode}, "
-            f"h_scale={default_h}, ctrl_deg={args.control_degree}, n_ts={args.n_ts}, "
+            f"h_scale={h_scale}, ctrl_deg={args.control_degree}, n_ts={n_ts_cfg}, "
             f"substeps={substeps_cfg}, workers={args.workers}) ...",
             flush=True,
         )
-        h_scale = default_h
         control_degree = int(args.control_degree)
-        basis_rec = BSplineBasis(T=args.T, n_ts=args.n_ts, degree=p_deg)
+        basis_rec = BSplineBasis(T=args.T, n_ts=n_ts_cfg, degree=p_deg)
         grid_rec = basis_rec.recording_grid(substeps_per_spline=substeps_cfg)
         r_tags = (1, 2) if (bc_type == "dirichlet" and is_arc) else None
         if is_disc:
@@ -304,8 +312,8 @@ def main() -> None:
             flush=True,
         )
 
-    if args.right_unclamped != 0:
-        ds = ds.with_right_unclamped(int(args.right_unclamped))
+    if r_unc_eff != 0:
+        ds = ds.with_right_unclamped(r_unc_eff)
         print(
             f"Temporal basis re-interpreted with right_unclamped={ds.right_unclamped} "
             f"(N_ts={ds.n_ts}, min_active_tau={ds.basis.min_active_tau:.4f})",

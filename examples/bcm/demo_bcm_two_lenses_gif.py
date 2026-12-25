@@ -479,8 +479,8 @@ def main() -> None:
     parser.add_argument(
         "--right-unclamped",
         type=int,
-        default=0,
-        help="Number of right-endpoint temporal splines crossing t=T (0=clamped default; peak-at-T sweet spot is (p+1)//2, e.g. 2 for cubic).",
+        default=None,
+        help="Number of right-endpoint temporal splines crossing t=T (default: (p+1)//2 for D-to-N, 0 for N-to-D).",
     )
     parser.add_argument(
         "--reg-norm",
@@ -509,18 +509,29 @@ def main() -> None:
         if args.spline_degree is not None
         else (5 if bc_type == "dirichlet" else 3)
     )
+    r_unc_eff: int = (
+        int(args.right_unclamped)
+        if args.right_unclamped is not None
+        else ((p_deg + 1) // 2 if bc_type == "dirichlet" else 0)
+    )
+    is_dton_refined = bc_type == "dirichlet"
     deg_suffix = f"_p{p_deg}" if p_deg != 3 else ""
-    bc_suffix = ("_dton" if bc_type == "dirichlet" else "") + deg_suffix
+    fine_suffix = "_fine" if is_dton_refined else ""
+    bc_suffix = ("_dton" if bc_type == "dirichlet" else "") + deg_suffix + fine_suffix
     preset = TIER_PRESETS[args.tier]
-    n_ts = int(args.n_ts) if args.n_ts is not None else int(preset["n_ts"])  # type: ignore[arg-type]
+    default_n_ts = (198 if args.tier == "tier3" else 148) if is_dton_refined else int(preset["n_ts"])  # type: ignore[arg-type]
+    n_ts = int(args.n_ts) if args.n_ts is not None else default_n_ts
     substeps = (
         int(args.substeps)
         if args.substeps is not None
         else (10 if bc_type == "dirichlet" else int(preset["substeps"]))  # type: ignore[arg-type]
     )
-    h_scale_cfg = float(args.h_scale) if args.h_scale is not None else float(preset["h_scale"])  # type: ignore[arg-type]
-    h_min_cfg = float(args.h_min) if args.h_min is not None else float(preset["h_min"])  # type: ignore[arg-type]
-    h_max_cfg = float(args.h_max) if args.h_max is not None else float(preset["h_max"])  # type: ignore[arg-type]
+    default_h_scale = (0.028 if args.tier == "tier3" else 0.038) if is_dton_refined else float(preset["h_scale"])  # type: ignore[arg-type]
+    default_h_min = (0.013 if args.tier == "tier3" else 0.017) if is_dton_refined else float(preset["h_min"])  # type: ignore[arg-type]
+    default_h_max = (0.052 if args.tier == "tier3" else 0.068) if is_dton_refined else float(preset["h_max"])  # type: ignore[arg-type]
+    h_scale_cfg = float(args.h_scale) if args.h_scale is not None else default_h_scale
+    h_min_cfg = float(args.h_min) if args.h_min is not None else default_h_min
+    h_max_cfg = float(args.h_max) if args.h_max is not None else default_h_max
     control_degree_cfg = (
         int(args.control_degree) if args.control_degree is not None else int(preset["control_degree"])  # type: ignore[arg-type]
     )
@@ -547,7 +558,7 @@ def main() -> None:
         stem_tag = ("_discrete" if is_disc else "") + bc_suffix + "_traces"
         h5_path = base_h5.with_name(base_h5.stem.replace("_traces", stem_tag) + base_h5.suffix)
 
-    extra_sfx = (f"_u{args.right_unclamped}" if args.right_unclamped > 0 else "") + (
+    extra_sfx = (f"_u{r_unc_eff}" if r_unc_eff > 0 else "") + (
         "_h1" if args.reg_norm == "h1" else ""
     )
 
@@ -688,8 +699,8 @@ def main() -> None:
             flush=True,
         )
 
-    if args.right_unclamped != 0:
-        ds = ds.with_right_unclamped(int(args.right_unclamped))
+    if r_unc_eff != 0:
+        ds = ds.with_right_unclamped(r_unc_eff)
         print(
             f"Temporal basis re-interpreted with right_unclamped={ds.right_unclamped} "
             f"(N_ts={ds.n_ts}, min_active_tau={ds.basis.min_active_tau:.4f})",

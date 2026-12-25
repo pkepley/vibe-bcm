@@ -361,6 +361,12 @@ def main() -> None:
         help="D-to-N boundary flux acquisition mode: 'variational' (default), 'consistent_flux' (3b pointwise Gresho-Sani), or 'direct_gradient' (pointwise nu.grad u).",
     )
     parser.add_argument(
+        "--h-scale",
+        type=float,
+        default=None,
+        help="Adapted disk mesh size scale (default: 0.040 for D-to-N, 0.085 for N-to-D).",
+    )
+    parser.add_argument(
         "--elements-per-panel",
         type=float,
         default=None,
@@ -406,11 +412,17 @@ def main() -> None:
     basis = BSplineBasis(T=T, n_ts=n_ts, degree=p_deg)
     grid = basis.recording_grid(substeps_per_spline=substeps)
 
+    h_scale_eff = float(args.h_scale) if args.h_scale is not None else (0.040 if bc_type == "dirichlet" else 0.085)
+    h_scale_ratio = h_scale_eff / 0.085
+    h_min_eff = round(0.032 * h_scale_ratio, 4) if h_scale_eff != 0.085 else 0.032
+    h_max_eff = round(0.11 * h_scale_ratio, 4) if h_scale_eff != 0.085 else 0.11
+    h_suffix = f"_h{int(round(1000 * h_scale_eff)):03d}" if abs(h_scale_eff - 0.085) > 1e-6 else ""
+
     is_disc = args.acquisition_mode == "discrete_receivers"
     archive_name = (
-        f"wavespeed_two_lenses_nondiv_discrete{bc_suffix}{deg_suffix}{nint_suffix}{flux_suffix}.h5"
+        f"wavespeed_two_lenses_nondiv_discrete{bc_suffix}{deg_suffix}{nint_suffix}{h_suffix}{flux_suffix}.h5"
         if is_disc
-        else f"wavespeed_two_lenses_nondiv_galerkin{bc_suffix}{deg_suffix}{nint_suffix}.h5"
+        else f"wavespeed_two_lenses_nondiv_galerkin{bc_suffix}{deg_suffix}{nint_suffix}{h_suffix}.h5"
     )
     archive_path = args.output_dir / archive_name
 
@@ -432,9 +444,9 @@ def main() -> None:
         center=(0.0, 0.0),
         radius=1.0,
         c_func=c_fn,
-        h_scale=0.085,
-        h_min=0.032,
-        h_max=0.11,
+        h_scale=h_scale_eff,
+        h_min=h_min_eff,
+        h_max=h_max_eff,
         mesh_order=2,
         boundary_refinement=bdy_ref,
     )
@@ -678,7 +690,7 @@ def main() -> None:
         spl_sfx = "_wspl" if args.robust_spline else ""
         unc_sfx = f"_u{ds.right_unclamped}" if ds.right_unclamped > 0 else ""
         noise_sfx = "" if args.noise_rel == 0.0 else f"_noise{args.noise_rel:.0e}".replace("-", "m")
-        suffix = f"{bc_suffix}{deg_suffix}{nint_suffix}{flux_suffix}{reg_sfx}{spl_sfx}{unc_sfx}{noise_sfx}"
+        suffix = f"{bc_suffix}{deg_suffix}{nint_suffix}{h_suffix}{flux_suffix}{reg_sfx}{spl_sfx}{unc_sfx}{noise_sfx}"
         deg_tag = f", p={ds.spline_degree}" if ds.spline_degree != 3 else ""
         unc_tag = f", r={ds.right_unclamped}" if ds.right_unclamped > 0 else ""
         flux_tag = f", {flux_mode}" if flux_mode != "variational" else ""

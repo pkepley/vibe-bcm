@@ -328,6 +328,18 @@ def main() -> None:
         default=None,
         help="Recording substeps per spline interval (default: 10 for D-to-N, 6 for N-to-D).",
     )
+    parser.add_argument(
+        "--h-scale",
+        type=float,
+        default=None,
+        help="Disk mesh size scale (default: 0.030 for D-to-N, 0.060 for N-to-D).",
+    )
+    parser.add_argument(
+        "--elements-per-panel",
+        type=float,
+        default=0.0,
+        help="Optional boundary mesh refinement ratio (FEM edges per control panel; 0 = uniform).",
+    )
     parser.add_argument("--force-record", action="store_true")
     parser.add_argument("--output-dir", type=Path, default=Path("outputs"))
     args = parser.parse_args()
@@ -367,25 +379,43 @@ def main() -> None:
     basis = BSplineBasis(T=T, n_ts=n_ts, degree=p_deg)
     grid = basis.recording_grid(substeps_per_spline=substeps)
 
+    from bcm import DiscreteReceiverArray
+    from wave_solver import BoundaryRefinementSpec
+
+    h_scale_eff = float(args.h_scale) if args.h_scale is not None else (0.030 if bc_type == "dirichlet" else 0.060)
+    h_min_eff = round(0.73 * h_scale_eff, 4)
+    h_max_eff = round(1.27 * h_scale_eff, 4)
+    epp_eff = float(args.elements_per_panel)
+    h_suffix = f"_h{int(round(1000 * h_scale_eff)):03d}" if abs(h_scale_eff - 0.060) > 1e-6 else ""
+    epp_suffix = f"_bref{epp_eff:g}" if epp_eff > 0.0 else ""
+
     is_disc = args.acquisition_mode == "discrete_receivers"
     archive_name = (
-        f"wavespeed_constant_disk_nondiv_discrete{bc_suffix}{deg_suffix}{nint_suffix}{step_suffix}.h5"
+        f"wavespeed_constant_disk_nondiv_discrete{bc_suffix}{deg_suffix}{nint_suffix}{h_suffix}{epp_suffix}{step_suffix}.h5"
         if is_disc
-        else f"wavespeed_constant_disk_nondiv_galerkin{bc_suffix}{deg_suffix}{nint_suffix}{step_suffix}.h5"
+        else f"wavespeed_constant_disk_nondiv_galerkin{bc_suffix}{deg_suffix}{nint_suffix}{h_suffix}{epp_suffix}{step_suffix}.h5"
     )
     archive_path = args.output_dir / archive_name
 
     curve = CircularArcCurve(center=(0.0, 0.0), radius=1.0, closed=True)
     gb = GeometricBoundaryBasis(curve, n_panels=n_panels, degree=1)
+    bdy_ref = None
+    if epp_eff > 0.0:
+        ref_rec = DiscreteReceiverArray.uniform(curve, n_receivers=8 * n_panels, quadrature="gauss_panel")
+        bdy_ref = BoundaryRefinementSpec.from_panel_width(
+            ref_rec.coords, gb.h_panel, elements_per_panel=epp_eff, transition_width=0.18
+        )
+        h_min_eff = min(h_min_eff, round(0.8 * gb.h_panel / epp_eff, 4))
     mesh_fn = partial(
         create_adapted_disk_2d,
         center=(0.0, 0.0),
         radius=1.0,
         c_func=1.0,
-        h_scale=0.06,
-        h_min=0.045,
-        h_max=0.075,
+        h_scale=h_scale_eff,
+        h_min=h_min_eff,
+        h_max=h_max_eff,
         mesh_order=2,
+        boundary_refinement=bdy_ref,
     )
     tc = _make_time_config(stepper, dt=grid.dt_r, t_end=2.0 * T, n_steps=grid.n_tr - 1)
     sc = SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0)
@@ -578,7 +608,7 @@ def main() -> None:
     spl_suffix = "_wspl" if args.robust_spline else ""
     noise_suffix = f"_noise{args.noise_rel:.0e}".replace("-", "m") if args.noise_rel > 0.0 else ""
     mode_suffix = "_oracle" if args.distance_mode == "oracle" else ""
-    suffix = f"{bc_suffix}{deg_suffix}{nint_suffix}{step_suffix}{quad_suffix}{reg_suffix}{spl_suffix}{unc_suffix}{mode_suffix}{noise_suffix}"
+    suffix = f"{bc_suffix}{deg_suffix}{nint_suffix}{h_suffix}{epp_suffix}{step_suffix}{quad_suffix}{reg_suffix}{spl_suffix}{unc_suffix}{mode_suffix}{noise_suffix}"
 
     deg_tag = f", p={ds.spline_degree}" if ds.spline_degree != 3 else ""
     unc_tag = f", r={ds.right_unclamped}" if ds.right_unclamped > 0 else ""
