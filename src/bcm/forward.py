@@ -42,6 +42,66 @@ from bcm.spatial import (
 from bcm.temporal import BSplineBasis, RecordingGrid
 
 
+def _warn_dton_temporal_guardrails(
+    basis: BSplineBasis | None,
+    time_config: Any,
+    solver_config: Any,
+    bc_type: str,
+    *,
+    dt_s_fallback: float | None = None,
+    stacklevel: int = 3,
+) -> None:
+    """Emit non-fatal UserWarnings for under-resolved consistent-mass D-to-N temporal configs."""
+    if bc_type != "dirichlet" or bool(getattr(solver_config, "mass_lumping", False)):
+        return
+
+    dt_fem = float(time_config.dt)
+    dt_s = float(basis.dt_s) if basis is not None else float(dt_s_fallback or 0.0)
+    if dt_fem <= 0.0 or dt_s <= 0.0:
+        return
+
+    sub_per_knot = dt_s / dt_fem
+    is_non_commensurate = abs(round(sub_per_knot) * dt_fem - dt_s) > 1e-9 * dt_s
+    dir_method = str(getattr(solver_config, "dirichlet_method", "lifting"))
+    method = str(getattr(time_config, "method", "newmark"))
+    beta = float(getattr(time_config, "beta", 0.25))
+
+    if dir_method == "lifting":
+        if basis is not None and int(basis.degree) < 4:
+            warnings.warn(
+                f"Consistent-mass D-to-N lifting with B-spline degree={basis.degree} (< 4) "
+                "excites P2/P3 optical-branch flux ringing from piecewise-linear/discontinuous "
+                "psi_0''; recommend BSplineBasis(..., degree=4) or degree=5.",
+                UserWarning,
+                stacklevel=stacklevel,
+            )
+        if basis is not None and int(basis.degree) == 3 and is_non_commensurate:
+            warnings.warn(
+                f"Non-commensurate consistent-mass D-to-N lifting (dt_s/dt_fem={sub_per_knot:.4f}) "
+                "with cubic B-splines (degree=3) causes an indefinite K_tilde floor (~1e-4) from "
+                "psi_0'' slope discontinuities across spline knots; recommend degree=4 or 5.",
+                UserWarning,
+                stacklevel=stacklevel,
+            )
+        if method == "newmark" and (beta == 0.5 or sub_per_knot < 20.0):
+            warnings.warn(
+                f"2nd-order Newmark (beta={beta}, dt_s/dt_fem={sub_per_knot:.2f}) under-resolves "
+                "consistent-mass D-to-N lifting; recommend TimeStepperConfig.suzuki4 "
+                "(dt <= dt_s / 10 for degree=5, dt_s / 12 for degree=4) or "
+                "TimeStepperConfig.yoshida6.",
+                UserWarning,
+                stacklevel=stacklevel,
+            )
+    elif method == "newmark" and beta == 0.5:
+        warnings.warn(
+            f"Newmark beta=0.5 (dt_s/dt_fem={sub_per_knot:.2f}) introduces elevated phase "
+            "dispersion over [0, 2T] for D-to-N Nitsche; recommend "
+            "TimeStepperConfig.average_acceleration (beta=0.25) or TimeStepperConfig.suzuki4.",
+            UserWarning,
+            stacklevel=stacklevel,
+        )
+
+
 class ForwardRunnerProtocol(Protocol):
     """Solver-agnostic contract for recording boundary Dirichlet traces on ``[0, 2T]``."""
 
@@ -369,6 +429,7 @@ class WaveSolverForwardAdapter:
         consistent_flux_R: ConsistentBoundaryFluxOperator | None = None,
         W_R_discrete: np.ndarray | None = None,
         return_raw_receivers: bool = False,
+        _emit_guardrails: bool = True,
     ) -> np.ndarray | tuple[Any, ...]:
         """Run one Dirichlet solve (lifting or Symmetric Nitsche) for boundary profile ``p_j = P[:, j]``.
 
@@ -388,6 +449,15 @@ class WaveSolverForwardAdapter:
         if self.bc_type != "dirichlet":
             raise RuntimeError(
                 f"record_dirichlet_source requires solver with bc_type='dirichlet', got {self.bc_type!r}."
+            )
+        if _emit_guardrails:
+            _warn_dton_temporal_guardrails(
+                basis=None,
+                time_config=self.solver.time_config,
+                solver_config=self.solver.solver_config,
+                bc_type=self.bc_type,
+                dt_s_fallback=grid.dt_r * float(grid.substeps_per_spline),
+                stacklevel=3,
             )
         if time_resampling not in ("auto", "exact_substeps", "cubic_spline"):
             raise ValueError(
@@ -749,17 +819,77 @@ class WaveSolverForwardAdapter:
         from petsc4py import PETSc
 
         dt_fem = float(self.solver.time_config.dt)
+        n_owned = int(
+            self.solver.V.dofmap.index_map.size_local * self.solver.V.dofmap.index_map_bs
+        )
 
+        is_exact_T = False
+        n_steps_T = 0
         if grid is not None and self._exact_substeps_if_commensurate(grid) is not None:
             substeps = self._substeps_per_record(grid)
             n_steps_T = (grid.n_tr_T - 1) * substeps
+            is_exact_T = True
         else:
             ratio = basis.T / dt_fem
-            n_steps_T = round(ratio)
-            if abs(n_steps_T * dt_fem - basis.T) > 1e-9 * basis.T:
-                raise ValueError(
-                    f"T={basis.T} must be an integer multiple of solver dt_fem={dt_fem}."
+            cand_steps = round(ratio)
+            if cand_steps >= 1 and abs(cand_steps * dt_fem - basis.T) <= 1e-9 * max(1.0, basis.T):
+                n_steps_T = int(cand_steps)
+                is_exact_T = True
+
+        def _solve_to_T(rhs_callable: Callable[[float, Any], bool]) -> tuple[np.ndarray, np.ndarray | None]:
+            if is_exact_T:
+                u_out = self.solver.solve_with_rhs_callable(
+                    rhs_fn=rhs_callable,
+                    n_steps=n_steps_T,
+                    record_every=0,
+                    on_record=None,
+                    return_final_u=True,
+                    zero_initial_conditions=True,
                 )
+                assert u_out is not None
+                v_out = (
+                    self.solver.v.x.array[:n_owned].astype(np.float64, copy=True)
+                    if return_velocity
+                    else None
+                )
+                return u_out, v_out
+
+            # Non-commensurate T / dt_fem: advance 2 steps past T and evaluate local CubicSpline at T
+            n_lo = max(0, int(math.floor(basis.T / dt_fem)) - 2)
+            n_hi = max(n_lo + 4, int(math.ceil(basis.T / dt_fem)) + 2)
+            win_t: list[float] = []
+            win_u: list[np.ndarray] = []
+            win_v: list[np.ndarray] = []
+
+            def _on_rec_win(rec_idx: int, t_val: float, u_owned: np.ndarray) -> None:
+                if rec_idx >= n_lo:
+                    win_t.append(float(t_val))
+                    win_u.append(u_owned.astype(np.float64, copy=True))
+                    if return_velocity:
+                        win_v.append(
+                            self.solver.v.x.array[:n_owned].astype(np.float64, copy=True)
+                        )
+
+            self.solver.solve_with_rhs_callable(
+                rhs_fn=rhs_callable,
+                n_steps=n_hi,
+                record_every=1,
+                on_record=_on_rec_win,
+                return_final_u=False,
+                zero_initial_conditions=True,
+            )
+            t_arr = np.asarray(win_t, dtype=np.float64)
+            u_out = np.asarray(
+                CubicSpline(t_arr, np.vstack(win_u), axis=0)(basis.T), dtype=np.float64
+            )
+            v_out = (
+                np.asarray(
+                    CubicSpline(t_arr, np.vstack(win_v), axis=0)(basis.T), dtype=np.float64
+                )
+                if return_velocity
+                else None
+            )
+            return u_out, v_out
 
         if self.bc_type == "dirichlet":
             b_dofs = self.solver.dirichlet_boundary_dofs
@@ -780,15 +910,7 @@ class WaveSolverForwardAdapter:
             F_mat = np.asarray(f_coeffs, dtype=np.float64).reshape(basis.n_ts, n_xs)
             _rhs_fn_dir = self._make_dirichlet_control_rhs(F_mat, P_csr, basis)
 
-            u_T = self.solver.solve_with_rhs_callable(
-                rhs_fn=_rhs_fn_dir,
-                n_steps=n_steps_T,
-                record_every=0,
-                on_record=None,
-                return_final_u=True,
-                zero_initial_conditions=True,
-            )
-            assert u_T is not None
+            u_T, v_T = _solve_to_T(_rhs_fn_dir)
             is_lifting = self.dirichlet_method == "lifting"
             if is_lifting:
                 # For right-unclamped splines where f(T) != 0, reconstruct physical boundary lift u_B(T)
@@ -796,13 +918,21 @@ class WaveSolverForwardAdapter:
                 if idx0_T.size > 0:
                     u_T = u_T.copy()
                     u_T[b_dofs] = P_csr @ (vals0_T @ F_mat[idx0_T, :])
+                else:
+                    u_T = u_T.copy()
+                    u_T[b_dofs] = 0.0
             if return_velocity:
-                n_owned = self.solver.V.dofmap.index_map.size_local * self.solver.V.dofmap.index_map_bs
-                v_T = self.solver.v.x.array[:n_owned].astype(np.float64, copy=True)
-                if is_lifting and basis.right_unclamped > 0:
-                    dpsi_T = basis.eval_derivative_matrix(np.array([basis.T], dtype=np.float64))[:, 0]
-                    if np.any(dpsi_T != 0.0):
-                        v_T[b_dofs] = P_csr @ (dpsi_T @ F_mat)
+                assert v_T is not None
+                if is_lifting:
+                    v_T = v_T.copy()
+                    if basis.right_unclamped > 0:
+                        dpsi_T = basis.eval_derivative_matrix(np.array([basis.T], dtype=np.float64))[:, 0]
+                        if np.any(dpsi_T != 0.0):
+                            v_T[b_dofs] = P_csr @ (dpsi_T @ F_mat)
+                        else:
+                            v_T[b_dofs] = 0.0
+                    else:
+                        v_T[b_dofs] = 0.0
                 return u_T, v_T
             return u_T
 
@@ -811,7 +941,6 @@ class WaveSolverForwardAdapter:
         n_xs = C.shape[0]
         F_mat = np.asarray(f_coeffs, dtype=np.float64).reshape(basis.n_ts, n_xs)
         CT = C.T.tocsr()
-        n_owned = self.solver.V.dofmap.index_map.size_local * self.solver.V.dofmap.index_map_bs
         is_mpi = self._is_parallel_comm
 
         def _rhs_fn(t_val: float, out_vec: Any) -> bool:
@@ -828,17 +957,9 @@ class WaveSolverForwardAdapter:
                 )
             return True
 
-        u_T = self.solver.solve_with_rhs_callable(
-            rhs_fn=_rhs_fn,
-            n_steps=n_steps_T,
-            record_every=0,
-            on_record=None,
-            return_final_u=True,
-            zero_initial_conditions=True,
-        )
-        assert u_T is not None
+        u_T, v_T = _solve_to_T(_rhs_fn)
         if return_velocity:
-            v_T = self.solver.v.x.array[:n_owned].astype(np.float64, copy=True)
+            assert v_T is not None
             return u_T, v_T
         return u_T
 
@@ -2209,6 +2330,7 @@ def _worker_record_chunk(
                     consistent_flux_R=runner.consistent_flux_R,
                     W_R_discrete=w_r_disc,
                     return_raw_receivers=bool(raw_chunk is not None),
+                    _emit_guardrails=False,
                 )
                 if raw_chunk is not None and s_chunk is not None:
                     assert isinstance(out_d, tuple) and len(out_d) == 3
@@ -2380,6 +2502,31 @@ def record_response_tensor(
     if n_workers < 1:
         raise ValueError(f"n_workers must be >= 1, got {n_workers}")
 
+    guardrails_checked = False
+    if isinstance(runner, WaveSolverForwardAdapter):
+        _warn_dton_temporal_guardrails(
+            basis,
+            runner.solver.time_config,
+            runner.solver.solver_config,
+            runner.bc_type,
+            stacklevel=3,
+        )
+        guardrails_checked = True
+    elif (
+        worker_factory is not None
+        and hasattr(worker_factory, "time_config")
+        and hasattr(worker_factory, "solver_config")
+        and hasattr(worker_factory, "bc_type")
+    ):
+        _warn_dton_temporal_guardrails(
+            basis,
+            worker_factory.time_config,
+            worker_factory.solver_config,
+            str(worker_factory.bc_type),
+            stacklevel=3,
+        )
+        guardrails_checked = True
+
     t0 = time.perf_counter()
     extra_meta = dict(metadata) if metadata is not None else {}
 
@@ -2408,6 +2555,15 @@ def record_response_tensor(
                 )
             runner, control_space = worker_factory()
             created_locally = True
+            if (not guardrails_checked) and isinstance(runner, WaveSolverForwardAdapter):
+                _warn_dton_temporal_guardrails(
+                    basis,
+                    runner.solver.time_config,
+                    runner.solver.solver_config,
+                    runner.bc_type,
+                    stacklevel=3,
+                )
+                guardrails_checked = True
         try:
             is_dirichlet = (
                 isinstance(runner, WaveSolverForwardAdapter) and runner.bc_type == "dirichlet"
@@ -2470,6 +2626,7 @@ def record_response_tensor(
                         consistent_flux_R=runner.consistent_flux_R,
                         W_R_discrete=w_r_disc,
                         return_raw_receivers=bool(U_rec_all is not None),
+                        _emit_guardrails=False,
                     )
                     if U_rec_all is not None and S_raw_all is not None:
                         assert isinstance(out_d, tuple) and len(out_d) == 3
