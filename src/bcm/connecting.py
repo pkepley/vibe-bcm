@@ -14,6 +14,7 @@ from bcm.temporal import (
     BSplineBasis,
     RecordingGrid,
     build_blagoveshchenskii_kernels,
+    resolve_shifted_quadrature,
 )
 
 
@@ -38,7 +39,7 @@ def assemble_connecting_matrix(
     D: np.ndarray,
     basis: BSplineBasis,
     grid: RecordingGrid,
-    quadrature: str = "simpson",
+    quadrature: str = "auto",
 ) -> ConnectingMatrixResult:
     """Assemble the symmetric weak-form connecting matrix ``K_tilde`` in ``float64``.
 
@@ -60,6 +61,9 @@ def assemble_connecting_matrix(
     n_tr_T = grid.n_tr_T
     shifts = grid.shifts
 
+    resolved_quad = resolve_shifted_quadrature(
+        basis, grid, quadrature, warn_unclamped_trap=False
+    )
     Psi, Phi = build_blagoveshchenskii_kernels(basis, grid, quadrature=quadrature)
 
     M = np.zeros((n_ts, n_xs, n_ts, n_xs), dtype=np.float64)
@@ -92,7 +96,7 @@ def assemble_connecting_matrix(
         asymmetry_rel=asymmetry_rel,
         n_ts=n_ts,
         n_xs=n_xs,
-        quadrature=quadrature,
+        quadrature=resolved_quad,
         assembly_time=elapsed,
     )
 
@@ -102,7 +106,7 @@ def assemble_subhorizon_connecting_matrix(
     T_sub: float,
     *,
     right_unclamped: int | None = None,
-    quadrature: str = "simpson",
+    quadrature: str = "auto",
 ) -> tuple[ConnectingMatrixResult, BSplineBasis, RecordingGrid]:
     """Assemble the connecting matrix ``K_tilde^{T_sub}`` directly from the ``[0, 2 * T_sub]`` slice of a ``[0, 2T]`` ``TraceDataset``.
 
@@ -137,7 +141,7 @@ def assemble_collar_connecting_blocks(
     basis: BSplineBasis,
     grid: RecordingGrid,
     active_time_indices: np.ndarray,
-    quadrature: str = "simpson",
+    quadrature: str = "auto",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Assemble only the active collar rows ``K_act_full = K_tilde[I_act, :]`` and ``K_act = K_tilde[I_act, I_act]``.
 
@@ -214,7 +218,7 @@ def assemble_subhorizon_collar_connecting_blocks(
     r: float,
     *,
     right_unclamped: int | None = None,
-    quadrature: str = "simpson",
+    quadrature: str = "auto",
     tol: float = 1e-12,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, BSplineBasis, RecordingGrid]:
     """Assemble memory-lean active collar blocks ``(K_act, K_act_full, active_flat)`` at sub-horizon ``T_sub``.
@@ -265,7 +269,7 @@ class ConnectingLinearOperator(LinearOperator):
         D: np.ndarray,
         basis: BSplineBasis,
         grid: RecordingGrid,
-        quadrature: str = "simpson",
+        quadrature: str = "auto",
     ) -> None:
         D_arr = np.asarray(D, dtype=np.float64)
         if D_arr.ndim != 3 or D_arr.shape[0] != D_arr.shape[1] or D_arr.shape[2] != grid.n_tr:
@@ -278,7 +282,9 @@ class ConnectingLinearOperator(LinearOperator):
         self.n_tr = int(grid.n_tr)
         self.n_tr_T = int(grid.n_tr_T)
         self.shifts = grid.shifts.astype(np.int64, copy=True)
-        self.quadrature = quadrature
+        self.quadrature = resolve_shifted_quadrature(
+            basis, grid, quadrature, warn_unclamped_trap=False
+        )
 
         self._Psi, self._Phi = build_blagoveshchenskii_kernels(basis, grid, quadrature=quadrature)
 

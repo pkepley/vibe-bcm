@@ -184,6 +184,7 @@ from bcm.spatial import (
 from bcm.temporal import (
     BSplineBasis,
     RecordingGrid,
+    TemporalResolutionRecommendation,
     bspline_d1,
     bspline_d2,
     build_blagoveshchenskii_kernels,
@@ -198,6 +199,9 @@ from bcm.temporal import (
     eval_cubic_bspline_d1,
     eval_cubic_bspline_d2,
     quadrature_weights,
+    recommend_forward_dt,
+    resolve_receiver_quadrature,
+    resolve_shifted_quadrature,
 )
 from bcm.travel_time import (
     AnalyticalOracle,
@@ -230,6 +234,7 @@ __all__ = [
     # temporal
     "BSplineBasis",
     "RecordingGrid",
+    "TemporalResolutionRecommendation",
     "cardinal_bspline_gram_diags",
     "cardinal_bspline_stiffness_diags",
     "eval_cardinal_bspline",
@@ -243,7 +248,10 @@ __all__ = [
     "bspline_d2",
     "eval_cubic_bspline_antiderivative",
     "quadrature_weights",
+    "resolve_shifted_quadrature",
+    "resolve_receiver_quadrature",
     "build_blagoveshchenskii_kernels",
+    "recommend_forward_dt",
     # boundary_basis
     "SpatialBasisProtocol",
     "BoundaryCurve",

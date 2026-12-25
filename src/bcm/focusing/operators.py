@@ -7,7 +7,12 @@ import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 
 from bcm.focusing.spaces import FocusingTemporalSpace, build_focusing_temporal_space
-from bcm.temporal import BSplineBasis, RecordingGrid, quadrature_weights
+from bcm.temporal import (
+    BSplineBasis,
+    RecordingGrid,
+    quadrature_weights,
+    resolve_shifted_quadrature,
+)
 
 
 def _validate_D(D: np.ndarray, grid: RecordingGrid) -> np.ndarray:
@@ -25,7 +30,7 @@ def assemble_energy_matrix(
     grid: RecordingGrid,
     *,
     tspace: FocusingTemporalSpace | None = None,
-    quadrature: str = "simpson",
+    quadrature: str = "auto",
 ) -> np.ndarray:
     """Assemble symmetric energy matrix ``E_tilde`` of shape ``(N_t_y * N_xs, N_t_y * N_xs)``.
 
@@ -43,7 +48,8 @@ def assemble_energy_matrix(
     n_tr_T = grid.n_tr_T
     shift_y = grid.shifts[ts.interior_t_indices]
 
-    w_T = quadrature_weights(n_tr_T, grid.dt_r, rule=quadrature)
+    rule = resolve_shifted_quadrature(basis, grid, quadrature)
+    w_T = quadrature_weights(n_tr_T, grid.dt_r, rule=rule)
     W_dpsi = ts.dpsi_y_on_tr * w_T[None, :]  # (n_t_y, n_tr_T)
 
     M_E = np.zeros((n_t_y, n_xs, n_t_y, n_xs), dtype=np.float64)
@@ -66,7 +72,7 @@ def assemble_cross_connecting_matrix(
     grid: RecordingGrid,
     *,
     tspace: FocusingTemporalSpace | None = None,
-    quadrature: str = "simpson",
+    quadrature: str = "auto",
 ) -> np.ndarray:
     """Assemble ``K_dt`` of shape ``(N_t_y * N_xs, N_ts * N_xs)`` for ``<d_t u^a(T), u^h(T)>_{L^2_mu}``.
 
@@ -85,8 +91,9 @@ def assemble_cross_connecting_matrix(
     shifts = grid.shifts
     shift_y = shifts[ts.interior_t_indices]
 
-    w_T = quadrature_weights(n_tr_T, grid.dt_r, rule=quadrature)
-    w_2T = quadrature_weights(n_tr, grid.dt_r, rule=quadrature)
+    rule = resolve_shifted_quadrature(basis, grid, quadrature)
+    w_T = quadrature_weights(n_tr_T, grid.dt_r, rule=rule)
+    w_2T = quadrature_weights(n_tr, grid.dt_r, rule=rule)
 
     W_fold = 0.5 * ts.psi_y_folded_on_2T * w_2T[None, :]  # (n_t_y, n_tr)
     W_psi = 0.5 * ts.psi_on_tr * w_T[None, :]  # (n_ts, n_tr_T)
@@ -149,7 +156,7 @@ def apply_cross_connecting_rhs(
     grid: RecordingGrid,
     *,
     tspace: FocusingTemporalSpace | None = None,
-    quadrature: str = "simpson",
+    quadrature: str = "auto",
 ) -> np.ndarray:
     """Matrix-free evaluation of ``r = K_dt @ psi_alpha`` of shape ``(N_t_y * N_xs,)``."""
     D_arr = _validate_D(D, grid)
@@ -164,8 +171,9 @@ def apply_cross_connecting_rhs(
 
     psi_2d = np.asarray(psi_alpha, dtype=np.float64).reshape(n_ts, n_xs)
 
-    w_T = quadrature_weights(n_tr_T, grid.dt_r, rule=quadrature)
-    w_2T = quadrature_weights(n_tr, grid.dt_r, rule=quadrature)
+    rule = resolve_shifted_quadrature(basis, grid, quadrature)
+    w_T = quadrature_weights(n_tr_T, grid.dt_r, rule=rule)
+    w_2T = quadrature_weights(n_tr, grid.dt_r, rule=rule)
 
     W_fold = 0.5 * ts.psi_y_folded_on_2T * w_2T[None, :]  # (n_t_y, n_tr)
     W_psi = 0.5 * ts.psi_on_tr * w_T[None, :]  # (n_ts, n_tr_T)

@@ -411,7 +411,7 @@ def estimate_operator_noise_norm(
     delta_D: np.ndarray | None = None,
     sigma_abs: float | None = None,
     corr_time: float | None = None,
-    quadrature: str = "simpson",
+    quadrature: str = "auto",
     n_draws: int = 3,
     n_lanczos: int = 30,
     seed: int = 0,

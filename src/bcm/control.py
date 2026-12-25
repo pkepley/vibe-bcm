@@ -16,7 +16,11 @@ import scipy.sparse.linalg as spla
 
 from bcm.connecting import ConnectingLinearOperator
 from bcm.spatial import BoundaryControlSpace
-from bcm.temporal import BSplineBasis, quadrature_weights
+from bcm.temporal import (
+    BSplineBasis,
+    quadrature_weights,
+    resolve_receiver_quadrature,
+)
 
 
 def build_spacetime_gram(G_t: sp.spmatrix, G_x: sp.spmatrix) -> sp.csc_matrix:
@@ -82,13 +86,16 @@ def contract_receiver_functional(
     T: float,
     *,
     quadrature: str = "auto",
+    substeps_per_spline: int | None = None,
+    right_unclamped: int = 0,
 ) -> np.ndarray:
     """Return ``r_phi`` of shape ``(N_t_s, N_x)`` with ``r_phi[i, j] = int_0^T (T - t) S_phi[j](t - t_i) dt``.
 
-    Uses the same composite temporal quadrature rule (Simpson by default when uniform with even
-    subintervals, matching ``bcm.connecting``) and shift indexing on commensurate grids, with
-    cubic interpolation fallback for non-commensurate ``t_s``. Flatten with ``.reshape(-1)`` to
-    match ``BoundaryControlSpace`` row-major ``(i, j)`` ordering.
+    Rejects odd ``substeps_per_spline`` under ``quadrature="simpson"`` (which flips Simpson parity
+    across spline-knot kinks), while ``quadrature="auto"`` selects composite Simpson whenever the
+    uniform knot shift stride is even (preserving ``O(dt_r^4)`` accuracy against the nonzero
+    endpoint slope of ``(T - t)`` at ``t = T``). Flatten with ``.reshape(-1)`` to match
+    ``BoundaryControlSpace`` row-major ``(i, j)`` ordering.
     """
     S_arr = np.asarray(S_phi, dtype=np.float64)
     if S_arr.ndim != 2:
@@ -110,8 +117,21 @@ def contract_receiver_functional(
     dt_r = float(diffs_T[0])
     is_uniform = bool(np.allclose(diffs_T, dt_r, rtol=1e-9, atol=1e-12))
     if is_uniform:
-        w_T = quadrature_weights(t_T.size, dt_r, rule=quadrature)
+        r_eff: int | None = int(substeps_per_spline) if substeps_per_spline is not None else None
+        if r_eff is None and t_s_arr.size >= 2 and dt_r > 0.0:
+            diffs_s = np.diff(t_s_arr)
+            dt_s_est = float(diffs_s[0])
+            if dt_s_est > 0.0 and bool(np.allclose(diffs_s, dt_s_est, rtol=1e-9, atol=1e-12)):
+                cand_r = round(dt_s_est / dt_r)
+                if cand_r >= 1 and abs(cand_r * dt_r - dt_s_est) <= 1e-9 * dt_s_est:
+                    r_eff = int(cand_r)
+        rule = resolve_receiver_quadrature(
+            r_eff, t_T.size, quadrature, right_unclamped=int(right_unclamped)
+        )
+        w_T = quadrature_weights(t_T.size, dt_r, rule=rule)
     else:
+        if quadrature == "simpson":
+            raise ValueError("quadrature='simpson' requires a uniform recording grid t_r.")
         w_T = np.empty_like(t_T)
         w_T[0] = 0.5 * (t_T[1] - t_T[0])
         w_T[-1] = 0.5 * (t_T[-1] - t_T[-2])
@@ -158,7 +178,7 @@ def contract_receiver_functional(
 def build_volume_rhs_from_dataset(
     dataset: Any,
     *,
-    quadrature: str = "simpson",
+    quadrature: str = "auto",
 ) -> np.ndarray:
     """Build the full-space volume RHS ``q_one`` matching ``dataset.bc_type``.
 
@@ -179,6 +199,8 @@ def build_volume_rhs_from_dataset(
             dataset.basis.knots,
             dataset.T,
             quadrature=quadrature,
+            substeps_per_spline=int(dataset.substeps_per_spline),
+            right_unclamped=int(dataset.right_unclamped),
         )
         return (-r_one).reshape(-1).astype(np.float64, copy=False)
     raise ValueError(f"Unsupported dataset.bc_type {bc_type!r}; expected 'neumann' or 'dirichlet'.")
@@ -611,7 +633,7 @@ class BCVolumeEstimator:
         G: sp.spmatrix,
         control_space: Any | None = None,
         *,
-        quadrature: str = "simpson",
+        quadrature: str = "auto",
         **kwargs: Any,
     ) -> BCVolumeEstimator:
         """Construct a ``BCVolumeEstimator`` with ``q_one`` automatically matched to ``dataset.bc_type``."""

@@ -151,7 +151,7 @@ def solve_focusing_source(
     *,
     alpha: float = 1e-3,
     beta: float = 1e-4,
-    quadrature: str = "simpson",
+    quadrature: str = "auto",
     solver: Literal["cg", "direct"] = "cg",
     preconditioner: str = "gram_lu",
     rtol: float = 1e-10,

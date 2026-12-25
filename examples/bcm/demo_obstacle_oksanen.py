@@ -545,7 +545,7 @@ def run_benchmark4(out_dir: Path, n_workers: int, use_cache: bool) -> None:
     print("\n=== Benchmark 4: Multi-Obstacle Two Disjoint Disks ([0, 1]^2, single-sided vs full ∂M) ===")
     T = 1.0
     basis = BSplineBasis.from_dt_s(T=T, dt_s=0.02, degree=2, right_unclamped=1)
-    grid = basis.recording_grid(substeps_per_spline=5)
+    grid = basis.recording_grid(substeps_per_spline=6)
     tc = TimeStepperConfig.suzuki4(dt=grid.dt_r, t_end=2.0 * T, n_steps=grid.n_tr - 1)
     sc = SolverConfig(degree=2, mass_lumping=False, linear_solver="direct", record_every=0)
 

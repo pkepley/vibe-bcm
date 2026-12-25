@@ -108,7 +108,7 @@ class CalibratedVolumeEstimator:
         K_obstacle: np.ndarray | ConnectingLinearOperator | None = None,
         K_background: np.ndarray | ConnectingLinearOperator | None = None,
         G: sp.spmatrix | None = None,
-        quadrature: str = "simpson",
+        quadrature: str = "auto",
         solver: str = "direct",
         preconditioner: str = "gram_lu",
         support_mode: str = "strict",

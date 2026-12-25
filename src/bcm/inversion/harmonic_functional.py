@@ -17,7 +17,7 @@ from bcm.boundary_basis import (
 from bcm.control import contract_receiver_functional
 from bcm.forward import TraceDataset
 from bcm.spatial import BoundaryControlSpace, GeometricAcquisitionSpace
-from bcm.temporal import quadrature_weights
+from bcm.temporal import quadrature_weights, resolve_receiver_quadrature
 
 
 @dataclass(frozen=True)
@@ -232,7 +232,7 @@ def build_harmonic_functionals(
     dataset: TraceDataset,
     outward_normals_gamma: np.ndarray | Callable[[np.ndarray], np.ndarray] | None = None,
     *,
-    quadrature: str = "simpson",
+    quadrature: str = "auto",
     prefer_path: Literal["auto", "S_normal", "S_dirichlet", "discrete_receivers", "projected_D"] = "auto",
 ) -> HarmonicFunctionalVectors:
     """Build ``q_1, q_x1, q_x2[, q_x3]`` for Proposition 6 (2D or 3D). Raises if ``dataset.pde_form != 'non_divergence'``."""
@@ -267,13 +267,31 @@ def build_harmonic_functionals(
                 "bc_type='dirichlet' harmonic functionals require dataset.S_one, S_x1, and S_x2."
             )
         r_one = contract_receiver_functional(
-            dataset.S_one, grid.times, basis.knots, dataset.T, quadrature=quadrature
+            dataset.S_one,
+            grid.times,
+            basis.knots,
+            dataset.T,
+            quadrature=quadrature,
+            substeps_per_spline=int(grid.substeps_per_spline),
+            right_unclamped=int(basis.right_unclamped),
         ).reshape(-1)
         r_x1 = contract_receiver_functional(
-            dataset.S_x1, grid.times, basis.knots, dataset.T, quadrature=quadrature
+            dataset.S_x1,
+            grid.times,
+            basis.knots,
+            dataset.T,
+            quadrature=quadrature,
+            substeps_per_spline=int(grid.substeps_per_spline),
+            right_unclamped=int(basis.right_unclamped),
         ).reshape(-1)
         r_x2 = contract_receiver_functional(
-            dataset.S_x2, grid.times, basis.knots, dataset.T, quadrature=quadrature
+            dataset.S_x2,
+            grid.times,
+            basis.knots,
+            dataset.T,
+            quadrature=quadrature,
+            substeps_per_spline=int(grid.substeps_per_spline),
+            right_unclamped=int(basis.right_unclamped),
         ).reshape(-1)
 
         d_normal = _resolve_outward_normal_rhs(space, dataset, outward_normals_gamma)
@@ -351,7 +369,13 @@ def build_harmonic_functionals(
         g_coords = [np.tensordot(gammas[m], D_T, axes=([0], [0])) for m in range(gdim)]
 
     # 3. Temporal contraction: [r_phi]_{i, j} = int_0^T (T - t) g_j^(phi)(t - t_i) dt
-    w_T = quadrature_weights(n_tr_T, grid.dt_r, rule=quadrature)
+    rule_rec = resolve_receiver_quadrature(
+        int(grid.substeps_per_spline),
+        n_tr_T,
+        quadrature,
+        right_unclamped=int(basis.right_unclamped),
+    )
+    w_T = quadrature_weights(n_tr_T, grid.dt_r, rule=rule_rec)
     b_T = (basis.T - grid.times_T) * w_T  # (n_tr_T,)
 
     r_coords: list[np.ndarray] = []
