@@ -946,8 +946,8 @@ def main() -> None:
     parser.add_argument(
         "--reg-norm",
         choices=("l2", "h1"),
-        default="l2",
-        help="Tikhonov penalty norm: 'l2' (default) or space-time Sobolev 'h1'.",
+        default=None,
+        help="Tikhonov penalty norm: 'l2' or space-time Sobolev 'h1' (default: 'h1' for D-to-N, 'l2' for N-to-D).",
     )
     parser.add_argument("--workers", type=int, default=min(14, max(1, os.cpu_count() or 1)))
     parser.add_argument("--output-dir", type=Path, default=Path("outputs"))
@@ -967,6 +967,8 @@ def main() -> None:
     out_dir: Path = args.output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     bc_type: str = args.bc_type
+    if args.reg_norm is None:
+        args.reg_norm = "h1" if bc_type == "dirichlet" else "l2"
     p_deg: int = (
         int(args.spline_degree)
         if args.spline_degree is not None

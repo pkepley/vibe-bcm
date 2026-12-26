@@ -171,8 +171,8 @@ def main() -> None:
     parser.add_argument(
         "--reg-norm",
         choices=("l2", "h1"),
-        default="l2",
-        help="Tikhonov penalty norm: 'l2' (default) or space-time Sobolev 'h1'.",
+        default=None,
+        help="Tikhonov penalty norm: 'l2' or space-time Sobolev 'h1' (default: 'h1' for D-to-N, 'l2' for N-to-D).",
     )
     parser.add_argument("--beta-t", type=float, default=None, help="Temporal H^1 derivative weight (default 0.0 for --reg-norm h1).")
     parser.add_argument("--beta-x", type=float, default=None, help="Spatial H^1 derivative weight (default (2*h_x)^2 for --reg-norm h1).")
@@ -188,6 +188,8 @@ def main() -> None:
     args = parser.parse_args()
 
     bc_type: str = args.bc_type
+    if args.reg_norm is None:
+        args.reg_norm = "h1" if bc_type == "dirichlet" else "l2"
     p_deg: int = (
         int(args.spline_degree)
         if args.spline_degree is not None

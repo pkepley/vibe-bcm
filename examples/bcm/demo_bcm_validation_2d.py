@@ -145,8 +145,8 @@ def main() -> None:
     parser.add_argument(
         "--reg-norm",
         choices=("l2", "h1"),
-        default="l2",
-        help="Tikhonov penalty norm for discrete-basis volume sweep: 'l2' (default) or space-time Sobolev 'h1'.",
+        default=None,
+        help="Tikhonov penalty norm for discrete-basis volume sweep: 'l2' or space-time Sobolev 'h1' (default: 'h1' for D-to-N, 'l2' for N-to-D).",
     )
     parser.add_argument(
         "--discrete-only",
@@ -159,6 +159,8 @@ def main() -> None:
     out_dir: Path = args.output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     bc_type: str = args.bc_type
+    if args.reg_norm is None:
+        args.reg_norm = "h1" if bc_type == "dirichlet" else "l2"
     p_deg: int = (
         int(args.spline_degree)
         if args.spline_degree is not None
@@ -583,7 +585,14 @@ def main() -> None:
     assert ds_disc.control_basis is not None
     basis_d6 = ds_disc.basis
     grid_d6 = ds_disc.grid
-    G_disc = build_spacetime_gram(basis_d6.gram_matrix(), ds_disc.control_basis.G_x)
+    if args.reg_norm == "h1":
+        bx_d6 = (2.0 * float(ds_disc.control_basis.h_panel)) ** 2
+        G_disc = build_spacetime_sobolev_gram(
+            basis_d6.gram_matrix(), ds_disc.control_basis.G_x, basis_d6.stiffness_matrix(), ds_disc.control_basis.K_x,
+            beta_t=0.0, beta_x=bx_d6,
+        )
+    else:
+        G_disc = build_spacetime_gram(basis_d6.gram_matrix(), ds_disc.control_basis.G_x)
     disc_vols: dict[float, tuple[np.ndarray, float]] = {}
     base_alpha_disc = 1e-3 if bc_type == "dirichlet" else 1e-4
     for noise_lvl in (0.0, 1e-3, 1e-2):

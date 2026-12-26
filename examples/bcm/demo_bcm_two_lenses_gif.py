@@ -485,10 +485,10 @@ def main() -> None:
     parser.add_argument(
         "--reg-norm",
         choices=("l2", "h1"),
-        default="l2",
-        help="Tikhonov penalty norm: 'l2' (default) or space-time Sobolev 'h1'.",
+        default=None,
+        help="Tikhonov penalty norm: 'l2' or space-time Sobolev 'h1' (default: 'h1' for D-to-N, 'l2' for N-to-D).",
     )
-    parser.add_argument("--beta-t", type=float, default=None, help="Temporal H^1 derivative weight (default 0.0 for --reg-norm h1).")
+    parser.add_argument("--beta-t", type=float, default=None, help="Temporal H^1 derivative weight (default 1e-4 for D-to-N h1, 0.0 for N-to-D).")
     parser.add_argument("--beta-x", type=float, default=None, help="Spatial H^1 derivative weight (default (2*h_x)^2 for --reg-norm h1).")
     parser.add_argument("--tau", type=float, default=None, help="Optional partial support constraint tau <= T")
     parser.add_argument("--workers", type=int, default=14, help="Single-core subprocess workers")
@@ -504,6 +504,8 @@ def main() -> None:
     args = parser.parse_args()
 
     bc_type: str = args.bc_type
+    if args.reg_norm is None:
+        args.reg_norm = "h1" if bc_type == "dirichlet" else "l2"
     p_deg: int = (
         int(args.spline_degree)
         if args.spline_degree is not None
@@ -757,7 +759,7 @@ def main() -> None:
             pts_b = np.asarray(inv_basis.dof_coords[:, :2], dtype=np.float64)
             dists_b = np.linalg.norm(pts_b[:, None, :] - pts_b[None, :, :], axis=2)
             h_x_ctrl = float(np.median(np.sort(dists_b, axis=1)[:, 1]))
-        beta_t_eff = 0.0 if args.beta_t is None else float(args.beta_t)
+        beta_t_eff = (1e-4 if ds.bc_type == "dirichlet" else 0.0) if args.beta_t is None else float(args.beta_t)
         beta_x_eff = (2.0 * h_x_ctrl) ** 2 if args.beta_x is None else float(args.beta_x)
         G = build_spacetime_sobolev_gram(
             basis.gram_matrix(),

@@ -632,14 +632,16 @@ def main() -> None:
     parser.add_argument(
         "--reg-norm",
         choices=("l2", "h1"),
-        default="l2",
-        help="Tikhonov penalty norm: 'l2' (default) or space-time Sobolev 'h1'.",
+        default=None,
+        help="Tikhonov penalty norm: 'l2' or space-time Sobolev 'h1' (default: 'h1' for D-to-N, 'l2' for N-to-D).",
     )
     parser.add_argument("--noise-seed", type=int, default=0, help="PRNG seed for trace noise injection")
     args = parser.parse_args()
 
     out_dir: Path = args.output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
+    if args.reg_norm is None:
+        args.reg_norm = "h1" if args.bc_type == "dirichlet" else "l2"
 
     if 1 in args.tests:
         _plot_test1_h_convergence(out_dir)
