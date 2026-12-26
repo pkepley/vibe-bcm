@@ -1,7 +1,7 @@
 # Temporal & Spatial Resolution Hardening — Current State & Evaluation Results (`vibe-bcm`)
 
 **Branch:** `feat/temporal-resolution-hardening` (branched from `main` at `32fd4ed`)  
-**Status:** Implemented, evaluated, and verified (`8e377ff`..`9fb87fe`)  
+**Status:** Implemented, evaluated, and verified (`8e377ff`..`HEAD`)  
 **Scope:** Hardened temporal quadrature, forward time-step recommendations, D-to-N runtime guardrails, non-commensurate `run_control_to_T`, rigorous Cholesky SPD floor verification, forward Dirichlet wave-solve benchmarks, temporal/spatial discretization sweeps, and updated defaults + regenerated outputs across all 9 D-to-N demos in `examples/bcm/`.
 
 ---
@@ -21,6 +21,9 @@
 | `cee0038` | Incorporate spatial mesh refinement ($\ge 2$ boundary FEM edges per control panel), $1.5\times$ finer $\Delta t_s$, and `right_unclamped=3` defaults across all 8 impacted D-to-N demos. |
 | `7ee1ae2` | Guard `check_generalized_spectrum` trailing temporal block via Cauchy interlacing and catch `LinAlgError` in `BCVolumeEstimator._try_slab_schur_volume`. |
 | `9fb87fe` | Add rigorous Cholesky SPD floor verification and bracket bisection to `check_generalized_spectrum`. |
+| `99a5f58` | Document temporal and spatial resolution hardening state and D-to-N results (`plans/bcm/temporal_resolution_hardening_walkthrough.md`). |
+| `e14d5d1` | Default `--reg-norm` to Sobolev `h1` for D-to-N (`l2` for N-to-D) across BCM demos (evaluated across all 9 D-to-N demos). |
+| *(follow-up)* | Restrict D-to-N `h1` default to wave-speed, noisy-volume, and two-lens control-wave demos; restore `l2` default on localized BDF wave-cap and quarter-arc demos where tangential `H1` regressed accuracy. |
 
 ---
 
@@ -115,25 +118,40 @@ On heterogeneous `TWO_LENS_SPEED` (`n_panels=52, h_scale=0.12`, blind first-arri
   - `h030_unif` (`210` edges, beat `6`): `azim_std = 0.0068`, **`c_RMSE = 0.0259`**, `Cartesian RMSE = 0.0288`.
 - **Two-lens & half-space spatial bottleneck:** Both original demos had $< 1$ boundary FEM edge per control panel (`74` edges for `80` panels in two-lens; `58` edges for `72` panels in half-space!). Refining to $\ge 2$ edges/panel eliminated streaking and produced the largest single end-to-end accuracy jump.
 
+### 4.4 Regularization Norm (`L2` vs. Sobolev `H1`) Across All D-to-N Demos
+Empirical A/B testing of `--reg-norm h1` against `--reg-norm l2` on the cached hardened D-to-N datasets revealed a sharp **two-regime split**:
+
+- **Where Sobolev `H1` clearly wins (kept as D-to-N default):**
+  - `demo_wavespeed_constant_disk.py`: `c_RMSE` `0.0259 → 0.0241` (`max`: `0.0860 → 0.0674`, `-22%`; `Cart`: `0.0288 → 0.0251`; `H1+wspl`: `0.0235 / 0.0231`).
+  - `demo_wavespeed_two_lenses.py`: `c_RMSE` `0.0867 (8.10%) → 0.0578 (5.40%)` (`H1+wspl`, `Cart=0.0726`).
+  - `demo_wavespeed_halfspace.py`: `c_RMSE` `0.0293 → 0.0291`, `Cart` `0.0307 → 0.0292` (`H1+wspl`).
+  - `demo_bcm_two_lenses_gif.py`: `u^f(T)` range collapses **14×** (`[-17.24, +26.97] → [-0.75, +2.41]`) with `beta_t=1e-4, alpha=2e-3`, producing a crisp flat `u ≈ 1` plateau bounded by $\partial M_c(T)$.
+  - `demo_bcm_validation_2d.py`: ties cleanly at `noise=0` and `1e-3`, and improves **3.5×** at `1%` noise (`full_err: 5.21% → 1.48%`, `max_curve_err: 25.55% → 18.31%`).
+  - `demo_obstacle_oksanen.py`: already defaults to space-time `H1` (`beta_t=1e-3, beta_x=1e-3`) and beats N-to-D on heterogeneous Benchmark 3 (`0.758` vs `0.720`).
+- **Where Sobolev `H1` regresses vs. `L2` (reverted to `l2` default):**
+  - `demo_bdf_two_lenses.py`: **2.1×–2.75× worse** under `H1` + L-curve (`s=0.30` Base `0.0156 → 0.0429`, Tier 3 `0.0112 → 0.0244`; `s=0.50` Base `0.0194 → 0.0401`, Tier 3 `0.0177 → 0.0382`). Tangential stiffness $\beta_x K_x$ heavily penalizes spatially localized wave-cap controls $V_y(s, h)$ (collapsing `Vy_err` to `-86%`..`-97%`) and flattens the L-curve so it selects `1000×` larger $\alpha$.
+  - `demo_bdf_curves.py`: Test 1 regresses `+17%` (`0.0156 → 0.0183`, `max: 0.0267 → 0.0353`); Test 2 `0.0186 → 0.0189`; Test 3 ties (`0.0159 → 0.0157`).
+  - `demo_bcm_control_wave_gif.py`: full disk ties (`0.091%`), but quarter-arc regresses on both volume (`19.26% → 25.75%`) and field overshoot (`[-0.56, +1.88] → [-0.51, +2.28]`) at fixed `alpha=1e-3` because tangential $H^1$ fights the partial-arc endpoint jump.
+
 ---
 
 ## 5. Final Before / After Demo Results (`examples/bcm/`)
 
 | Demo (`bc=dirichlet`) | Metric | Original Baseline (`p=3`, coarse mesh, `simpson`) | **Final Hardened (`p=5`, finer $\Delta t_s$, $\ge 2$ edges/panel, `r=3`, `auto`)** | Gain |
 |---|---|---:|---:|---|
-| `demo_wavespeed_constant_disk.py` (`L2`) | $c$ / Cart. RMSE | `0.0637` / `0.0598` *(CN)* | **`0.0259` / `0.0288`** (`max=0.086`) | **2.46× / 2.08×** |
+| `demo_wavespeed_constant_disk.py` (`H1` / `H1+wspl`) | $c$ / Cart. RMSE | `0.0637` / `0.0598` *(CN, L2)* | **`0.0241` / `0.0251`** (`wspl`: **`0.0235` / `0.0231`**) | **2.71× / 2.59×** |
 | `demo_wavespeed_two_lenses.py` (`L2`) | $c$ RMSE (`rel%`) | `0.1262` (`11.79%`) | **`0.0867` (`8.10%`)**, `Phi=0.0288` | **1.46×** |
 | `demo_wavespeed_two_lenses.py` (`H1+wspl`) | $c$ / Cart. RMSE | `0.0920` (`8.57%`) / `0.0970` | **`0.0578` (`5.40%`) / `0.0726`** | **1.59× / 1.34×** |
 | `demo_wavespeed_halfspace.py` (`L2`) | $c$ / Cart. RMSE | `0.1507` (`14.1%`) / `0.1102` | **`0.0293` (`2.76%`) / `0.0307`** | **5.14× / 3.59×** |
 | `demo_wavespeed_halfspace.py` (`H1+wspl`) | $c$ / Cart. RMSE | `0.0996` (`9.32%`) / `0.0764` | **`0.0291` (`2.74%`) / `0.0292`** | **3.42× / 2.62×** |
-| `demo_bcm_validation_2d.py` (Sec. 6 disc.) | Full / max vol err | `2.81%` / `51.11%` | **`0.09%` / `15.90%`** (`rec=3.33e-7`) | **31× / 3.2×** |
-| `demo_bcm_control_wave_gif.py` (full disk) | Vol err / $u^f(T)$ range | `2.79%` / `[-2.64, +3.84]` | **`0.091%` / `[0.86, 1.12]`** (target `1.0`) | **31× / 25× flatter** |
-| `demo_bcm_control_wave_gif.py` (quarter-arc) | Vol err / $u^f(T)$ range | `24.1%` / `[-13.05, +13.32]` | **`19.3%` / `[-0.56, +1.88]`** | **11× tighter** |
-| `demo_bcm_two_lenses_gif.py` (baseline) | Recip. / $u^f(T)$ range | `1.27e-4` / `[-29.7, +38.3]` | **`1.59e-6` / `[-17.2, +27.0]`** | **80× recip.** |
-| `demo_bdf_curves.py` (Tests 1 / 2 / 3) | Pure BC RMSE | `0.0179` / `0.0233` / `0.0220` | **`0.0156` / `0.0186` / `0.0159`** | **-13% to -28%** |
-| `demo_bdf_two_lenses.py` (`s=0.30` Base / T3) | Pure BC RMSE | `0.0222` / `0.0190` | **`0.0156` / `0.0112`** (`slab -3.75%`) | **1.42× / 1.70×** |
-| `demo_bdf_two_lenses.py` (`s=0.50` Base / T3) | Pure BC RMSE | `0.0411` / `0.0320` | **`0.0194` / `0.0177`** | **2.12× / 1.81×** |
-| `demo_obstacle_oksanen.py` (`p=5, r=3`) | B1 / B2-full / B3 IoU | — | **`0.923` / `0.961` / `0.758`** | B3 beats N-to-D (`0.720`) |
+| `demo_bcm_validation_2d.py` (`H1`, Sec. 6 disc.) | Clean / `1%` noise vol err | `2.81%` / — *(L2 `1%`: `5.21%`)* | **`0.09%` / `1.48%`** (`rec=3.33e-7`) | **31× clean / 3.5× noisy** |
+| `demo_bcm_control_wave_gif.py` (`L2`, full disk) | Vol err / $u^f(T)$ range | `2.79%` / `[-2.64, +3.84]` | **`0.091%` / `[0.86, 1.12]`** (target `1.0`) | **31× / 25× flatter** |
+| `demo_bcm_control_wave_gif.py` (`L2`, quarter-arc) | Vol err / $u^f(T)$ range | `24.1%` / `[-13.05, +13.32]` | **`19.3%` / `[-0.56, +1.88]`** | **11× tighter** |
+| `demo_bcm_two_lenses_gif.py` (`H1`, $\beta_t=10^{-4}$) | Recip. / $u^f(T)$ range | `1.27e-4` / `[-29.7, +38.3]` *(L2)* | **`1.59e-6` / `[-0.75, +2.41]`** | **80× recip. / 21× tighter** |
+| `demo_bdf_curves.py` (`L2`, Tests 1 / 2 / 3) | Pure BC RMSE | `0.0179` / `0.0233` / `0.0220` | **`0.0156` / `0.0186` / `0.0159`** | **-13% to -28%** |
+| `demo_bdf_two_lenses.py` (`L2`, `s=0.30` Base / T3) | Pure BC RMSE | `0.0222` / `0.0190` | **`0.0156` / `0.0112`** (`slab -3.75%`) | **1.42× / 1.70×** |
+| `demo_bdf_two_lenses.py` (`L2`, `s=0.50` Base / T3) | Pure BC RMSE | `0.0411` / `0.0320` | **`0.0194` / `0.0177`** | **2.12× / 1.81×** |
+| `demo_obstacle_oksanen.py` (`H1`, `p=5, r=3`) | B1 / B2-full / B3 IoU | — | **`0.923` / `0.961` / `0.758`** | B3 beats N-to-D (`0.720`) |
 
 ---
 
@@ -142,7 +160,8 @@ On heterogeneous `TWO_LENS_SPEED` (`n_panels=52, h_scale=0.12`, blind first-arri
 1. **Temporal basis & stepper:** `BSplineBasis(..., degree=5, right_unclamped=3)`, `suzuki4` with `substeps_per_spline=10` (even), and `quadrature="auto"` (trapezoidal if clamped, even-substep Simpson if right-unclamped; even-substep Simpson for receiver functionals).
 2. **Temporal control resolution:** Choose $\Delta t_s$ so quintic support $W = 6\Delta t_s \le h_{\text{cap}}$ (typically $h_{\text{cap}} \approx 6\text{–}8\,\Delta t_s \approx 0.05\text{–}0.06$), rather than shrinking $h_{\text{cap}}$ with $\Delta t_s$.
 3. **Spatial mesh resolution:** Keep **$\ge 2$ boundary FEM edges per control panel** (via global `h_scale` or `BoundaryRefinementSpec(elements_per_panel >= 2.0)`). On uniform circles, clean integer multiples ($N_{\text{bdy}} = k N_{\text{panels}}$) eliminate lifting Moiré spokes completely.
-4. **Parallelism hygiene:** Export `OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1` whenever running multi-worker recordings or concurrent Python processes to avoid OpenBLAS spinlock livelock on high-core machines.
+4. **Regularization norm (`L2` vs. Sobolev `H1`):** Use **Sobolev `H1`** (with $\alpha$ auto-scaled to $\lambda_{\max}(\tilde{K}, G)$, plus mild $\beta_t \sim 10^{-4}$ for smooth interior control-wave replay) for **Proposition 6 wave speed**, **noisy volume sweeps**, **obstacle imaging**, and **smooth interior control waves**. Keep **`L2`** for **localized BDF wave-cap overlap** (`demo_bdf_two_lenses`, `demo_bdf_curves`) and **fixed-$\alpha$ partial-arc** controls (`demo_bcm_control_wave_gif`), where tangential $\beta_x K_x$ over-penalizes localized spatial support and skews L-curve selection.
+5. **Parallelism hygiene:** Export `OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1` whenever running multi-worker recordings or concurrent Python processes to avoid OpenBLAS spinlock livelock on high-core machines.
 
 ---
 
