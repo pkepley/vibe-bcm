@@ -23,7 +23,7 @@
 | `9fb87fe` | Add rigorous Cholesky SPD floor verification and bracket bisection to `check_generalized_spectrum`. |
 | `99a5f58` | Document temporal and spatial resolution hardening state and D-to-N results (`plans/bcm/temporal_resolution_hardening_walkthrough.md`). |
 | `e14d5d1` | Default `--reg-norm` to Sobolev `h1` for D-to-N (`l2` for N-to-D) across BCM demos (evaluated across all 9 D-to-N demos). |
-| *(follow-up)* | Restrict D-to-N `h1` default to wave-speed, noisy-volume, and two-lens control-wave demos; restore `l2` default on localized BDF wave-cap and quarter-arc demos where tangential `H1` regressed accuracy. |
+| `455c10d` | Restrict D-to-N `h1` default to wave-speed, noisy-volume, and two-lens control-wave demos; restore `l2` default on localized BDF wave-cap and quarter-arc demos where tangential `H1` regressed accuracy. |
 
 ---
 
@@ -160,8 +160,28 @@ Empirical A/B testing of `--reg-norm h1` against `--reg-norm l2` on the cached h
 1. **Temporal basis & stepper:** `BSplineBasis(..., degree=5, right_unclamped=3)`, `suzuki4` with `substeps_per_spline=10` (even), and `quadrature="auto"` (trapezoidal if clamped, even-substep Simpson if right-unclamped; even-substep Simpson for receiver functionals).
 2. **Temporal control resolution:** Choose $\Delta t_s$ so quintic support $W = 6\Delta t_s \le h_{\text{cap}}$ (typically $h_{\text{cap}} \approx 6\text{–}8\,\Delta t_s \approx 0.05\text{–}0.06$), rather than shrinking $h_{\text{cap}}$ with $\Delta t_s$.
 3. **Spatial mesh resolution:** Keep **$\ge 2$ boundary FEM edges per control panel** (via global `h_scale` or `BoundaryRefinementSpec(elements_per_panel >= 2.0)`). On uniform circles, clean integer multiples ($N_{\text{bdy}} = k N_{\text{panels}}$) eliminate lifting Moiré spokes completely.
-4. **Regularization norm (`L2` vs. Sobolev `H1`):** Use **Sobolev `H1`** (with $\alpha$ auto-scaled to $\lambda_{\max}(\tilde{K}, G)$, plus mild $\beta_t \sim 10^{-4}$ for smooth interior control-wave replay) for **Proposition 6 wave speed**, **noisy volume sweeps**, **obstacle imaging**, and **smooth interior control waves**. Keep **`L2`** for **localized BDF wave-cap overlap** (`demo_bdf_two_lenses`, `demo_bdf_curves`) and **fixed-$\alpha$ partial-arc** controls (`demo_bcm_control_wave_gif`), where tangential $\beta_x K_x$ over-penalizes localized spatial support and skews L-curve selection.
+4. **Regularization norm (`L2` vs. Sobolev `H1`):** Match the Tikhonov penalty to the spatial support of the control and the target quantity (see §6.1 below).
 5. **Parallelism hygiene:** Export `OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1` whenever running multi-worker recordings or concurrent Python processes to avoid OpenBLAS spinlock livelock on high-core machines.
+
+### 6.1 Guidance for Selecting Regularization Going Forward
+
+Because the Dirichlet-to-Neumann (D-to-N) control norm naturally lives in a stronger trace space than $L^2(\Gamma \times [0, T])$, adding Sobolev derivatives to the Tikhonov Gram matrix $G_{\text{sob}} = G_t \otimes G_x + \beta_t K_t \otimes G_x + \beta_x G_t \otimes K_x$ often stabilizes D-to-N inversions—but **only when the underlying target control is globally smooth along $\Gamma$**. Use the decision table below when configuring new D-to-N (or N-to-D) experiments:
+
+| Problem / Control Regime | Recommended Norm | Weights & $\alpha$ Strategy | Why |
+|---|---|---|---|
+| **N-to-D (Neumann) problems** | **`L2`** (default) | $\beta_t = 0, \beta_x = 0$; standard $\alpha$ or L-curve | Neumann boundary control is already well-matched to $L^2$; spatial $H^1$ is rarely needed. |
+| **D-to-N Proposition 6 wave speed** (global / wide-arc sweeps) | **Spatial `H1`** | $\beta_x = (2 h_x)^2$, $\beta_t = 0$; $\alpha$ auto-scaled to $\lambda_{\max}(\tilde{K}, G)$ | Suppresses high-frequency Dirichlet boundary chatter across panels and improves both radial $c$ and Cartesian RMSE without distorting broad wave-cap volumes. |
+| **D-to-N noisy volume recovery** (full-boundary sweeps) | **Spatial `H1`** | $\beta_x = (2 h_x)^2$, $\beta_t = 0$; $\alpha$ scaled or swept | Ties `L2` on noiseless data while cutting volume error ~`3.5×` at `1%` noise (`demo_bcm_validation_2d`). |
+| **D-to-N obstacle imaging / focusing** (Oksanen et al.) | **Space-time `H1`** | $\beta_x \approx 10^{-3}$ (or $(2 h_x)^2$), $\beta_t \approx 10^{-3}$; $\alpha$ scaled to $\lambda_{\max}$ | Smooths both spatial and temporal boundary ringing in focusing controls (`demo_obstacle_oksanen`). |
+| **D-to-N interior control-wave replay / visualization** (`u^f(T)` fields) | **Space-time `H1`** | $\beta_x = (2 h_x)^2$, $\beta_t \approx 10^{-4}$; $\alpha \sim 10^{-3}\text{–}2\times 10^{-3}$ | Plain `L2` can satisfy scalar volume targets while producing violent interior speckle (`[-17, +27]`); adding mild $\beta_t$ collapses overshoot `14×` to a crisp `u ≈ 1` plateau (`demo_bcm_two_lenses_gif`). |
+| **D-to-N localized BDF wave-cap overlap** ($V_y(s, h)$ around single $y \in \Gamma$) | **`L2`** (keep default) | $\beta_t = 0, \beta_x = 0$; L-curve or fixed $\alpha$ | Tangential $\beta_x K_x$ heavily penalizes spatially localized cap controls (collapsing `Vy_err` to `-86%..-97%`) and flattens the L-curve corner so L-curve jumps `~1000×` in $\alpha$ (`demo_bdf_two_lenses`, `demo_bdf_curves`). |
+| **D-to-N partial-arc / sharp-window controls at fixed $\alpha$** | **`L2`** (or retune $\alpha$ carefully if using `H1`) | Avoid reusing an `L2` fixed $\alpha$ with `H1` | Tangential $H^1$ fights sharp spatial cutoffs at partial-arc endpoints (`demo_bcm_control_wave_gif` quarter-arc regressed from `19.3% → 25.8%`). |
+
+**Practical Checklist & Diagnostic Red Flags When Evaluating `H1` on a New Problem:**
+1. **Always rescale $\alpha$ when switching `L2` $\to$ `H1`:** `H1` changes $\lambda_{\max}(\tilde{K}, G)$ and shifts the effective regularization scale. Always parameterize $\alpha$ relative to $\lambda_{\max}(\tilde{K}, G)$ (or re-sweep $\alpha$) rather than keeping a fixed `L2` $\alpha$ constant.
+2. **Watch L-curve under `H1`:** Adding $\beta_x K_x$ flattens the generalized spectrum and can cause L-curve selectors to jump orders of magnitude in $\alpha$. Always log the selected $\alpha$ and verify individual localized volumes (`Vy_err`, slab volume error) whenever pairing `H1` with L-curve.
+3. **Check whether spatial localization is required:** If the target control must vanish sharply outside a few panels (BDF wave caps, small boundary patches), do **not** apply tangential $\beta_x K_x$. If temporal chatter still appears in a localized problem, test purely temporal smoothing ($\beta_t > 0, \beta_x = 0$) rather than tangential $H^1$.
+4. **Distinguish scalar volume accuracy from field smoothness:** If you only need scalar volume functionals on clean data, `L2` and `H1` often tie; if you replay the control forward to inspect or focus `u^f(T)` in the interior, test space-time `H1` ($\beta_t \approx 10^{-4}$).
 
 ---
 
